@@ -8,9 +8,16 @@ pub struct EmulatorState {
     pub database_id: str
     pub disk_dir: Option<str>
     pub transactions: Map<str, Transaction>
+    pub tx_touched: Map<str, u64>
+    pub tx_generation: u64
     pub next_tx: u64
     pub next_doc: u64
+    pub wal_broken: bool
 }
+
+/// Transactions idle for longer than this are evicted, matching Firestore's
+/// 270-second transaction limit.
+const TX_IDLE_NS: u64 = 270_000_000_000
 
 /// Creates an emulator state, opening the disk store when `disk_dir` is set.
 pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>) -> EmulatorState needs { std.sys.Fs } fails { DiskError } {
@@ -29,18 +36,48 @@ pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>)
         database_id: database_id.clone()
         disk_dir: disk_dir.clone()
         transactions: Map.new<str, Transaction>()
+        tx_touched: Map.new<str, u64>()
+        tx_generation: std.perf.now_ns()
         next_tx: 1
         next_doc: 1
+        wal_broken: false
     }
+}
+
+priv fn tx_evict_expired(mut state: EmulatorState) {
+    let now: u64 = std.perf.now_ns()
+    let expired: Vec<str> = Vec.new<str>()
+    state.tx_touched.for_each { id, touched =>
+        if now > touched && now - touched > TX_IDLE_NS { expired.push(id.clone()) }
+    }
+    for i in 0..expired.len() {
+        let _ = state.transactions.remove(expired[i].clone())
+        let _ = state.tx_touched.remove(expired[i].clone())
+    }
+}
+
+priv fn tx_take(mut state: EmulatorState, id: str) -> Option<Transaction> {
+    tx_evict_expired(mut state)
+    let _ = state.tx_touched.remove(id.clone())
+    state.transactions.remove(id)
+}
+
+priv fn tx_put(mut state: EmulatorState, id: str, move tx: Transaction) {
+    state.tx_touched.insert(id.clone(), std.perf.now_ns())
+    state.transactions.insert(id.clone(), tx)
 }
 
 /// Validates and commits a write set, appending the WAL first when disk-backed.
 pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Fs } fails { CommitError } {
     match s.disk_dir {
         .Some(dir) => {
+            if s.wal_broken { fail CommitError.PersistenceUnavailable { message: "write-ahead log needs reconciliation after a failed append" } }
+            if disk_clear_pending(dir) {
+                s.store = try { disk_clear(dir, s.store.database)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
+            }
             s.store.validate_writes(writes)?
             let new_rev: u64 = s.store.revision + 1
-            try { wal_append(dir, new_rev, writes)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
+            try { wal_append(dir, new_rev, writes)? } catch { e => { s.wal_broken = true; fail CommitError.PersistenceUnavailable { message: disk_message(e) } } }
             s.store.commit_with_outcomes(writes)?
         }
         .None => s.store.commit_with_outcomes(writes)?
@@ -126,12 +163,9 @@ priv fn decode_u64_str(s: str) -> Option<u64> {
 priv fn decode_mask_values(raw: Vec<str>) -> Vec<Vec<str>> fails { ApiError } {
     let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
     for i in 0..raw.len() {
-        let parts: Vec<str> = raw[i].split(",")
-        for j in 0..parts.len() {
-            let part: str = parts[j].trim()
-            if part.len() == 0 { fail ApiError.InvalidArgument { message: "empty field path in mask" } }
-            out.push(decode_field_segments(part.clone())?)
-        }
+        let part: str = raw[i].trim()
+        if part.len() == 0 { fail ApiError.InvalidArgument { message: "empty field path in mask" } }
+        out.push(decode_field_segments(part.clone())?)
     }
     out
 }
@@ -183,11 +217,16 @@ priv fn snapshot_for_read_time(state: EmulatorState, rt: str) -> Snapshot fails 
     try { state.store.snapshot_at_time(ts)? } catch { e => fail snapshot_error_api(e) }
 }
 
-priv fn resolve_snapshot(state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot fails { ApiError } {
+priv fn resolve_snapshot(mut state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot fails { ApiError } {
     match tx_id {
         .Some(id) => {
-            match state.transactions.get_view(id) {
-                .Some(tx) => return tx.snapshot
+            tx_evict_expired(mut state)
+            match state.transactions.get_view(id.clone()) {
+                .Some(tx) => {
+                    let snap: Snapshot = tx.snapshot
+                    state.tx_touched.insert(id.clone(), std.perf.now_ns())
+                    return snap
+                }
                 .None => fail ApiError.InvalidArgument { message: "transaction not found" }
             }
         }
@@ -233,7 +272,7 @@ priv fn begin_tx_from_options(mut state: EmulatorState, options: std.json.Value,
     } else {
         state.store.begin_transaction(false)
     }
-    let id: str = "tx-"
+    let id: str = "tx-${state.tx_generation}-"
     id.push_u64(state.next_tx)
     state.next_tx += 1
     let token: str = std.enc.base64_str(id, .Standard)
@@ -272,10 +311,10 @@ priv fn generate_doc_id(mut state: EmulatorState, collection: str) -> str {
 }
 
 priv fn execute_query_in_tx(mut state: EmulatorState, id: str, query: Query) -> Vec<QueryDocument> fails { ApiError } {
-    let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+    let tx_opt: Option<Transaction> = tx_take(mut state, id)
     let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
-    let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => { state.transactions.insert(id.clone(), tx); fail query_error_api(e) } }
-    state.transactions.insert(id.clone(), tx)
+    let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => { tx_put(mut state, id, tx); fail query_error_api(e) } }
+    tx_put(mut state, id, tx)
     result
 }
 
@@ -288,10 +327,10 @@ priv fn handle_get_document(mut state: EmulatorState, path: str, params: Map<str
     let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
     let doc_opt: Option<Document> = match tx_id {
         .Some(id) => {
-            let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+            let tx_opt: Option<Transaction> = tx_take(mut state, id)
             let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
             let d: Option<Document> = tx.get(state.store, path)
-            state.transactions.insert(id.clone(), tx)
+            tx_put(mut state, id, tx)
             d
         }
         .None => {
@@ -327,10 +366,13 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
     let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
     let snap: Snapshot = match tx_id {
         .Some(id) => {
-            match state.transactions.get_view(id) {
-                .Some(tx) => tx.snapshot
-                .None => fail ApiError.InvalidArgument { message: "transaction not found" }
-            }
+            let listing: Query = try { Query.collection(collection)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection path: ${collection}" } } }
+            let tx_opt: Option<Transaction> = tx_take(mut state, id)
+            let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+            let s: Snapshot = tx.snapshot
+            tx.record_query(listing)
+            tx_put(mut state, id, tx)
+            s
         }
         .None => match read_time {
             .Some(rt) => snapshot_for_read_time(state, rt)?
@@ -354,10 +396,10 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
     while i < paths.len() && docs.len() < page_size {
         let doc_opt: Option<Document> = match tx_id {
             .Some(id) => {
-                let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+                let tx_opt: Option<Transaction> = tx_take(mut state, id)
                 let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
                 let d: Option<Document> = tx.get(state.store, paths[i])
-                state.transactions.insert(id.clone(), tx)
+                tx_put(mut state, id, tx)
                 d
             }
             .None => snap.get(state.store, paths[i])
@@ -427,7 +469,7 @@ priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse n
     let tx_id: Option<str> = optional_str(json, "transaction")?
     let pending: Vec<Write> = match tx_id {
         .Some(id) => {
-            let tx_opt: Option<Transaction> = state.transactions.remove(id)
+            let tx_opt: Option<Transaction> = tx_take(mut state, id)
             let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
             for i in 0..writes.len() { tx.add_write(writes[i].clone()) }
             validate_tx(tx, state.store)?
@@ -487,11 +529,11 @@ priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpRespons
         .Some(options) => {
             let (tx, token) = begin_tx_from_options(mut state, options, true)?
             let s: Snapshot = tx.snapshot
-            state.transactions.insert(token.clone(), tx)
+            tx_put(mut state, token.clone(), tx)
             new_token = .Some(token)
             s
         }
-        .None => resolve_snapshot(state, tx_id, read_time)?
+        .None => resolve_snapshot(mut state, tx_id, read_time)?
     }
     let read_tx: Option<str> = match new_token {
         .Some(token) => .Some(token.clone())
@@ -514,10 +556,10 @@ priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpRespons
         seen.insert(path.clone(), true)
         let doc_opt: Option<Document> = match read_tx {
             .Some(id) => {
-                let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+                let tx_opt: Option<Transaction> = tx_take(mut state, id)
                 let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
                 let d: Option<Document> = tx.get(state.store, path)
-                state.transactions.insert(id.clone(), tx)
+                tx_put(mut state, id, tx)
                 d
             }
             .None => snap.get(state.store, path)
@@ -537,7 +579,7 @@ priv fn handle_begin_transaction(mut state: EmulatorState, body: Vec<u8>) -> Htt
     let json: std.json.Value = parse_body(body)?
     let options: std.json.Value = json.get("options") ?? .Null
     let (tx, token) = begin_tx_from_options(mut state, options, false)?
-    state.transactions.insert(token.clone(), tx)
+    tx_put(mut state, token.clone(), tx)
     let o = std.json.object()
     o.push("transaction", .Str { value: token })
     http_json(200, o.finish().encode())
@@ -546,7 +588,7 @@ priv fn handle_begin_transaction(mut state: EmulatorState, body: Vec<u8>) -> Htt
 priv fn handle_rollback(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let id: str = optional_str(json, "transaction")? ?? fail ApiError.InvalidArgument { message: "transaction is required" }
-    let removed: Option<Transaction> = state.transactions.remove(id)
+    let removed: Option<Transaction> = tx_take(mut state, id)
     match removed {
         .Some(_) => {}
         .None => fail ApiError.InvalidArgument { message: "transaction not found" }
@@ -570,12 +612,12 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
             let (tx, token) = begin_tx_from_options(mut state, options, true)?
             let s: Snapshot = tx.snapshot
             let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => fail query_error_api(e) }
-            state.transactions.insert(token.clone(), tx)
+            tx_put(mut state, token.clone(), tx)
             new_token = .Some(token)
             prefetched = result
             s
         }
-        .None => resolve_snapshot(state, tx_id, read_time)?
+        .None => resolve_snapshot(mut state, tx_id, read_time)?
     }
     let docs: Vec<QueryDocument> = match new_token {
         .Some(_) => prefetched,
@@ -609,7 +651,7 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
         let doc: Document = Document { fields, create_time: docs[i].document.create_time, update_time: docs[i].document.update_time }
         item.push("document", encode_document(state.store.database, docs[i].path, doc, .None))
         item.push("readTime", .Str { value: rt.clone() })
-        item.push("done", .Bool { value: true })
+        if i + 1 == docs.len() { item.push("done", .Bool { value: true }) }
         out.push(item.finish())
     }
     http_json(200, std.json.Value.List { items: out }.encode())
@@ -633,12 +675,12 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
             let (tx, token) = begin_tx_from_options(mut state, options, true)?
             let s: Snapshot = tx.snapshot
             let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => fail query_error_api(e) }
-            state.transactions.insert(token.clone(), tx)
+            tx_put(mut state, token.clone(), tx)
             new_token = .Some(token)
             prefetched = result
             s
         }
-        .None => resolve_snapshot(state, tx_id, read_time)?
+        .None => resolve_snapshot(mut state, tx_id, read_time)?
     }
     let docs: Vec<QueryDocument> = match new_token {
         .Some(_) => prefetched,
@@ -695,20 +737,7 @@ priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<
     let tx_id: Option<str> = optional_str(json, "transaction")?
     let read_time: Option<str> = optional_str(json, "readTime")?
     if tx_id is .Some(_) && read_time is .Some(_) { fail ApiError.InvalidArgument { message: "cannot set both transaction and readTime" } }
-    let snap: Snapshot = match tx_id {
-        .Some(id) => {
-            let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
-            let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
-            let s: Snapshot = tx.snapshot
-            tx.record_query(query)
-            state.transactions.insert(id.clone(), tx)
-            s
-        }
-        .None => match read_time {
-            .Some(rt) => snapshot_for_read_time(state, rt)?
-            .None => state.store.snapshot()
-        }
-    }
+    let snap: Snapshot = resolve_snapshot(mut state, tx_id, read_time)?
     let cursors: Vec<PartitionCursor> = try { partition(state.store, snap, query, count)? } catch { e => fail query_error_api(e) }
     let start: u64 = match page_token {
         .Some(tok) => {
@@ -718,6 +747,12 @@ priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<
         .None => 0
     }
     if start > cursors.len() { fail ApiError.InvalidArgument { message: "invalid pageToken" } }
+    if tx_id is .Some(id) {
+        let tx_opt: Option<Transaction> = tx_take(mut state, id)
+        let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+        tx.record_query(query)
+        tx_put(mut state, id, tx)
+    }
     let end: u64 = if start + page_size < cursors.len() { start + page_size } else { cursors.len() }
     let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in start..end {
@@ -741,7 +776,12 @@ priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<
 priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let parent_opt: Option<str> = if parent.len() == 0 { .None } else { .Some(parent.clone()) }
-    let ids: Vec<str> = state.store.direct_collection_ids(parent_opt)
+    let read_time: Option<str> = optional_str(json, "readTime")?
+    let snap: Snapshot = match read_time {
+        .Some(rt) => snapshot_for_read_time(state, rt)?
+        .None => state.store.snapshot()
+    }
+    let ids: Vec<str> = state.store.direct_collection_ids_at(snap, parent_opt)
     let page_size: u64 = match json.get_view("pageSize") {
         .Some(v) => {
             let n: u64 = decode_json_u64(v.clone()) ?? fail ApiError.InvalidArgument { message: "pageSize must be a non-negative integer" }
@@ -832,13 +872,18 @@ priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.F
                 let fresh: Store = disk_clear(dir, state.store.database)?
                 state.store = fresh
             } catch { e => {
-                if disk_clear_pending(dir) { state.store = Store.new(state.store.database) }
+                if disk_clear_pending(dir) {
+                    state.store = Store.new(state.store.database)
+                    state.transactions = Map.new<str, Transaction>()
+                    state.tx_touched = Map.new<str, u64>()
+                }
                 fail ApiError.Internal { message: disk_message(e) }
             } }
         }
         .None => { state.store = Store.new(state.store.database) }
     }
     state.transactions = Map.new<str, Transaction>()
+    state.tx_touched = Map.new<str, u64>()
     http_json(200, "{}")
 }
 
@@ -955,9 +1000,10 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
     }
     let rest: Vec<str> = segments[7..].to_vec()
     let last: str = rest[rest.len() - 1].clone()
-    // Colons are legal in document IDs; only POST treats a trailing `:action` as a custom method.
+    // Colons are legal in document and collection IDs; only POST on a document
+    // path (an even number of segments) treats a trailing `:action` as a custom method.
     let colon: u64 = last.len()
-    if req.method == "POST" {
+    if req.method == "POST" && rest.len() % 2 == 0 {
         for i in 0..last.len() { if last.byte(i) == 58 { colon = i } }
     }
     if colon < last.len() {
@@ -991,15 +1037,18 @@ pub fn serve_connection(mut state: EmulatorState, fd: std.os.Fd) -> () needs { s
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf)? } catch {
         HttpError.Malformed { message } => {
-            let _ = try { std.sys.Net.send(fd, http_render(http_error(400, message), false))?; true } catch { e => { let _ = e; false } }
+            let deadline: u64 = std.perf.now_ns() + 10000000000
+            let _ = try { http_send_all(fd, http_render(http_error(400, message), false), deadline)?; true } catch { e => { let _ = e; false } }
             return
         },
         HttpError.TooLarge => {
-            let _ = try { std.sys.Net.send(fd, http_render(http_error(413, "request too large"), false))?; true } catch { e => { let _ = e; false } }
+            let deadline: u64 = std.perf.now_ns() + 10000000000
+            let _ = try { http_send_all(fd, http_render(http_error(413, "request too large"), false), deadline)?; true } catch { e => { let _ = e; false } }
             return
         },
         HttpError.Timeout => {
-            let _ = try { std.sys.Net.send(fd, http_render(http_error(408, "request timed out"), false))?; true } catch { e => { let _ = e; false } }
+            let deadline: u64 = std.perf.now_ns() + 10000000000
+            let _ = try { http_send_all(fd, http_render(http_error(408, "request timed out"), false), deadline)?; true } catch { e => { let _ = e; false } }
             return
         },
         HttpError.Incomplete => return,
@@ -1008,5 +1057,6 @@ pub fn serve_connection(mut state: EmulatorState, fd: std.os.Fd) -> () needs { s
     let .Some(req) = req_opt else { return }
     let resp: HttpResponse = handle_request(mut state, req)
     let text: str = http_render(resp, false)
-    let _ = try { std.sys.Net.send(fd, text)?; true } catch { e => { let _ = e; false } }
+    let deadline: u64 = std.perf.now_ns() + 10000000000
+    let _ = try { http_send_all(fd, text, deadline)?; true } catch { e => { let _ = e; false } }
 }

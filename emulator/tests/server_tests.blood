@@ -513,3 +513,65 @@ test "emulator handles options and unknown routes" {
         assert st5 == 404 && emu_str(wrong_db.get("error") ?? .Null, "status") == "NOT_FOUND"
     }
 }
+
+test "emulator colon collections, readTime listing, aliases and query completion" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // A collection whose id contains a colon still accepts creates.
+        let (st, created) = emu_call(mut state, "POST", "${root}/documents/team:users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st == 200
+        assert emu_str(created, "name") == "projects/demo-project/databases/(default)/documents/team:users/a"
+        let (st2, got) = emu_call(mut state, "GET", "${root}/documents/team:users/a", "")
+        assert st2 == 200 && emu_field_int(got, "n") == 1
+        // listCollectionIds honours readTime and rejects future times.
+        let (st3, listed) = emu_call(mut state, "POST", "${root}/documents:listCollectionIds", "{}")
+        assert st3 == 200
+        let ids: std.json.Value = listed.get("collectionIds") ?? .Null
+        assert ids.len() == 1 && ((ids.at(0) ?? .Null).as_str() ?? "") == "team:users"
+        let (st4, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
+        assert st4 == 200
+        let (st5, earlier) = emu_call(mut state, "POST", "${root}/documents:listCollectionIds", "{\"readTime\":\"1970-01-01T00:00:01Z\"}")
+        assert st5 == 200
+        let earlier_ids: std.json.Value = earlier.get("collectionIds") ?? .Null
+        assert earlier_ids.len() == 1 && ((earlier_ids.at(0) ?? .Null).as_str() ?? "") == "team:users"
+        let (st6, future) = emu_call(mut state, "POST", "${root}/documents:listCollectionIds", "{\"readTime\":\"2999-01-01T00:00:00Z\"}")
+        assert st6 == 400 && emu_str(future.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        // runQuery marks only the final row as done.
+        let (st7, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"team:users\"}]}}")
+        assert st7 == 200 && rows.len() == 1
+        let (st8, _) = emu_call(mut state, "POST", "${root}/documents/team:users?documentId=c", "{\"fields\":{\"n\":{\"integerValue\":\"3\"}}}")
+        assert st8 == 200
+        let (st9, rows2) = emu_call(mut state, "POST", "${root}/documents:runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"team:users\"}]}}")
+        assert st9 == 200 && rows2.len() == 2
+        let first: std.json.Value = rows2.at(0) ?? .Null
+        let second: std.json.Value = rows2.at(1) ?? .Null
+        assert first.get_view("done") is .None
+        assert (second.get("done") ?? .Null).as_bool() ?? false
+        // Default aggregation aliases count only unnamed aggregations.
+        let agg_body: str = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"team:users\"}]},\"aggregations\":[{\"alias\":\"total\",\"count\":{}},{\"count\":{}}]}}"
+        let (st10, agg) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", agg_body)
+        assert st10 == 200
+        let row: std.json.Value = agg.at(0) ?? .Null
+        let af: std.json.Value = (row.get("result") ?? .Null).get("aggregateFields") ?? .Null
+        assert af.get_view("total") is .Some(_)
+        assert af.get_view("field_1") is .Some(_)
+        assert af.get_view("field_2") is .None
+    }
+}
+
+test "emulator transaction tokens are unique across instances" {
+    provide { std.sys.MemFs } {
+        let state1: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let state2: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let (st1, b1) = emu_call(mut state1, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        let (st2, b2) = emu_call(mut state2, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st1 == 200 && st2 == 200
+        let t1: str = emu_str(b1, "transaction")
+        let t2: str = emu_str(b2, "transaction")
+        assert t1.len() > 0 && t2.len() > 0
+        assert t1 != t2
+        assert t1 != "dHgtMQ=="
+    }
+}

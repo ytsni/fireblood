@@ -224,3 +224,28 @@ test "array union and remove use exact value equality" {
     let .Some(.Array(tags3)) = doc3.fields.lookup("tags") else { assert false }
     assert tags3.len() == 1
 }
+
+test "transform results capture each operation in order" {
+    let s: Store = Store.new("demo/(default)")
+    let f: Map<str, Value> = empty_fields()
+    f.insert("n", .Integer(0))
+    let writes: Vec<Write> = [Write.Set {
+        key: DocumentKey { path: "orders/a" }
+        fields: f
+        transforms: [
+            transform("n", .Increment(.Integer(1))),
+            transform("n", .Increment(.Integer(1))),
+            transform("tags", .ArrayUnion([.String("x")])),
+        ]
+        precondition: .None
+    }]
+    let (result, outcomes) = s.commit_with_outcomes(writes)?
+    assert result.changed == 1
+    assert outcomes.len() == 1
+    let tr: Vec<Value> = outcomes[0].transform_results
+    assert tr.len() == 3
+    assert tr[0] == .Integer(1)
+    assert tr[1] == .Integer(2)
+    assert tr[2] == .Null
+    assert field_of(s, "orders/a", "n") == .Integer(2)
+}

@@ -202,6 +202,12 @@ priv fn http_parse_head(head: str) -> (str, str, Map<str, str>) fails { HttpErro
         let colon: u64 = try { line.find(":")? } catch { std.NotFound { .. } => continue }
         let name: str = std.text.lower(line[..colon].trim())
         let value: str = line[colon + 1..].trim().clone()
+        if name == "content-length" {
+            match headers.lookup(name) {
+                .Some(previous) => if previous != value { fail HttpError.Malformed { message: "conflicting content-length headers" } }
+                .None => {}
+            }
+        }
         headers.insert(name, value)
     }
     (parts[0].clone(), parts[1].clone(), headers)
@@ -265,16 +271,36 @@ pub fn http_decode_chunked(data: [u8]) -> Option<(Vec<u8>, u64)> fails { HttpErr
 }
 
 priv fn http_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
-    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { e => { let _ = e; false } }
+    std.sys.Net.set_nonblocking(fd, true)?
     defer { let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { e => { let _ = e; false } } }
     loop {
+        if std.perf.now_ns() >= deadline_ns { fail HttpError.Timeout }
         try {
             return std.sys.Net.recv(fd, mut buf)?
         } catch {
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
-                if std.perf.now_ns() >= deadline_ns { fail HttpError.Timeout }
-                std.time.sleep(std.time.millis(1))
-            },
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => std.time.sleep(std.time.millis(1)),
+            e => fail e,
+        }
+    }
+}
+
+/// Sends all of `text` on `fd`, polling with a deadline so a stalled client
+/// cannot block the single-threaded server forever.
+pub fn http_send_all(fd: std.os.Fd, text: str, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+    let v: Vec<u8> = Vec.new<u8>()
+    for i in 0..text.len() { v.push(text.byte(i)) }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move v)
+    std.sys.Net.set_nonblocking(fd, true)?
+    defer { let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { e => { let _ = e; false } } }
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        if std.perf.now_ns() >= deadline_ns { fail HttpError.Timeout }
+        try {
+            let n: u64 = std.sys.Net.send_from(fd, bytes, sent)?
+            if n == 0 { fail HttpError.Incomplete }
+            sent += n
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => std.time.sleep(std.time.millis(1)),
             e => fail e,
         }
     }

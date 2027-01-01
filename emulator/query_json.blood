@@ -248,10 +248,12 @@ pub fn decode_aggregations(v: std.json.Value) -> Vec<Aggregation> fails { ApiErr
     let out: Vec<Aggregation> = Vec.new<Aggregation>()
     let .List { items } = v else { fail ApiError.InvalidArgument { message: "aggregations must be a list" } }
     let seen: Map<str, bool> = Map.new<str, bool>()
+    let unnamed: u64 = 0
     for i in 0..items.len() {
         let a: std.json.Value = items.get(i).clone()
         let explicit: str = (a.get("alias") ?? .Null).as_str() ?? ""
-        let alias: str = if explicit.len() > 0 { explicit } else { "field_${i + 1}" }
+        if explicit.len() == 0 { unnamed += 1 }
+        let alias: str = if explicit.len() > 0 { explicit } else { "field_${unnamed}" }
         if seen.contains(alias) { fail ApiError.InvalidArgument { message: "duplicate aggregation alias: ${alias}" } }
         seen.insert(alias.clone(), true)
         if a.get_view("count") is .Some(_) {

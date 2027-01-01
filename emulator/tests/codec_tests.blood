@@ -65,6 +65,16 @@ test "rest value decoding rejects malformed values" {
     assert bad2
     let bad3: bool = try { let _ = rest_decode_value(json_of("{\"booleanValue\":\"yes\"}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
     assert bad3
+    let bad4: bool = try { let _ = rest_decode_value(json_of("{\"arrayValue\":{\"values\":\"bad\"}}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad4
+    let bad5: bool = try { let _ = rest_decode_value(json_of("{\"mapValue\":{\"fields\":\"bad\"}}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad5
+    let bad6: bool = try { let _ = rest_decode_value(json_of("{\"arrayValue\":{\"values\":[{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}]}}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad6
+    let bad7: bool = try { let _ = rest_decode_value(json_of("{\"arrayValue\":\"bad\"}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad7
+    let bad8: bool = try { let _ = rest_decode_value(json_of("{\"mapValue\":\"bad\"}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad8
 }
 
 test "vectors use the Firestore map wire format" {
@@ -115,8 +125,11 @@ test "preconditions and writes handle empty and missing fields" {
     assert both
     let none: Vec<Write> = decode_writes(.Null, "demo/(default)")?
     assert none.len() == 0
-    let empty_mask: bool = try { let _ = rest_decode_write(json_of("{\"update\":{\"name\":\"projects/demo/databases/(default)/documents/users/a\",\"fields\":{}},\"updateMask\":{}}"), "demo/(default)")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
-    assert empty_mask
+    let empty_mask: Write = rest_decode_write(json_of("{\"update\":{\"name\":\"projects/demo/databases/(default)/documents/users/a\",\"fields\":{}},\"updateMask\":{}}"), "demo/(default)")?
+    match empty_mask {
+        .Patch { update_mask, .. } => assert update_mask.len() == 0
+        _ => assert false
+    }
 }
 
 test "field paths and masks decode nested fields" {
@@ -206,4 +219,10 @@ test "write decoding covers update, delete, transform and verify" {
     assert empty_pre
     let writes: Vec<Write> = decode_writes(json_of("[{\"delete\":\"projects/demo/databases/(default)/documents/users/c\"}]"), db)?
     assert writes.len() == 1
+    let both_ops: bool = try { let _ = rest_decode_write(json_of("{\"update\":{\"name\":\"projects/demo/databases/(default)/documents/users/a\",\"fields\":{}},\"delete\":\"projects/demo/databases/(default)/documents/users/a\"}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert both_ops
+    let empty_transform: bool = try { let _ = rest_decode_write(json_of("{\"transform\":{\"document\":\"projects/demo/databases/(default)/documents/users/d\",\"fieldTransforms\":[]}}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert empty_transform
+    let bogus_server_value: bool = try { let _ = rest_decode_write(json_of("{\"transform\":{\"document\":\"projects/demo/databases/(default)/documents/users/d\",\"fieldTransforms\":[{\"fieldPath\":\"at\",\"setToServerValue\":\"BOGUS\"}]}}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bogus_server_value
 }

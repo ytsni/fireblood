@@ -279,22 +279,30 @@ pub fn rest_decode_value(v: std.json.Value) -> Value fails { ApiError } {
             return .GeoPoint { latitude: lat, longitude: lon }
         }
         if key == "arrayValue" {
+            if !(inner is .Object { .. }) { fail ApiError.InvalidArgument { message: "arrayValue must be an object" } }
             let items: Vec<Value> = Vec.new<Value>()
             match inner.get_view("values") {
                 .Some(.List { items: list }) => {
-                    for j in 0..list.len() { items.push(rest_decode_value(list.get(j).clone())?) }
+                    for j in 0..list.len() {
+                        let item: Value = rest_decode_value(list.get(j).clone())?
+                        if item is .Array(_) { fail ApiError.InvalidArgument { message: "nested arrays are not allowed" } }
+                        items.push(item)
+                    }
                 }
-                _ => {}
+                .Some(_) => fail ApiError.InvalidArgument { message: "arrayValue.values must be a list" }
+                .None => {}
             }
             return .Array(items)
         }
         if key == "mapValue" {
+            if !(inner is .Object { .. }) { fail ApiError.InvalidArgument { message: "mapValue must be an object" } }
             let fields: Map<str, Value> = Map.new<str, Value>()
             match inner.get_view("fields") {
                 .Some(.Object { keys: fk, values: fv }) => {
                     for j in 0..fk.len() { fields.insert(fk.get(j).clone(), rest_decode_value(fv.get(j).clone())?) }
                 }
-                _ => {}
+                .Some(_) => fail ApiError.InvalidArgument { message: "mapValue.fields must be an object" }
+                .None => {}
             }
             // Firestore SDKs encode vectors as a reserved map:
             // {"__type__": "__vector__", "value": [double, ...]}.

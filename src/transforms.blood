@@ -101,6 +101,26 @@ pub fn apply_transforms(mut fields: Map<str, Value>, transforms: Vec<FieldTransf
     }
 }
 
+/// Applies every transform in order and returns the value each one produced
+/// immediately after it ran (null for array transforms).
+pub fn apply_transforms_with_results(mut fields: Map<str, Value>, transforms: Vec<FieldTransform>, transform_time: Timestamp, path: str) -> Vec<Value> fails { CommitError } {
+    let out: Vec<Value> = Vec.new<Value>()
+    for i in 0..transforms.len() {
+        apply_transform(mut fields, transforms[i].clone(), transform_time, path)?
+        let is_array: bool = match transforms[i].operation {
+            .ArrayUnion(_) => true
+            .ArrayRemove(_) => true
+            _ => false
+        }
+        if is_array {
+            out.push(.Null)
+        } else {
+            out.push(nested_value(fields, transforms[i].path.clone()) ?? .Null)
+        }
+    }
+    out
+}
+
 priv fn is_numeric(v: Value) -> bool {
     match v {
         .Integer(_) | .Double(_) => true

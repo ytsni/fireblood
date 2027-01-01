@@ -39,7 +39,10 @@ pub fn decode_transforms(v: std.json.Value) -> Vec<FieldTransform> fails { ApiEr
         if field_path.len() == 0 { fail ApiError.InvalidArgument { message: "transform fieldPath is required" } }
         let segments: Vec<str> = decode_field_segments(field_path)?
         let op: TransformOperation = if ft.get_view("setToServerValue") is .Some(_) {
-            .ServerTimestamp
+            match ft.get_view("setToServerValue") {
+                .Some(.Str { value }) => if value == "REQUEST_TIME" { .ServerTimestamp } else { fail ApiError.InvalidArgument { message: "invalid setToServerValue on ${field_path}" } }
+                _ => fail ApiError.InvalidArgument { message: "setToServerValue must be a string" }
+            }
         } else if ft.get_view("increment") is .Some(_) {
             .Increment(rest_decode_value(ft.get("increment") ?? .Null)?)
         } else if ft.get_view("maximum") is .Some(_) {
@@ -71,17 +74,19 @@ priv fn decode_transform_values(v: std.json.Value) -> Vec<Value> fails { ApiErro
 
 /// Decodes one REST `Write` object.
 pub fn rest_decode_write(w: std.json.Value, database: str) -> Write fails { ApiError } {
+    let ops: u64 = 0
+    if w.get_view("update") is .Some(_) { ops += 1 }
+    if w.get_view("delete") is .Some(_) { ops += 1 }
+    if w.get_view("transform") is .Some(_) { ops += 1 }
+    if w.get_view("verify") is .Some(_) { ops += 1 }
+    if ops > 1 { fail ApiError.InvalidArgument { message: "write must set exactly one of update, delete, transform or verify" } }
     match w.get_view("update") {
         .Some(doc) => {
             let name: str = (doc.get("name") ?? .Null).as_str() ?? ""
             let path: str = decode_document_name(database, name)?
             let fields: Map<str, Value> = decode_document_fields(doc.clone())?
             let mask: Option<Vec<Vec<str>>> = match w.get_view("updateMask") {
-                .Some(m) => {
-                    let paths: Vec<Vec<str>> = decode_field_paths(m.get("fieldPaths") ?? .Null)?
-                    if paths.len() == 0 { fail ApiError.InvalidArgument { message: "updateMask must not be empty" } }
-                    .Some(paths)
-                }
+                .Some(m) => .Some(decode_field_paths(m.get("fieldPaths") ?? .Null)?)
                 .None => .None
             }
             let transforms: Vec<FieldTransform> = match w.get_view("updateTransforms") {
@@ -112,6 +117,7 @@ pub fn rest_decode_write(w: std.json.Value, database: str) -> Write fails { ApiE
                 .Some(ft) => decode_transforms(ft.clone())?
                 .None => Vec.new<FieldTransform>()
             }
+            if transforms.len() == 0 { fail ApiError.InvalidArgument { message: "fieldTransforms must not be empty" } }
             return Write.Patch { key: DocumentKey { path }, fields: Map.new<str, Value>(), update_mask: Vec.new<Vec<str>>(), transforms, precondition: decode_precondition(w)? }
         }
         .None => {}

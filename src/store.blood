@@ -644,6 +644,7 @@ pub fn Store.collection_paths(s: Store, collection: str) -> Vec<str> {
 
 /// The sorted document paths of one collection as of `snapshot`.
 pub fn Store.collection_paths_at(s: Store, snapshot: Snapshot, collection: str) -> Vec<str> {
+    if snapshot.revision == s.revision { return s.collection_paths(collection) }
     let all: Vec<str> = s.known_paths()
     let out: Vec<str> = Vec.new<str>()
     for i in 0..all.len() {
@@ -836,16 +837,16 @@ priv fn pending_state(s: Store, pending: Map<str, Option<Timestamp>>, path: str)
     }
 }
 
-priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transforms: Vec<FieldTransform>, rev: u64, noop_check: bool) -> bool fails { CommitError } {
+priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transforms: Vec<FieldTransform>, rev: u64, noop_check: bool) -> (bool, Vec<Value>) fails { CommitError } {
     let collection: str = collection_of(path)
     let commit_time: Timestamp = Timestamp { seconds: rev.to_i64(), nanos: 0 }
     let next_fields: Map<str, Value> = fields
     let has_transforms: bool = transforms.len() > 0
-    apply_transforms(mut next_fields, transforms, commit_time, path)?
+    let results: Vec<Value> = apply_transforms_with_results(mut next_fields, transforms, commit_time, path)?
     if noop_check && !has_transforms {
         if s.docs.get_view(path) is .Some(entry) {
             if entry.current is .Some(prev) {
-                if maps_identical(prev.fields, next_fields) { return false }
+                if maps_identical(prev.fields, next_fields) { return (false, results) }
             }
         }
     }
@@ -903,7 +904,7 @@ priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transfo
     s.docs.insert(path.clone(), DocEntry { current: .Some(doc), history, current_revision: rev })
     s.change_log.push(Change { revision: rev, path: path.clone(), deleted: false })
     trim_change_log(mut s)
-    true
+    (true, results)
 }
 
 priv fn trim_change_log(mut s: Store) {
@@ -918,7 +919,7 @@ priv fn trim_change_log(mut s: Store) {
     }
 }
 
-priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64) -> () fails { CommitError } {
+priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64) -> Vec<Value> fails { CommitError } {
     let next_fields: Map<str, Value> = match s.current_doc(path) {
         .Some(doc) => doc.fields
         .None => Map.new<str, Value>()
@@ -930,7 +931,8 @@ priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mas
             .None => delete_nested_value(mut next_fields, segments, 0)
         }
     }
-    let _ = apply_set(mut s, path, next_fields, transforms, rev, false)?
+    let (_, results) = apply_set(mut s, path, next_fields, transforms, rev, false)?
+    results
 }
 
 priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
@@ -982,36 +984,23 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
                 outcomes.push(WriteOutcome { update_time: .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 }), transform_results: Vec.new<Value>() })
             }
             .Set { key, fields, transforms, .. } => {
-                let paths: Vec<Vec<str>> = Vec.new<Vec<str>>()
-                let array_ops: Vec<bool> = Vec.new<bool>()
-                for i in 0..transforms.len() {
-                    paths.push(transforms[i].path.clone())
-                    array_ops.push(match transforms[i].operation { .ArrayUnion(_) => true, .ArrayRemove(_) => true, _ => false })
-                }
-                if apply_set(mut s, key.path, fields, transforms, new_rev, true)? { changed += 1 }
+                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, true)?
+                if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
                     .Some(d) => .Some(d.update_time)
                     .None => .None
                 }
-                let results: Vec<Value> = transform_results_for(doc, paths, array_ops)
                 outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Patch { key, fields, update_mask, transforms, .. } => {
-                let paths: Vec<Vec<str>> = Vec.new<Vec<str>>()
-                let array_ops: Vec<bool> = Vec.new<bool>()
-                for i in 0..transforms.len() {
-                    paths.push(transforms[i].path.clone())
-                    array_ops.push(match transforms[i].operation { .ArrayUnion(_) => true, .ArrayRemove(_) => true, _ => false })
-                }
-                apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
+                let results: Vec<Value> = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
                 changed += 1
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
                     .Some(d) => .Some(d.update_time)
                     .None => .None
                 }
-                let results: Vec<Value> = transform_results_for(doc, paths, array_ops)
                 outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Delete { key, .. } => {
@@ -1030,22 +1019,6 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
     }
     s.revision = new_rev
     (CommitResult { revision: new_rev, changed }, outcomes)
-}
-
-priv fn transform_results_for(doc: Option<Document>, paths: Vec<Vec<str>>, array_ops: Vec<bool>) -> Vec<Value> {
-    let out: Vec<Value> = Vec.new<Value>()
-    for i in 0..paths.len() {
-        if array_ops[i] {
-            out.push(.Null)
-            continue
-        }
-        let v: Value = match doc {
-            .Some(d) => nested_value(d.fields, paths[i].clone()) ?? .Null
-            .None => .Null
-        }
-        out.push(v)
-    }
-    out
 }
 
 /// Validates a write set against the store without mutating it.
@@ -1114,7 +1087,7 @@ pub fn Store.set(mut s: Store, path: str, move fields: Map<str, Value>) -> Commi
     if !valid_document_path(path) { fail CommitError.InvalidPath { path: path.clone() } }
     if s.revision == 18446744073709551615 { fail CommitError.RevisionExhausted }
     let new_rev: u64 = s.revision + 1
-    let changed: bool = apply_set(mut s, path, fields, Vec.new<FieldTransform>(), new_rev, true)?
+    let (changed, _) = apply_set(mut s, path, fields, Vec.new<FieldTransform>(), new_rev, true)?
     s.revision = new_rev
     CommitResult { revision: new_rev, changed: if changed { 1 } else { 0 } }
 }
@@ -1205,6 +1178,41 @@ pub fn Store.changes_since_checked(s: Store, revision: u64) -> ChangesSince {
         }
     }
     ChangesSince { changes: out, reset_required: reset, oldest_available: s.change_floor }
+}
+
+/// The collection ids directly under `parent` as of `snapshot`, sorted.
+pub fn Store.direct_collection_ids_at(s: Store, snapshot: Snapshot, parent: Option<str>) -> Vec<str> {
+    if snapshot.revision == s.revision { return s.direct_collection_ids(parent) }
+    let prefix: str = match parent {
+        .Some(p) => {
+            let p2: str = p.clone()
+            p2.push("/")
+            p2
+        }
+        .None => ""
+    }
+    let ids: Vec<str> = Vec.new<str>()
+    let all: Vec<str> = s.known_paths()
+    for i in 0..all.len() {
+        let path: str = all[i]
+        if path.len() <= prefix.len() || !path.starts_with(prefix) { continue }
+        if s.get_view_at(snapshot.revision, path) is .None { continue }
+        let rest: str = path[prefix.len()..]
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+        let id: str = match slash {
+            .Some(at) => rest[0..at].clone()
+            .None => rest.clone()
+        }
+        if id.len() == 0 { continue }
+        let seen: bool = for j in 0..ids.len() {
+            if ids[j] == id { break true }
+        } else {
+            false
+        }
+        if !seen { ids.push(id) }
+    }
+    ids.sort_by { a, b => compare_str(a, b) }
+    ids
 }
 
 /// The collection ids directly under `parent` (or the root when `.None`), sorted.
