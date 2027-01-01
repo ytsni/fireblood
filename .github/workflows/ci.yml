@@ -4,26 +4,123 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    name: check and lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Blood
-        run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
       - name: Check
         run: blood check .
-      - name: Test
-        run: blood test .
       - name: Lint
         run: blood lint .
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+      - name: Test (debug)
+        run: blood test .
+      - name: Test (release)
+        run: blood test . --release
+
+  build:
+    name: build and smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
       - name: Build benchmark
         run: blood build --release fireblood.main -o fireblood-bench
       - name: Smoke benchmark
-        run: ./fireblood-bench --docs 200 --queries 5
+        run: |
+          ./fireblood-bench --docs 200 --queries 5 > report.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open("report.json"))
+          assert r["docs"] == 200, r["docs"]
+          assert r["queries"] == 5, r["queries"]
+          assert len(r["shapes"]) == 26, len(r["shapes"])
+          assert len(r["ingest"]["digest"]) == 16
+          assert len(r["store_digest"]) == 16
+          print("smoke ok:", r["ingest"]["digest"], r["store_digest"])
+          PY
+
+  parity:
+    name: benchmark parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+      - name: Build benchmark
+        run: blood build --release fireblood.main -o fireblood-bench
+      - name: Run workload
+        run: ./fireblood-bench --docs 20000 --queries 25 > report.json
+      - name: Compare digests with committed results
+        run: |
+          python3 - <<'PY'
+          import json
+          run = json.load(open("report.json"))
+          ref = json.load(open("bench/results/fb20000_1.json"))
+          assert run["ingest"]["digest"] == ref["ingest"]["digest"], (run["ingest"]["digest"], ref["ingest"]["digest"])
+          assert run["store_digest"] == ref["store_digest"], (run["store_digest"], ref["store_digest"])
+          a = {s["name"]: (s["count"], s["digest"]) for s in run["shapes"]}
+          b = {s["name"]: (s["count"], s["digest"]) for s in ref["shapes"]}
+          assert a == b, "shape digests differ"
+          print("parity ok:", run["ingest"]["digest"], run["store_digest"], len(a), "shapes")
+          PY
+
+  emulator:
+    name: firestore emulator parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install firebase-tools
+        run: npm install -g firebase-tools
+      - name: Install emulator harness
+        run: npm ci
+        working-directory: bench/emulator
+      - name: Run workload against the Firestore emulator
+        run: |
+          firebase emulators:exec --config bench/emulator/firebase.json --only firestore --project demo-project \
+            "node bench/emulator/run.mjs --docs 20000 --queries 25 > report.json"
+      - name: Compare digests with committed results
+        run: |
+          python3 - <<'PY'
+          import json
+          run = json.load(open("report.json"))
+          ref = json.load(open("bench/results/fb20000_1.json"))
+          assert run["ingest"]["digest"] == ref["ingest"]["digest"], (run["ingest"]["digest"], ref["ingest"]["digest"])
+          assert run["store_digest"] == ref["store_digest"], (run["store_digest"], ref["store_digest"])
+          a = {s["name"]: (s["count"], s["digest"]) for s in run["shapes"]}
+          b = {s["name"]: (s["count"], s["digest"]) for s in ref["shapes"]}
+          assert a == b, "shape digests differ"
+          print("emulator parity ok:", run["ingest"]["digest"], run["store_digest"], len(a), "shapes")
+          PY

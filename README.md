@@ -58,24 +58,37 @@ same JSON on every run, so digests compare byte for byte.
 
 At 20,000 documents (median of 3 process runs, Apple Silicon macOS):
 
-| metric | fireblood | Rust reference (memory) | Rust reference (disk) |
-| --- | ---: | ---: | ---: |
-| ingest (28,000 docs) | 74.6 ms | 313.3 ms | 3402.4 ms |
-| ingest docs/s | 375,152 | 89,368 | 8,229 |
-| peak RSS | 94 MB | 118 MB | 175 MB |
-| wall time (whole process) | 0.23-0.28 s | 5.1-6.5 s | 3.8-4.7 s |
+| metric | fireblood | Firenook (memory) | Firenook (disk) | Firestore emulator |
+| --- | ---: | ---: | ---: | ---: |
+| ingest (28,000 docs) | 74.6 ms | 313.3 ms | 3402.4 ms | 1804.4 ms |
+| ingest docs/s | 375,152 | 89,368 | 8,229 | 15,518 |
+| peak RSS | 94 MB | 118 MB | 175 MB | n/a (separate JVM) |
+| wall time (whole process) | 0.23-0.28 s | 5.1-6.5 s | 3.8-4.7 s | n/a |
 
-All runs agree on every digest and count: ingest digest `10d8a512e155bee5`,
-store digest `1e3bf028ee3795e2`, and all 26 shape digests and counts identical.
-The full per-shape table and methodology are in `docs/BENCHMARKS.md`; raw
-reports are in `bench/results/`.
+All four runs agree on every digest and count: ingest digest
+`10d8a512e155bee5`, store digest `1e3bf028ee3795e2`, and all 26 shape digests
+and counts identical. The full per-shape table and methodology are in
+`docs/BENCHMARKS.md`; raw reports are in `bench/results/`.
+
+To run the workload against the official Firestore emulator:
+
+```sh
+cd bench/emulator && npm ci
+firebase emulators:exec --only firestore --project demo-project \
+  "node bench/emulator/run.mjs --docs 20000 --queries 25"
+```
 
 ## Checks
 
-- `blood check .` — ok
-- `blood test .` — 93 passed, 0 failed
-- `blood lint .` — only `unwired_export` warnings for API-completeness helpers
-  covered by tests; no other warnings.
+```sh
+blood check .
+blood test .
+blood lint .
+```
+
+`blood check .` typechecks the workspace, `blood test .` runs the test suite,
+and `blood lint .` reports no findings (`blood-lint.json` allows the
+`unwired_export` rule for API-completeness helpers covered by tests).
 
 ## License
 

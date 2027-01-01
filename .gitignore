@@ -8,3 +8,6 @@ fireblood-bench
 *.dylib
 *.dSYM/
 .DS_Store
+node_modules/
+firestore-debug.log
+firebase-debug.log

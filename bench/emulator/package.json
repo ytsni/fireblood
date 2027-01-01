@@ -1,0 +1,11 @@
+{
+  "name": "fireblood-emulator-bench",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Runs the Fireblood benchmark workload against the official Firestore emulator",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@google-cloud/firestore": "^7.11.6"
+  }
+}
