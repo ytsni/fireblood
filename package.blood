@@ -2,7 +2,7 @@
 /// query engine in Blood.
 Package {
     name: "fireblood"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Fs, .Env]
 }

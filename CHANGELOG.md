@@ -1,3 +1,10 @@
+## [0.1.1](https://github.com/ytsni/fireblood/compare/v0.1.0...v0.1.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* require verify preconditions and report verify update times ([aecaae5](https://github.com/ytsni/fireblood/commit/aecaae5af8175f64d81b7033215382ff299b271b32dddf7ae80783fd1036bcc0))
+
 # Changelog
 
 ## 0.1.0
