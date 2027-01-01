@@ -1039,3 +1039,28 @@ test "transaction showMissing tracks descendant placeholder changes" {
         assert st3 == 409 && emu_str(err.get("error") ?? .Null, "status") == "ABORTED"
     }
 }
+
+test "emulator persists auth and storage state across restarts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir: str = "/persist"
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st, _) = emu_call_auth(mut state, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-project/accounts", "{\"localId\":\"u1\",\"email\":\"a@example.com\",\"password\":\"secret123\"}", "owner")
+        assert st == 200
+        let (st2, _) = emu_call_auth(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=dir%2Fa.txt&uploadType=media", "hello", "owner")
+        assert st2 == 200
+        // Reopen from the same directory.
+        let state2: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st3, lookup) = emu_call_auth(mut state2, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-project/accounts:lookup", "{\"localId\":[\"u1\"]}", "owner")
+        assert st3 == 200
+        let users: std.json.Value = lookup.get("users") ?? .Null
+        assert users.len() == 1
+        let (st4, meta) = emu_call_auth(mut state2, "GET", "/v0/b/demo-project.appspot.com/o/dir%2Fa.txt", "", "owner")
+        assert st4 == 200 && emu_str(meta, "name") == "dir/a.txt"
+        // A new upload after restart continues the generation counter.
+        let (st5, meta2) = emu_call_auth(mut state2, "POST", "/v0/b/demo-project.appspot.com/o?name=dir%2Fb.txt&uploadType=media", "world", "owner")
+        assert st5 == 200
+        let gen1: str = emu_str(meta, "generation")
+        let gen2: str = emu_str(meta2, "generation")
+        assert gen1 != gen2
+    }
+}

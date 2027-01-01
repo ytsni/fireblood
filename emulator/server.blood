@@ -22,14 +22,58 @@ pub struct EmulatorState {
 /// 270-second transaction limit.
 const TX_IDLE_NS: u64 = 270_000_000_000
 
+priv fn load_auth_state(project: str, dir: str) -> AuthState needs { std.sys.Fs } {
+    let path: str = "${dir}/auth.json"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { e => { let _ = e; false } }
+    if !exists { return auth_state_new(project) }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => { let _ = e; return auth_state_new(project) } }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { e => { let _ = e; return auth_state_new(project) } }
+    auth_state_decode(project, text)
+}
+
+priv fn load_storage_state(project: str, dir: str) -> StorageState needs { std.sys.Fs } {
+    let path: str = "${dir}/storage.json"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { e => { let _ = e; false } }
+    if !exists { return storage_state_new(project) }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { e => { let _ = e; return storage_state_new(project) } }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { e => { let _ = e; return storage_state_new(project) } }
+    storage_state_decode(project, text)
+}
+
+priv fn persist_auth_state(state: EmulatorState) needs { std.sys.Fs } {
+    match state.disk_dir {
+        .Some(dir) => {
+            let path: str = "${dir}/auth.json"
+            let bytes: Vec<u8> = std.bytes.of_str(auth_state_encode(state.auth))
+            let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { e => { let _ = e; false } }
+        }
+        .None => {}
+    }
+}
+
+priv fn persist_storage_state(state: EmulatorState) needs { std.sys.Fs } {
+    match state.disk_dir {
+        .Some(dir) => {
+            let path: str = "${dir}/storage.json"
+            let bytes: Vec<u8> = std.bytes.of_str(storage_state_encode(state.storage))
+            let _ = try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { e => { let _ = e; false } }
+        }
+        .None => {}
+    }
+}
+
 /// Creates an emulator state, opening the disk store when `disk_dir` is set.
 pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>) -> EmulatorState needs { std.sys.Fs } fails { DiskError } {
     let database: str = "${project}/${database_id}"
     let store: Store = Store.new(database)
+    let auth: AuthState = auth_state_new(project)
+    let storage: StorageState = storage_state_new(project)
     match disk_dir {
         .Some(dir) => {
             let d: DiskStore = DiskStore.open(dir, database)?
             store = d.store
+            auth = load_auth_state(project, dir)
+            storage = load_storage_state(project, dir)
         }
         .None => {}
     }
@@ -44,8 +88,8 @@ pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>)
         next_tx: 1
         next_doc: 1
         wal_broken: false
-        auth: auth_state_new(project)
-        storage: storage_state_new(project)
+        auth
+        storage
         rules: rules_empty()
     }
 }
@@ -2231,11 +2275,17 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
     }
     // Auth and Storage own their own paths and return .None for everything else.
     match auth_route(mut state.auth, req) {
-        .Some(resp) => return resp,
+        .Some(resp) => {
+            if req.method != "GET" && req.method != "OPTIONS" { persist_auth_state(state) }
+            return resp
+        }
         .None => {}
     }
     match storage_route(mut state.storage, req) {
-        .Some(resp) => return resp,
+        .Some(resp) => {
+            if req.method != "GET" && req.method != "OPTIONS" { persist_storage_state(state) }
+            return resp
+        }
         .None => {}
     }
     // Firestore document and collection IDs cannot contain `/`, so an encoded

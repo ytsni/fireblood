@@ -1507,3 +1507,187 @@ pub fn storage_route(mut state: StorageState, req: HttpRequest) -> Option<HttpRe
         storage_dispatch(mut state, req)?
     } catch { e => .Some(storage_error_response(e)) }
 }
+
+// --- persistence ---
+
+priv fn storage_json_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn storage_json_u64(v: std.json.Value, key: str) -> u64 {
+    let n: i64 = (v.get(key) ?? .Null).as_i64() ?? 0
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn storage_json_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+priv fn storage_encode_opt_str(mut o: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    match value {
+        .Some(s) => o.push(key, .Str { value: s.clone() }),
+        .None => o.push(key, .Null)
+    }
+}
+
+priv fn storage_encode_meta(m: ObjectMeta) -> std.json.Value {
+    let o = std.json.object()
+    storage_encode_opt_str(mut o, "content_type", m.content_type)
+    let cm = std.json.object()
+    m.custom_metadata.for_each { k, v => cm.push(k.clone(), .Str { value: v.clone() }) }
+    o.push("custom_metadata", cm.finish())
+    storage_encode_opt_str(mut o, "cache_control", m.cache_control)
+    storage_encode_opt_str(mut o, "content_disposition", m.content_disposition)
+    storage_encode_opt_str(mut o, "content_encoding", m.content_encoding)
+    storage_encode_opt_str(mut o, "content_language", m.content_language)
+    o.finish()
+}
+
+priv fn storage_decode_meta(v: std.json.Value) -> ObjectMeta {
+    let cm: Map<str, str> = Map.new<str, str>()
+    match v.get_view("custom_metadata") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let val: str = values.get(i).as_str() ?? ""
+                cm.insert(keys.get(i).clone(), val)
+            }
+        }
+        _ => {}
+    }
+    ObjectMeta {
+        content_type: storage_json_opt_str(v, "content_type")
+        custom_metadata: cm
+        cache_control: storage_json_opt_str(v, "cache_control")
+        content_disposition: storage_json_opt_str(v, "content_disposition")
+        content_encoding: storage_json_opt_str(v, "content_encoding")
+        content_language: storage_json_opt_str(v, "content_language")
+    }
+}
+
+/// Encodes the Storage emulator state as JSON for disk persistence.
+pub fn storage_state_encode(state: StorageState) -> str {
+    let o = std.json.object()
+    let objects = std.json.object()
+    state.objects.for_each { k, obj => {
+        let s = std.json.object()
+        s.push("name", .Str { value: obj.name.clone() })
+        s.push("bucket", .Str { value: obj.bucket.clone() })
+        s.push("content", .Str { value: std.enc.base64_str(obj.content.view_of(), .Standard) })
+        s.push("content_type", .Str { value: obj.content_type.clone() })
+        s.push("generation", std.json.Value.from_u64(obj.generation))
+        s.push("metageneration", std.json.Value.from_u64(obj.metageneration))
+        s.push("time_created", .Str { value: obj.time_created.clone() })
+        s.push("updated", .Str { value: obj.updated.clone() })
+        s.push("md5_hash", .Str { value: obj.md5_hash.clone() })
+        s.push("crc32c", .Str { value: obj.crc32c.clone() })
+        s.push("etag", .Str { value: obj.etag.clone() })
+        s.push("download_token", .Str { value: obj.download_token.clone() })
+        let cm = std.json.object()
+        obj.custom_metadata.for_each { mk, mv => cm.push(mk.clone(), .Str { value: mv.clone() }) }
+        s.push("custom_metadata", cm.finish())
+        storage_encode_opt_str(mut s, "cache_control", obj.cache_control)
+        storage_encode_opt_str(mut s, "content_disposition", obj.content_disposition)
+        storage_encode_opt_str(mut s, "content_encoding", obj.content_encoding)
+        storage_encode_opt_str(mut s, "content_language", obj.content_language)
+        objects.push(k.clone(), s.finish())
+    } }
+    o.push("objects", objects.finish())
+    let uploads = std.json.object()
+    state.uploads.for_each { k, up => {
+        let s = std.json.object()
+        s.push("bucket", .Str { value: up.bucket.clone() })
+        s.push("name", .Str { value: up.name.clone() })
+        s.push("content_type", .Str { value: up.content_type.clone() })
+        s.push("meta", storage_encode_meta(up.meta))
+        s.push("received", .Str { value: std.enc.base64_str(up.received.view_of(), .Standard) })
+        match up.if_generation_match {
+            .Some(g) => s.push("if_generation_match", std.json.Value.from_u64(g)),
+            .None => s.push("if_generation_match", .Null)
+        }
+        uploads.push(k.clone(), s.finish())
+    } }
+    o.push("uploads", uploads.finish())
+    o.push("next_generation", std.json.Value.from_u64(state.next_generation))
+    o.push("next_upload", std.json.Value.from_u64(state.next_upload))
+    o.finish().encode()
+}
+
+/// Decodes Storage emulator state encoded by `storage_state_encode`.
+pub fn storage_state_decode(project: str, text: str) -> StorageState {
+    let state: StorageState = storage_state_new(project)
+    let v: std.json.Value = std.json.decode<std.json.Value>(text) ?? .Null
+    if v is .Null { return state }
+    match v.get_view("objects") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let item: std.json.Value = values.get(i).clone()
+                let content: Vec<u8> = try { std.enc.base64_decode_vec(storage_json_str(item, "content"), .Standard)? } catch { e => { let _ = e; Vec.new<u8>() } }
+                let cm: Map<str, str> = Map.new<str, str>()
+                match item.get_view("custom_metadata") {
+                    .Some(.Object { keys: mk, values: mv }) => {
+                        for j in 0..mk.len() {
+                            let val: str = mv.get(j).as_str() ?? ""
+                            cm.insert(mk.get(j).clone(), val)
+                        }
+                    }
+                    _ => {}
+                }
+                let obj: StorageObject = StorageObject {
+                    name: storage_json_str(item, "name")
+                    bucket: storage_json_str(item, "bucket")
+                    content
+                    content_type: storage_json_str(item, "content_type")
+                    generation: storage_json_u64(item, "generation")
+                    metageneration: storage_json_u64(item, "metageneration")
+                    time_created: storage_json_str(item, "time_created")
+                    updated: storage_json_str(item, "updated")
+                    md5_hash: storage_json_str(item, "md5_hash")
+                    crc32c: storage_json_str(item, "crc32c")
+                    etag: storage_json_str(item, "etag")
+                    download_token: storage_json_str(item, "download_token")
+                    custom_metadata: cm
+                    cache_control: storage_json_opt_str(item, "cache_control")
+                    content_disposition: storage_json_opt_str(item, "content_disposition")
+                    content_encoding: storage_json_opt_str(item, "content_encoding")
+                    content_language: storage_json_opt_str(item, "content_language")
+                }
+                state.objects.insert(keys.get(i).clone(), obj)
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("uploads") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let item: std.json.Value = values.get(i).clone()
+                let received: Vec<u8> = try { std.enc.base64_decode_vec(storage_json_str(item, "received"), .Standard)? } catch { e => { let _ = e; Vec.new<u8>() } }
+                let meta: ObjectMeta = match item.get_view("meta") {
+                    .Some(mv) => storage_decode_meta(mv.to_owned()),
+                    .None => ObjectMeta { content_type: .None, custom_metadata: Map.new<str, str>(), cache_control: .None, content_disposition: .None, content_encoding: .None, content_language: .None }
+                }
+                let if_match: Option<u64> = match item.get_view("if_generation_match") {
+                    .Some(gv) => match gv.as_i64() {
+                        .Some(n) => if n < 0 { .None } else { .Some(n.to_u64()) },
+                        .None => .None
+                    },
+                    .None => .None
+                }
+                state.uploads.insert(keys.get(i).clone(), PendingUpload {
+                    bucket: storage_json_str(item, "bucket")
+                    name: storage_json_str(item, "name")
+                    content_type: storage_json_str(item, "content_type")
+                    meta
+                    received
+                    if_generation_match: if_match
+                })
+            }
+        }
+        _ => {}
+    }
+    state.next_generation = storage_json_u64(v, "next_generation")
+    state.next_upload = storage_json_u64(v, "next_upload")
+    state
+}

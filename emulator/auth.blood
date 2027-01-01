@@ -1669,3 +1669,255 @@ pub fn auth_route(mut state: AuthState, req: HttpRequest) -> Option<HttpResponse
     }
     .None
 }
+
+// --- persistence ---
+
+priv fn auth_json_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn auth_json_bool(v: std.json.Value, key: str) -> bool {
+    (v.get(key) ?? .Null).as_bool() ?? false
+}
+
+priv fn auth_json_u64(v: std.json.Value, key: str) -> u64 {
+    let n: i64 = (v.get(key) ?? .Null).as_i64() ?? 0
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn auth_encode_provider(p: AuthProvider) -> std.json.Value {
+    let o = std.json.object()
+    o.push("provider_id", .Str { value: p.provider_id.clone() })
+    o.push("federated_id", .Str { value: p.federated_id.clone() })
+    o.push("email", .Str { value: p.email.clone() })
+    o.push("display_name", .Str { value: p.display_name.clone() })
+    o.push("photo_url", .Str { value: p.photo_url.clone() })
+    o.push("raw_id", .Str { value: p.raw_id.clone() })
+    o.push("phone_number", .Str { value: p.phone_number.clone() })
+    o.finish()
+}
+
+priv fn auth_decode_provider(v: std.json.Value) -> AuthProvider {
+    AuthProvider {
+        provider_id: auth_json_str(v, "provider_id")
+        federated_id: auth_json_str(v, "federated_id")
+        email: auth_json_str(v, "email")
+        display_name: auth_json_str(v, "display_name")
+        photo_url: auth_json_str(v, "photo_url")
+        raw_id: auth_json_str(v, "raw_id")
+        phone_number: auth_json_str(v, "phone_number")
+    }
+}
+
+priv fn auth_encode_account(a: AuthAccount) -> std.json.Value {
+    let o = std.json.object()
+    o.push("uid", .Str { value: a.uid.clone() })
+    o.push("email", .Str { value: a.email.clone() })
+    o.push("email_verified", .Bool { value: a.email_verified })
+    o.push("password", .Str { value: a.password.clone() })
+    o.push("display_name", .Str { value: a.display_name.clone() })
+    o.push("photo_url", .Str { value: a.photo_url.clone() })
+    o.push("phone_number", .Str { value: a.phone_number.clone() })
+    o.push("disabled", .Bool { value: a.disabled })
+    o.push("custom_attributes", .Str { value: a.custom_attributes.clone() })
+    o.push("valid_since", std.json.Value.from_u64(a.valid_since))
+    o.push("created_at", std.json.Value.from_u64(a.created_at))
+    o.push("last_login_at", std.json.Value.from_u64(a.last_login_at))
+    let provs = std.buf.new<std.json.Value>()
+    for i in 0..a.providers.len() { provs.push(auth_encode_provider(a.providers[i])) }
+    o.push("providers", .List { items: provs })
+    o.push("sign_in_provider", .Str { value: a.sign_in_provider.clone() })
+    o.finish()
+}
+
+priv fn auth_decode_account(v: std.json.Value) -> AuthAccount {
+    let providers: Vec<AuthProvider> = Vec.new<AuthProvider>()
+    match v.get_view("providers") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { providers.push(auth_decode_provider(items.get(i).clone())) }
+        }
+        _ => {}
+    }
+    AuthAccount {
+        uid: auth_json_str(v, "uid")
+        email: auth_json_str(v, "email")
+        email_verified: auth_json_bool(v, "email_verified")
+        password: auth_json_str(v, "password")
+        display_name: auth_json_str(v, "display_name")
+        photo_url: auth_json_str(v, "photo_url")
+        phone_number: auth_json_str(v, "phone_number")
+        disabled: auth_json_bool(v, "disabled")
+        custom_attributes: auth_json_str(v, "custom_attributes")
+        valid_since: auth_json_u64(v, "valid_since")
+        created_at: auth_json_u64(v, "created_at")
+        last_login_at: auth_json_u64(v, "last_login_at")
+        providers
+        sign_in_provider: auth_json_str(v, "sign_in_provider")
+    }
+}
+
+/// Encodes the Auth emulator state as JSON for disk persistence.
+pub fn auth_state_encode(state: AuthState) -> str {
+    let o = std.json.object()
+    let accounts = std.json.object()
+    state.accounts.for_each { k, v => accounts.push(k.clone(), auth_encode_account(v)) }
+    o.push("accounts", accounts.finish())
+    let email_index = std.json.object()
+    state.email_index.for_each { k, v => email_index.push(k.clone(), .Str { value: v.clone() }) }
+    o.push("email_index", email_index.finish())
+    let phone_index = std.json.object()
+    state.phone_index.for_each { k, v => phone_index.push(k.clone(), .Str { value: v.clone() }) }
+    o.push("phone_index", phone_index.finish())
+    let refresh = std.json.object()
+    state.refresh_tokens.for_each { k, v => {
+        let s = std.json.object()
+        s.push("uid", .Str { value: v.uid.clone() })
+        s.push("auth_time", std.json.Value.from_u64(v.auth_time))
+        s.push("provider", .Str { value: v.provider.clone() })
+        refresh.push(k.clone(), s.finish())
+    } }
+    o.push("refresh_tokens", refresh.finish())
+    let oob = std.json.object()
+    state.oob_codes.for_each { k, v => {
+        let s = std.json.object()
+        s.push("email", .Str { value: v.email.clone() })
+        s.push("code", .Str { value: v.code.clone() })
+        s.push("request_type", .Str { value: v.request_type.clone() })
+        s.push("oob_link", .Str { value: v.oob_link.clone() })
+        s.push("new_email", .Str { value: v.new_email.clone() })
+        s.push("uid", .Str { value: v.uid.clone() })
+        s.push("used", .Bool { value: v.used })
+        s.push("created_ns", std.json.Value.from_u64(v.created_ns))
+        oob.push(k.clone(), s.finish())
+    } }
+    o.push("oob_codes", oob.finish())
+    let sms = std.json.object()
+    state.sms_codes.for_each { k, v => {
+        let s = std.json.object()
+        s.push("phone_number", .Str { value: v.phone_number.clone() })
+        s.push("session_info", .Str { value: v.session_info.clone() })
+        s.push("code", .Str { value: v.code.clone() })
+        sms.push(k.clone(), s.finish())
+    } }
+    o.push("sms_codes", sms.finish())
+    let cfg = std.json.object()
+    cfg.push("email_enabled", .Bool { value: state.config.email_enabled })
+    cfg.push("password_required", .Bool { value: state.config.password_required })
+    cfg.push("anonymous_enabled", .Bool { value: state.config.anonymous_enabled })
+    cfg.push("phone_enabled", .Bool { value: state.config.phone_enabled })
+    cfg.push("email_link_enabled", .Bool { value: state.config.email_link_enabled })
+    cfg.push("allow_duplicate_emails", .Bool { value: state.config.allow_duplicate_emails })
+    let phones = std.json.object()
+    state.config.test_phone_numbers.for_each { k, v => phones.push(k.clone(), .Str { value: v.clone() }) }
+    cfg.push("test_phone_numbers", phones.finish())
+    o.push("config", cfg.finish())
+    o.push("next_uid", std.json.Value.from_u64(state.next_uid))
+    o.push("next_token", std.json.Value.from_u64(state.next_token))
+    o.push("next_oob", std.json.Value.from_u64(state.next_oob))
+    o.push("next_sms", std.json.Value.from_u64(state.next_sms))
+    o.finish().encode()
+}
+
+/// Decodes Auth emulator state encoded by `auth_state_encode`.
+pub fn auth_state_decode(project: str, text: str) -> AuthState {
+    let state: AuthState = auth_state_new(project)
+    let v: std.json.Value = std.json.decode<std.json.Value>(text) ?? .Null
+    if v is .Null { return state }
+    match v.get_view("accounts") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let acct: AuthAccount = auth_decode_account(values.get(i).clone())
+                state.accounts.insert(keys.get(i).clone(), acct)
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("email_index") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let val: str = values.get(i).as_str() ?? ""
+                state.email_index.insert(keys.get(i).clone(), val)
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("phone_index") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let val: str = values.get(i).as_str() ?? ""
+                state.phone_index.insert(keys.get(i).clone(), val)
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("refresh_tokens") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let item: std.json.Value = values.get(i).clone()
+                state.refresh_tokens.insert(keys.get(i).clone(), AuthSession {
+                    uid: auth_json_str(item, "uid")
+                    auth_time: auth_json_u64(item, "auth_time")
+                    provider: auth_json_str(item, "provider")
+                })
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("oob_codes") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let item: std.json.Value = values.get(i).clone()
+                state.oob_codes.insert(keys.get(i).clone(), AuthOob {
+                    email: auth_json_str(item, "email")
+                    code: auth_json_str(item, "code")
+                    request_type: auth_json_str(item, "request_type")
+                    oob_link: auth_json_str(item, "oob_link")
+                    new_email: auth_json_str(item, "new_email")
+                    uid: auth_json_str(item, "uid")
+                    used: auth_json_bool(item, "used")
+                    created_ns: auth_json_u64(item, "created_ns")
+                })
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("sms_codes") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let item: std.json.Value = values.get(i).clone()
+                state.sms_codes.insert(keys.get(i).clone(), AuthSms {
+                    phone_number: auth_json_str(item, "phone_number")
+                    session_info: auth_json_str(item, "session_info")
+                    code: auth_json_str(item, "code")
+                })
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("config") {
+        .Some(cfg) => {
+            let c: std.json.Value = cfg.to_owned()
+            state.config.email_enabled = auth_json_bool(c, "email_enabled")
+            state.config.password_required = auth_json_bool(c, "password_required")
+            state.config.anonymous_enabled = auth_json_bool(c, "anonymous_enabled")
+            state.config.phone_enabled = auth_json_bool(c, "phone_enabled")
+            state.config.email_link_enabled = auth_json_bool(c, "email_link_enabled")
+            state.config.allow_duplicate_emails = auth_json_bool(c, "allow_duplicate_emails")
+            match c.get_view("test_phone_numbers") {
+                .Some(.Object { keys, values }) => {
+                    for i in 0..keys.len() {
+                        let val: str = values.get(i).as_str() ?? ""
+                        state.config.test_phone_numbers.insert(keys.get(i).clone(), val)
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    state.next_uid = auth_json_u64(v, "next_uid")
+    state.next_token = auth_json_u64(v, "next_token")
+    state.next_oob = auth_json_u64(v, "next_oob")
+    state.next_sms = auth_json_u64(v, "next_sms")
+    state
+}
