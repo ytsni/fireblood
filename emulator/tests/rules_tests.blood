@@ -1,0 +1,1150 @@
+namespace fireblood;
+
+priv fn rules_test_req(service: str, method: str, path: str) -> RulesRequest {
+    RulesRequest {
+        service: service.clone()
+        method: method.clone()
+        path: path.clone()
+        database: "(default)"
+        bucket: "demo.appspot.com"
+        auth: .None
+        resource: .None
+        request_resource: .None
+        pending: Map.new<str, Option<Map<str, Value>>>()
+        now: Timestamp { seconds: 1700000000, nanos: 0 }
+        query_limit: .None
+        query_offset: .None
+        query_order_by: Vec.new<str>()
+    }
+}
+
+priv fn rules_test_auth(uid: str) -> Option<Map<str, Value>> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("user_id", .String(uid.clone()))
+    m.insert("sub", .String(uid.clone()))
+    m.insert("email", .String("${uid}@example.com"))
+    .Some(m)
+}
+
+priv fn rules_test_admin(uid: str) -> Option<Map<str, Value>> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("user_id", .String(uid.clone()))
+    m.insert("sub", .String(uid.clone()))
+    m.insert("admin", .Boolean(true))
+    .Some(m)
+}
+
+priv fn rules_test_allow(r: Ruleset, req: RulesRequest) -> bool {
+    let store: Store = Store.new("demo-project/(default)")
+    match rules_evaluate(r, req, store) {
+        .Allow => true,
+        .Deny => false
+    }
+}
+
+priv fn rules_test_allow_store(r: Ruleset, req: RulesRequest, store: Store) -> bool {
+    match rules_evaluate(r, req, store) {
+        .Allow => true,
+        .Deny => false
+    }
+}
+
+priv fn rules_test_parse_fails(text: str) -> bool {
+    try {
+        let _ = rules_parse(text)?
+        false
+    } catch {
+        RulesError.Syntax { .. } => true
+    }
+}
+
+test "rules parse realistic firestore rules" {
+    let text: str = r#"rules_version = '2';
+// Sample app rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+      allow create: if isOwner(uid)
+                    && request.resource.data.keys().hasOnly(['name', 'email', 'createdAt'])
+                    && request.resource.data.name is string
+                    && request.resource.data.name.size() > 0
+                    && request.resource.data.name.size() <= 80;
+      allow update: if isOwner(uid)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if isOwner(uid);
+
+      match /posts/{postId} {
+        allow read: if isOwner(uid) || resource.data.public == true;
+        allow write: if isOwner(uid)
+                     && request.resource.data.title is string
+                     && request.resource.data.title.size() <= 120;
+      }
+    }
+
+    match /orgs/{orgId} {
+      function isMember() {
+        return isSignedIn() && exists(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid));
+      }
+      allow read: if isMember();
+      allow write: if isAdmin();
+      match /members/{memberId} {
+        allow read: if isMember() || isOwner(memberId);
+        allow write: if isAdmin();
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    assert !rules_is_empty(r)
+    // Unauthenticated read denied.
+    let req: RulesRequest = rules_test_req("firestore", "get", "users/alice")
+    assert !rules_test_allow(r, req)
+    // Owner read allowed.
+    let req2: RulesRequest = rules_test_req("firestore", "get", "users/alice")
+    req2.auth = rules_test_auth("alice")
+    assert rules_test_allow(r, req2)
+    // Other user denied.
+    let req3: RulesRequest = rules_test_req("firestore", "get", "users/alice")
+    req3.auth = rules_test_auth("bob")
+    assert !rules_test_allow(r, req3)
+    // Admin read allowed.
+    let req4: RulesRequest = rules_test_req("firestore", "get", "users/alice")
+    req4.auth = rules_test_admin("root")
+    assert rules_test_allow(r, req4)
+    // Create with valid fields allowed.
+    let req5: RulesRequest = rules_test_req("firestore", "create", "users/alice")
+    req5.auth = rules_test_auth("alice")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    f.insert("name", .String("Alice"))
+    f.insert("email", .String("alice@example.com"))
+    req5.request_resource = .Some(f.clone())
+    assert rules_test_allow(r, req5)
+    // Create with extra field denied.
+    let req6: RulesRequest = rules_test_req("firestore", "create", "users/alice")
+    req6.auth = rules_test_auth("alice")
+    let f2: Map<str, Value> = Map.new<str, Value>()
+    f2.insert("name", .String("Alice"))
+    f2.insert("role", .String("admin"))
+    req6.request_resource = .Some(f2.clone())
+    assert !rules_test_allow(r, req6)
+    // Update changing only name allowed.
+    let old: Map<str, Value> = Map.new<str, Value>()
+    old.insert("name", .String("Alice"))
+    old.insert("email", .String("alice@example.com"))
+    let req7: RulesRequest = rules_test_req("firestore", "update", "users/alice")
+    req7.auth = rules_test_auth("alice")
+    let newf: Map<str, Value> = Map.new<str, Value>()
+    newf.insert("name", .String("Alicia"))
+    newf.insert("email", .String("alice@example.com"))
+    req7.resource = .Some(old.clone())
+    req7.request_resource = .Some(newf.clone())
+    assert rules_test_allow(r, req7)
+    // Update changing email denied.
+    let req8: RulesRequest = rules_test_req("firestore", "update", "users/alice")
+    req8.auth = rules_test_auth("alice")
+    let newf2: Map<str, Value> = Map.new<str, Value>()
+    newf2.insert("name", .String("Alice"))
+    newf2.insert("email", .String("other@example.com"))
+    req8.resource = .Some(old.clone())
+    req8.request_resource = .Some(newf2.clone())
+    assert !rules_test_allow(r, req8)
+    // Delete by owner allowed, by other denied.
+    let req9: RulesRequest = rules_test_req("firestore", "delete", "users/alice")
+    req9.auth = rules_test_auth("alice")
+    req9.resource = .Some(old.clone())
+    assert rules_test_allow(r, req9)
+    let req10: RulesRequest = rules_test_req("firestore", "delete", "users/alice")
+    req10.auth = rules_test_auth("bob")
+    req10.resource = .Some(old.clone())
+    assert !rules_test_allow(r, req10)
+    // Nested posts: public post readable by anyone, private only by owner.
+    let post: Map<str, Value> = Map.new<str, Value>()
+    post.insert("public", .Boolean(true))
+    post.insert("title", .String("Hello"))
+    let req11: RulesRequest = rules_test_req("firestore", "get", "users/alice/posts/p1")
+    req11.resource = .Some(post.clone())
+    assert rules_test_allow(r, req11)
+    let post2: Map<str, Value> = Map.new<str, Value>()
+    post2.insert("public", .Boolean(false))
+    post2.insert("title", .String("Secret"))
+    let req12: RulesRequest = rules_test_req("firestore", "get", "users/alice/posts/p1")
+    req12.resource = .Some(post2.clone())
+    assert !rules_test_allow(r, req12)
+    let req13: RulesRequest = rules_test_req("firestore", "get", "users/alice/posts/p1")
+    req13.auth = rules_test_auth("alice")
+    req13.resource = .Some(post2.clone())
+    assert rules_test_allow(r, req13)
+    // Catch-all denies unknown paths.
+    let req14: RulesRequest = rules_test_req("firestore", "get", "other/doc")
+    req14.auth = rules_test_auth("alice")
+    assert !rules_test_allow(r, req14)
+    // Wrong service denied.
+    let req15: RulesRequest = rules_test_req("storage", "get", "users/alice")
+    req15.auth = rules_test_auth("alice")
+    assert !rules_test_allow(r, req15)
+}
+
+test "rules empty ruleset allows everything" {
+    let r: Ruleset = rules_empty()
+    assert rules_is_empty(r)
+    let store: Store = Store.new("demo-project/(default)")
+    let req: RulesRequest = rules_test_req("firestore", "delete", "anything/here")
+    match rules_evaluate(r, req, store) {
+        .Allow => {}
+        .Deny => assert false
+    }
+    let req2: RulesRequest = rules_test_req("storage", "create", "a/b")
+    match rules_evaluate(r, req2, store) {
+        .Allow => {}
+        .Deny => assert false
+    }
+}
+
+test "rules resource data owner checks" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow read, update, delete: if request.auth != null && resource.data.owner == request.auth.uid;
+      allow create: if request.auth != null && request.resource.data.owner == request.auth.uid;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let owned: Map<str, Value> = Map.new<str, Value>()
+    owned.insert("owner", .String("alice"))
+    owned.insert("text", .String("hi"))
+    // Owner can read, update, delete.
+    let req: RulesRequest = rules_test_req("firestore", "get", "notes/n1")
+    req.auth = rules_test_auth("alice")
+    req.resource = .Some(owned.clone())
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("firestore", "update", "notes/n1")
+    req2.auth = rules_test_auth("alice")
+    req2.resource = .Some(owned.clone())
+    req2.request_resource = .Some(owned.clone())
+    assert rules_test_allow(r, req2)
+    let req3: RulesRequest = rules_test_req("firestore", "delete", "notes/n1")
+    req3.auth = rules_test_auth("alice")
+    req3.resource = .Some(owned.clone())
+    assert rules_test_allow(r, req3)
+    // Other user denied.
+    let req4: RulesRequest = rules_test_req("firestore", "get", "notes/n1")
+    req4.auth = rules_test_auth("bob")
+    req4.resource = .Some(owned.clone())
+    assert !rules_test_allow(r, req4)
+    // Unauthenticated denied.
+    let req5: RulesRequest = rules_test_req("firestore", "get", "notes/n1")
+    req5.resource = .Some(owned.clone())
+    assert !rules_test_allow(r, req5)
+    // Create requires owner field to match.
+    let req6: RulesRequest = rules_test_req("firestore", "create", "notes/n1")
+    req6.auth = rules_test_auth("alice")
+    req6.request_resource = .Some(owned.clone())
+    assert rules_test_allow(r, req6)
+    let req7: RulesRequest = rules_test_req("firestore", "create", "notes/n1")
+    req7.auth = rules_test_auth("bob")
+    req7.request_resource = .Some(owned.clone())
+    assert !rules_test_allow(r, req7)
+    // Create with no resource is denied (resource.data errors).
+    let req8: RulesRequest = rules_test_req("firestore", "create", "notes/n1")
+    req8.auth = rules_test_auth("alice")
+    assert !rules_test_allow(r, req8)
+}
+
+test "rules get and exists against store" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /orgs/{orgId} {
+      function isMember() {
+        return request.auth != null && exists(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid));
+      }
+      allow read: if isMember();
+      allow write: if request.auth != null && get(/databases/$(database)/documents/orgs/$(orgId)).data.owner == request.auth.uid;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let store: Store = Store.new("demo-project/(default)")
+    let org: Map<str, Value> = Map.new<str, Value>()
+    org.insert("owner", .String("alice"))
+    let _ = store.set("orgs/acme", org.clone())?
+    let member: Map<str, Value> = Map.new<str, Value>()
+    member.insert("role", .String("member"))
+    let _ = store.set("orgs/acme/members/bob", member.clone())?
+    // Bob is a member: read allowed.
+    let req: RulesRequest = rules_test_req("firestore", "get", "orgs/acme")
+    req.auth = rules_test_auth("bob")
+    assert rules_test_allow_store(r, req, store)
+    // Carol is not a member: read denied.
+    let req2: RulesRequest = rules_test_req("firestore", "get", "orgs/acme")
+    req2.auth = rules_test_auth("carol")
+    assert !rules_test_allow_store(r, req2, store)
+    // Alice owns the org: write allowed via get().
+    let req3: RulesRequest = rules_test_req("firestore", "update", "orgs/acme")
+    req3.auth = rules_test_auth("alice")
+    assert rules_test_allow_store(r, req3, store)
+    // Bob does not own the org: write denied.
+    let req4: RulesRequest = rules_test_req("firestore", "update", "orgs/acme")
+    req4.auth = rules_test_auth("bob")
+    assert !rules_test_allow_store(r, req4, store)
+    // get() on a missing document returns null; exists() false.
+    let req5: RulesRequest = rules_test_req("firestore", "update", "orgs/missing")
+    req5.auth = rules_test_auth("alice")
+    assert !rules_test_allow_store(r, req5, store)
+}
+
+test "rules get returns resource map with data id and name" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /a/{id} {
+      allow read: if get(/databases/$(database)/documents/a/$(id)).data.owner == request.auth.uid
+        && get(/databases/$(database)/documents/a/$(id)).id == id
+        && get(/databases/$(database)/documents/a/$(id)).__name__ == /databases/$(database)/documents/a/$(id);
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let store: Store = Store.new("demo-project/(default)")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    f.insert("owner", .String("alice"))
+    let _ = store.set("a/x", f.clone())?
+    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+    req.auth = rules_test_auth("alice")
+    assert rules_test_allow_store(r, req, store)
+    let req2: RulesRequest = rules_test_req("firestore", "get", "a/x")
+    req2.auth = rules_test_auth("bob")
+    assert !rules_test_allow_store(r, req2, store)
+}
+
+test "rules get missing document returns null" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /a/{id} {
+      allow read: if get(/databases/$(database)/documents/a/$(id)) == null && exists(/databases/$(database)/documents/a/$(id)) == false;
+      allow write: if get(/databases/$(database)/documents/a/$(id)) != null && exists(/databases/$(database)/documents/a/$(id));
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let store: Store = Store.new("demo-project/(default)")
+    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+    assert rules_test_allow_store(r, req, store)
+    let req2: RulesRequest = rules_test_req("firestore", "create", "a/x")
+    assert !rules_test_allow_store(r, req2, store)
+    let f: Map<str, Value> = Map.new<str, Value>()
+    let _ = store.set("a/x", f.clone())?
+    assert !rules_test_allow_store(r, req, store)
+    assert rules_test_allow_store(r, req2, store)
+}
+
+test "rules get with wrong database denies" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /a/{id} {
+      allow read: if get(/databases/other/documents/a/$(id)) != null;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let store: Store = Store.new("demo-project/(default)")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    let _ = store.set("a/x", f.clone())?
+    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+    assert !rules_test_allow_store(r, req, store)
+}
+
+test "rules getAfter consults pending writes" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /counters/{id} {
+      allow update: if request.auth != null
+        && getAfter(/databases/$(database)/documents/counters/$(id)).data.value == resource.data.value + 1;
+      allow create: if request.auth != null
+        && existsAfter(/databases/$(database)/documents/counters/$(id)) == false;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let store: Store = Store.new("demo-project/(default)")
+    let old: Map<str, Value> = Map.new<str, Value>()
+    old.insert("value", .Integer(1))
+    let _ = store.set("counters/c1", old.clone())?
+    let req: RulesRequest = rules_test_req("firestore", "update", "counters/c1")
+    req.auth = rules_test_auth("alice")
+    req.resource = .Some(old.clone())
+    let pending_fields: Map<str, Value> = Map.new<str, Value>()
+    pending_fields.insert("value", .Integer(2))
+    req.pending.insert("counters/c1", .Some(pending_fields.clone()))
+    assert rules_test_allow_store(r, req, store)
+    // Pending value that does not increment is denied.
+    let req2: RulesRequest = rules_test_req("firestore", "update", "counters/c1")
+    req2.auth = rules_test_auth("alice")
+    req2.resource = .Some(old.clone())
+    let pending2: Map<str, Value> = Map.new<str, Value>()
+    pending2.insert("value", .Integer(5))
+    req2.pending.insert("counters/c1", .Some(pending2.clone()))
+    assert !rules_test_allow_store(r, req2, store)
+    // Pending delete: getAfter returns null, existsAfter false.
+    let req3: RulesRequest = rules_test_req("firestore", "create", "counters/c2")
+    req3.auth = rules_test_auth("alice")
+    req3.pending.insert("counters/c2", .None)
+    assert rules_test_allow_store(r, req3, store)
+}
+
+test "rules functions and let bindings" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function double(n) {
+      return n * 2;
+    }
+    function isEven(n) {
+      return n % 2 == 0;
+    }
+    match /items/{id} {
+      let minQty = 2;
+      function allowedQty(q) {
+        let doubled = double(q);
+        return doubled >= minQty * 2 && isEven(q);
+      }
+      allow create: if request.auth != null && allowedQty(request.resource.data.qty);
+      allow read: if true;
+    }
+    match /loop/{id} {
+      function recurse(n) {
+        return recurse(n + 1);
+      }
+      allow read: if recurse(0) == 0;
+      allow write: if true;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "create", "items/i1")
+    req.auth = rules_test_auth("alice")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    f.insert("qty", .Integer(4))
+    req.request_resource = .Some(f.clone())
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("firestore", "create", "items/i1")
+    req2.auth = rules_test_auth("alice")
+    let f2: Map<str, Value> = Map.new<str, Value>()
+    f2.insert("qty", .Integer(3))
+    req2.request_resource = .Some(f2.clone())
+    assert !rules_test_allow(r, req2)
+    // Recursion is cut off and denies instead of crashing.
+    let req3: RulesRequest = rules_test_req("firestore", "get", "loop/x")
+    assert !rules_test_allow(r, req3)
+    // Other method in the same block still allowed.
+    let req4: RulesRequest = rules_test_req("firestore", "create", "loop/x")
+    assert rules_test_allow(r, req4)
+}
+
+test "rules string regex and collection methods" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /r/{id} {
+      allow read: if request.resource.data.name.matches('^[a-z][a-z0-9_]{2,7}$')
+        && request.resource.data.name.matches('^[^0-9].*')
+        && request.resource.data.email.matches('.*@example\\.com')
+        && request.resource.data.code.matches('(ab|cd)+[0-9]{2}')
+        && request.resource.data.tag.matches('\\w+')
+        && request.resource.data.tag.matches('\\d+') == false;
+      allow write: if request.resource.data.tags.hasAll(['a', 'b'])
+        && request.resource.data.tags.hasAny(['c'])
+        && request.resource.data.tags.hasOnly(['a', 'b', 'c'])
+        && request.resource.data.tags.size() == 3
+        && 'a' in request.resource.data.tags
+        && 'z' in request.resource.data.tags == false
+        && request.resource.data.tags.toSet().size() == 3
+        && request.resource.data.tags.removeAll(['c']).size() == 2
+        && request.resource.data.tags.concat(['d']).size() == 4
+        && request.resource.data.tags.join('-') == 'a-b-c';
+      allow delete: if request.resource.data.text.split('[0-9]').size() == 3
+        && request.resource.data.text.replace('[0-9]', 'X') == 'aXbXc'
+        && request.resource.data.text.lower() == 'a1b2c'
+        && request.resource.data.text.upper() == 'A1B2C'
+        && request.resource.data.text.trim() == 'a1b2c'
+        && request.resource.data.text.size() == 5
+        && request.resource.data.text.toUtf8().size() == 5;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "r/x")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    f.insert("name", .String("abc_1"))
+    f.insert("email", .String("alice@example.com"))
+    f.insert("code", .String("abcd12"))
+    f.insert("tag", .String("abc"))
+    req.request_resource = .Some(f.clone())
+    assert rules_test_allow(r, req)
+    // Bad name (starts with digit) denied.
+    let req2: RulesRequest = rules_test_req("firestore", "get", "r/x")
+    let f2: Map<str, Value> = Map.new<str, Value>()
+    f2.insert("name", .String("1abc"))
+    f2.insert("email", .String("alice@example.com"))
+    f2.insert("code", .String("abcd12"))
+    f2.insert("tag", .String("abc"))
+    req2.request_resource = .Some(f2.clone())
+    assert !rules_test_allow(r, req2)
+    // Write rule with list methods.
+    let req3: RulesRequest = rules_test_req("firestore", "create", "r/x")
+    let f3: Map<str, Value> = Map.new<str, Value>()
+    let tags: Vec<Value> = [.String("a"), .String("b"), .String("c")]
+    f3.insert("tags", .Array(tags))
+    req3.request_resource = .Some(f3.clone())
+    assert rules_test_allow(r, req3)
+    // Delete rule with string methods.
+    let req4: RulesRequest = rules_test_req("firestore", "delete", "r/x")
+    let f4: Map<str, Value> = Map.new<str, Value>()
+    f4.insert("text", .String("a1b2c"))
+    req4.request_resource = .Some(f4.clone())
+    assert rules_test_allow(r, req4)
+}
+
+test "rules regex features" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /re/{id} {
+      allow read: if 'abc'.matches('abc')
+        && 'abc'.matches('a.c')
+        && 'abc'.matches('^abc$')
+        && 'abc'.matches('(a|z)bc')
+        && 'abc'.matches('a.*?c')
+        && 'aaab'.matches('a{2,3}b')
+        && 'ab'.matches('a{2,3}b') == false
+        && 'a1b'.matches('a\\db')
+        && 'a1b'.matches('a[0-9]b')
+        && 'axb'.matches('a[^0-9]b')
+        && 'a b'.matches('a\\sb')
+        && 'a_b'.matches('a\\wb')
+        && 'aXb'.matches('a\\Wb') == false
+        && 'a1b'.matches('a\\Db') == false
+        && 'a b'.matches('a\\Sb') == false
+        && 'a-b'.matches('a\\-b')
+        && 'a.b'.matches('a\\.b')
+        && 'a+b'.matches('a\\+b')
+        && 'ABC'.matches('(?i)abc')
+        && 'abc'.matches('b') == false
+        && 'abc'.matches('.*b.*');
+      allow write: if 'a1b2c'.split('[0-9]').hasAll(['a', 'b', 'c'])
+        && 'abc'.replace('(b)', '[$1]') == 'a[b]c'
+        && 'abcb'.replace('b', 'X') == 'aXcX'
+        && 'abc'.replace('z', 'X') == 'abc';
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "re/x")
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("firestore", "create", "re/x")
+    assert rules_test_allow(r, req2)
+}
+
+test "rules storage rules" {
+    let text: str = r#"rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isImage() {
+      return request.resource.contentType.matches('image/.*');
+    }
+    match /avatars/{fileName} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && request.resource.size < 1024 * 1024
+        && isImage()
+        && request.resource.name == 'avatars/' + fileName
+        && request.resource.metadata.owner == request.auth.uid
+        && request.path == /b/$(bucket)/o/avatars/$(fileName);
+    }
+    match /private/{allPaths=**} {
+      allow read: if request.auth != null && allPaths == /docs/a/b.txt;
+      allow write: if false;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let custom: Map<str, Value> = Map.new<str, Value>()
+    custom.insert("owner", .String("alice"))
+    let meta: Map<str, Value> = Map.new<str, Value>()
+    meta.insert("name", .String("avatars/a.png"))
+    meta.insert("bucket", .String("demo.appspot.com"))
+    meta.insert("contentType", .String("image/png"))
+    meta.insert("size", .Integer(2048))
+    meta.insert("metadata", .Map(Box.new(custom.clone())))
+    let req: RulesRequest = rules_test_req("storage", "create", "avatars/a.png")
+    req.auth = rules_test_auth("alice")
+    req.request_resource = .Some(meta.clone())
+    assert rules_test_allow(r, req)
+    // Too large denied.
+    let req2: RulesRequest = rules_test_req("storage", "create", "avatars/a.png")
+    req2.auth = rules_test_auth("alice")
+    let meta2: Map<str, Value> = Map.new<str, Value>()
+    meta2.insert("name", .String("avatars/a.png"))
+    meta2.insert("contentType", .String("image/png"))
+    meta2.insert("size", .Integer(2000000))
+    meta2.insert("metadata", .Map(Box.new(custom.clone())))
+    req2.request_resource = .Some(meta2.clone())
+    assert !rules_test_allow(r, req2)
+    // Wrong content type denied.
+    let req3: RulesRequest = rules_test_req("storage", "create", "avatars/a.png")
+    req3.auth = rules_test_auth("alice")
+    let meta3: Map<str, Value> = Map.new<str, Value>()
+    meta3.insert("name", .String("avatars/a.png"))
+    meta3.insert("contentType", .String("text/plain"))
+    meta3.insert("size", .Integer(10))
+    meta3.insert("metadata", .Map(Box.new(custom.clone())))
+    req3.request_resource = .Some(meta3.clone())
+    assert !rules_test_allow(r, req3)
+    // Unauthenticated write denied; read allowed.
+    let req4: RulesRequest = rules_test_req("storage", "create", "avatars/a.png")
+    req4.request_resource = .Some(meta.clone())
+    assert !rules_test_allow(r, req4)
+    let req5: RulesRequest = rules_test_req("storage", "get", "avatars/a.png")
+    assert rules_test_allow(r, req5)
+    // Multi-segment wildcard binds a path.
+    let req6: RulesRequest = rules_test_req("storage", "get", "private/docs/a/b.txt")
+    req6.auth = rules_test_auth("alice")
+    assert rules_test_allow(r, req6)
+    let req7: RulesRequest = rules_test_req("storage", "get", "private/other/a.txt")
+    req7.auth = rules_test_auth("alice")
+    assert !rules_test_allow(r, req7)
+    // get()/exists() are not available for storage.
+    let text2: str = r#"rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read: if get(/databases/$(database)/documents/x/y) == null && exists(/databases/$(database)/documents/x/y) == false;
+    }
+  }
+}
+"#
+    let r2: Ruleset = rules_parse(text2)?
+    let req8: RulesRequest = rules_test_req("storage", "get", "a/b")
+    assert rules_test_allow(r2, req8)
+}
+
+test "rules default deny and multiple allow statements" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /a/{id} {
+      allow get: if false;
+      allow get: if request.auth != null;
+      allow list;
+      allow create: if 1 / 0 == 0;
+      allow create: if true;
+      allow update: if request.resource.data.missing == 1;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    // get: first false, second true when signed in.
+    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+    assert !rules_test_allow(r, req)
+    req.auth = rules_test_auth("alice")
+    assert rules_test_allow(r, req)
+    // list: allow without condition.
+    let req2: RulesRequest = rules_test_req("firestore", "list", "a/x")
+    assert rules_test_allow(r, req2)
+    // create: first allow errors (division by zero), second allows.
+    let req3: RulesRequest = rules_test_req("firestore", "create", "a/x")
+    assert rules_test_allow(r, req3)
+    // update: missing field errors -> deny.
+    let req4: RulesRequest = rules_test_req("firestore", "update", "a/x")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    req4.request_resource = .Some(f.clone())
+    assert !rules_test_allow(r, req4)
+    // delete: no allow statement -> deny.
+    let req5: RulesRequest = rules_test_req("firestore", "delete", "a/x")
+    assert !rules_test_allow(r, req5)
+    // Unmatched path -> deny.
+    let req6: RulesRequest = rules_test_req("firestore", "get", "b/x")
+    assert !rules_test_allow(r, req6)
+}
+
+test "rules operators and evaluation errors deny" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /ops/{id} {
+      allow read: if 1 + 2 * 3 == 7
+        && (1 + 2) * 3 == 9
+        && 7 % 3 == 1
+        && 7 / 2 == 3
+        && 7.0 / 2 == 3.5
+        && 1 == 1.0
+        && 1 < 1.5
+        && 'a' < 'b'
+        && !(2 < 1)
+        && (true ? 1 : 2) == 1
+        && (1 is int) && (1.0 is float) && (1 is number) && (1.0 is number)
+        && ('a' is string) && (true is bool) && ([] is list) && ({'a': 1} is map)
+        && (request.time is timestamp)
+        && (duration.value(1, 'h') is duration)
+        && (request.path is path)
+        && int('42') == 42 && float('1.5') == 1.5 && string(42) == '42'
+        && bool('true') == true && bool(0) == false && path('/a/b') == /a/b
+        && math.ceil(1.2) == 2 && math.floor(1.8) == 1 && math.round(1.5) == 2
+        && math.abs(-2) == 2 && math.pow(2, 3) == 8 && math.sqrt(9) == 3
+        && math.isNaN(0.0 / 0.0) && math.isInfinite(1.0 / 0.0)
+        && (1.5).ceil() == 2 && (1.5).floor() == 1 && (1.5).round() == 2 && (-2).abs() == 2
+        && (0.0 / 0.0).isNaN() && (1.0 / 0.0).isInfinite()
+        && timestamp.date(2020, 1, 2).year() == 2020
+        && timestamp.date(2020, 1, 2).month() == 1
+        && timestamp.date(2020, 1, 2).day() == 2
+        && timestamp.date(2020, 1, 2).seconds() == 0
+        && timestamp.value(1500).seconds() == 1
+        && timestamp.value(1500).nanos() == 500000000
+        && timestamp.value(1500).toMillis() == 1500
+        && timestamp.value(1500).seconds == 1
+        && timestamp.value(1577923200000).seconds == 1577923200
+        && timestamp.value(1577923200000).seconds() == 0
+        && duration.value(1, 'h').seconds() == 3600
+        && duration.time(1, 2, 3, 4).seconds() == 3723
+        && duration.time(1, 2, 3, 4).nanos() == 4
+        && (timestamp.value(0) + duration.value(1, 'h')).toMillis() == 3600000
+        && (timestamp.value(7200000) - timestamp.value(3600000)).seconds() == 3600
+        && request.path == /databases/$(database)/documents/ops/$(id)
+        && debug(1) == 1
+        && latlng.value(1.0, 2.0) is latlng
+        && [1, 2] == [1, 2]
+        && [1] != [1.0]
+        && {'a': 1} == {'a': 1}
+        && ({'a': 1} + {'b': 2}).size() == 2
+        && 'a' in {'a': 1}
+        && !('b' in {'a': 1})
+        && 1 in [1, 2]
+        && !(1 in [1.0])
+        && ({'a': 1, 'b': 2}).get('a', 0) == 1
+        && ({'a': 1}).get('z', 9) == 9
+        && ({'a': 1, 'b': 2}).keys().hasOnly(['a', 'b'])
+        && ({'a': 1, 'b': 2}).values().hasOnly([1, 2])
+        && ({'a': 1, 'b': 2}).hasAll({'a': 1})
+        && ({'a': 1}).hasAny({'a': 1})
+        && !({'a': 1}).hasAny({'b': 1})
+        && ({'a': 1}).hasOnly({'a': 1, 'b': 2})
+        && ({'a': 1, 'b': 2}).diff({'a': 1, 'b': 3}).affectedKeys().hasOnly(['b'])
+        && ({'a': 1, 'b': 2}).diff({'a': 1, 'b': 3}).changedKeys().hasOnly(['b'])
+        && ({'a': 1}).diff({'a': 1, 'b': 2}).addedKeys().hasOnly(['b'])
+        && ({'a': 1, 'b': 2}).diff({'a': 1}).removedKeys().hasOnly(['b'])
+        && ({'a': 1}).diff({'a': 1}).unchangedKeys().hasOnly(['a']);
+      allow write: if true;
+    }
+    match /err/{id} {
+      allow read: if request.resource.data.missing == 1;
+      allow write: if 9223372036854775807 + 1 > 0;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "ops/x")
+    assert rules_test_allow(r, req)
+    // Missing field errors -> deny.
+    let req2: RulesRequest = rules_test_req("firestore", "get", "err/x")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    req2.request_resource = .Some(f.clone())
+    assert !rules_test_allow(r, req2)
+    // Integer overflow errors -> deny, not a crash.
+    let req3: RulesRequest = rules_test_req("firestore", "create", "err/x")
+    assert !rules_test_allow(r, req3)
+}
+
+test "rules auth claims decode jwt payload" {
+    let header: str = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"), .UrlNoPad)
+    let payload_json: str = "{\"sub\":\"alice\",\"user_id\":\"alice\",\"email\":\"alice@example.com\",\"admin\":true,\"n\":7,\"f\":1.5,\"roles\":[\"a\",\"b\"],\"meta\":{\"x\":1}}"
+    let payload: str = std.enc.base64_str(std.bytes.of_str(payload_json), .UrlNoPad)
+    let token: str = "${header}.${payload}.sig"
+    match rules_auth_claims(token) {
+        .Some(c) => {
+            assert c.get("sub")? == .String("alice")
+            assert c.get("user_id")? == .String("alice")
+            assert c.get("email")? == .String("alice@example.com")
+            assert c.get("admin")? == .Boolean(true)
+            assert c.get("n")? == .Integer(7)
+            assert c.get("f")? == .Double(1.5)
+            match c.get("roles")? {
+                .Array(items) => {
+                    assert items.len() == 2
+                    assert items[0] == .String("a")
+                    assert items[1] == .String("b")
+                }
+                _ => assert false
+            }
+            match c.get("meta")? {
+                .Map(m) => assert m.view().get("x")? == .Integer(1)
+                _ => assert false
+            }
+        }
+        .None => assert false
+    }
+    // Padded payloads are accepted too.
+    let padded: str = std.enc.base64_str(std.bytes.of_str("{\"sub\":\"bob\"}"), .Url)
+    let token2: str = "${header}.${padded}.sig"
+    match rules_auth_claims(token2) {
+        .Some(c2) => assert c2.get("sub")? == .String("bob")
+        .None => assert false
+    }
+    // Malformed tokens return None.
+    assert rules_auth_claims("not-a-jwt") is .None
+    assert rules_auth_claims("a.b") is .None
+    assert rules_auth_claims("a.!!!.c") is .None
+    let bad_payload: str = std.enc.base64_str(std.bytes.of_str("[1,2]"), .UrlNoPad)
+    assert rules_auth_claims("a.${bad_payload}.c") is .None
+}
+
+test "rules json to value conversion" {
+    let j: std.json.Value = std.json.decode<std.json.Value>("{\"a\":1,\"b\":2.5,\"c\":true,\"d\":null,\"e\":[1,\"x\"],\"f\":{\"g\":\"h\"}}") ?? .Null
+    let v: Value = rules_json_to_value(j)
+    match v {
+        .Map(m) => {
+            assert m.view().get("a")? == .Integer(1)
+            assert m.view().get("b")? == .Double(2.5)
+            assert m.view().get("c")? == .Boolean(true)
+            assert m.view().get("d")? == .Null
+            match m.view().get("e")? {
+                .Array(items) => {
+                    assert items.len() == 2
+                    assert items[0] == .Integer(1)
+                    assert items[1] == .String("x")
+                }
+                _ => assert false
+            }
+            match m.view().get("f")? {
+                .Map(inner) => assert inner.view().get("g")? == .String("h")
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let n: Value = rules_json_to_value(.Null)
+    assert n == .Null
+    let b: Value = rules_json_to_value(.Bool { value: false })
+    assert b == .Boolean(false)
+    let s: Value = rules_json_to_value(.Str { value: "hi" })
+    assert s == .String("hi")
+}
+
+test "rules request query fields" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /q/{id} {
+      allow list: if request.query.limit <= 50
+        && request.query.offset == 0
+        && request.query.orderBy.hasOnly(['createdAt']);
+      allow get: if request.query.limit == null;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "list", "q/x")
+    req.query_limit = .Some(20)
+    req.query_offset = .Some(0)
+    req.query_order_by.push("createdAt")
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("firestore", "list", "q/x")
+    req2.query_limit = .Some(100)
+    req2.query_offset = .Some(0)
+    req2.query_order_by.push("createdAt")
+    assert !rules_test_allow(r, req2)
+    let req3: RulesRequest = rules_test_req("firestore", "get", "q/x")
+    assert rules_test_allow(r, req3)
+}
+
+test "rules parse errors return RulesError" {
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow read: if ; } }")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow read: if true } }")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow bogus: if true; } }")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow read: if 'unterminated; } }")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow read: if true; }")
+    assert rules_test_parse_fails("service cloud.unknown { match /a/{b} { allow read: if true; } }")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { function f() { let x = 1; } } }")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow read: if (1 + 2; } }")
+    assert rules_test_parse_fails("/* unterminated comment")
+    assert rules_test_parse_fails("service cloud.firestore { match /a/{b} { allow read: if 1 + ; } }")
+    // Valid minimal files parse.
+    let r1: Ruleset = rules_parse("")?
+    assert !rules_is_empty(r1)
+    let r2: Ruleset = rules_parse("rules_version = \"2\";")?
+    assert !rules_is_empty(r2)
+}
+
+test "rules nested matches and recursive wildcard" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      match /posts/{postId} {
+        allow read: if request.auth != null && request.auth.uid == uid;
+        match /comments/{commentId} {
+          allow read: if true;
+        }
+      }
+    }
+    match /public/{rest=**} {
+      allow read: if true;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "users/alice/posts/p1/comments/c1")
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("firestore", "get", "users/alice/posts/p1")
+    assert !rules_test_allow(r, req2)
+    req2.auth = rules_test_auth("alice")
+    assert rules_test_allow(r, req2)
+    // Recursive wildcard matches zero or more segments.
+    let req3: RulesRequest = rules_test_req("firestore", "get", "public/a/b/c")
+    assert rules_test_allow(r, req3)
+    let req4: RulesRequest = rules_test_req("firestore", "get", "private/a")
+    assert !rules_test_allow(r, req4)
+}
+
+test "rules resource and request resource shapes" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /docs/{id} {
+      allow create: if resource == null && request.resource != null && request.resource.id == id
+        && request.resource.__name__ == /databases/$(database)/documents/docs/$(id)
+        && request.resource.data.title is string;
+      allow update: if resource != null && request.resource != null
+        && request.resource.data.version == resource.data.version + 1;
+      allow delete: if request.resource == null && resource != null;
+      allow get: if resource != null && resource.data.title is string;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    // create
+    let req: RulesRequest = rules_test_req("firestore", "create", "docs/d1")
+    let f: Map<str, Value> = Map.new<str, Value>()
+    f.insert("title", .String("Hello"))
+    f.insert("version", .Integer(1))
+    req.request_resource = .Some(f.clone())
+    assert rules_test_allow(r, req)
+    // update
+    let old: Map<str, Value> = Map.new<str, Value>()
+    old.insert("title", .String("Hello"))
+    old.insert("version", .Integer(1))
+    let newf: Map<str, Value> = Map.new<str, Value>()
+    newf.insert("title", .String("Hello"))
+    newf.insert("version", .Integer(2))
+    let req2: RulesRequest = rules_test_req("firestore", "update", "docs/d1")
+    req2.resource = .Some(old.clone())
+    req2.request_resource = .Some(newf.clone())
+    assert rules_test_allow(r, req2)
+    // update without increment denied
+    let req3: RulesRequest = rules_test_req("firestore", "update", "docs/d1")
+    let newf2: Map<str, Value> = Map.new<str, Value>()
+    newf2.insert("title", .String("Hello"))
+    newf2.insert("version", .Integer(3))
+    req3.resource = .Some(old.clone())
+    req3.request_resource = .Some(newf2.clone())
+    assert !rules_test_allow(r, req3)
+    // delete
+    let req4: RulesRequest = rules_test_req("firestore", "delete", "docs/d1")
+    req4.resource = .Some(old.clone())
+    assert rules_test_allow(r, req4)
+    // get
+    let req5: RulesRequest = rules_test_req("firestore", "get", "docs/d1")
+    req5.resource = .Some(old.clone())
+    assert rules_test_allow(r, req5)
+    // create with existing resource denied
+    let req6: RulesRequest = rules_test_req("firestore", "create", "docs/d1")
+    req6.resource = .Some(old.clone())
+    req6.request_resource = .Some(f.clone())
+    assert !rules_test_allow(r, req6)
+}
+
+test "rules auth uid falls back to sub and token claims" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /t/{id} {
+      allow read: if request.auth != null && request.auth.uid == 'alice' && request.auth.token.email == 'alice@example.com';
+      allow write: if request.auth != null && request.auth.token.admin == true;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "t/x")
+    let claims: Map<str, Value> = Map.new<str, Value>()
+    claims.insert("sub", .String("alice"))
+    claims.insert("email", .String("alice@example.com"))
+    req.auth = .Some(claims.clone())
+    assert rules_test_allow(r, req)
+    // user_id takes precedence over sub.
+    let req2: RulesRequest = rules_test_req("firestore", "get", "t/x")
+    let claims2: Map<str, Value> = Map.new<str, Value>()
+    claims2.insert("sub", .String("bob"))
+    claims2.insert("user_id", .String("alice"))
+    claims2.insert("email", .String("alice@example.com"))
+    req2.auth = .Some(claims2.clone())
+    assert rules_test_allow(r, req2)
+    // Missing claim errors -> deny.
+    let req3: RulesRequest = rules_test_req("firestore", "get", "t/x")
+    let claims3: Map<str, Value> = Map.new<str, Value>()
+    claims3.insert("sub", .String("alice"))
+    req3.auth = .Some(claims3.clone())
+    assert !rules_test_allow(r, req3)
+    // Admin write.
+    let req4: RulesRequest = rules_test_req("firestore", "create", "t/x")
+    let claims4: Map<str, Value> = Map.new<str, Value>()
+    claims4.insert("sub", .String("root"))
+    claims4.insert("admin", .Boolean(true))
+    req4.auth = .Some(claims4.clone())
+    assert rules_test_allow(r, req4)
+}
+
+test "rules request method and time" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /m/{id} {
+      allow get: if request.method == 'get' && request.time.seconds() == 20 && request.time.minutes() == 13 && request.time.hours() == 22 && request.time.year() == 2023;
+      allow create: if request.method == 'create' && request.time.toMillis() == 1700000000000;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "m/x")
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("firestore", "create", "m/x")
+    assert rules_test_allow(r, req2)
+    let req3: RulesRequest = rules_test_req("firestore", "delete", "m/x")
+    assert !rules_test_allow(r, req3)
+}
+
+test "rules comments and double quoted version" {
+    let text: str = "/* header */\nrules_version = \"2\";\nservice cloud.firestore {\n  // line comment\n  match /databases/{database}/documents {\n    match /c/{id} { allow read: if true; /* inline */ }\n  }\n}\n"
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "c/x")
+    assert rules_test_allow(r, req)
+}
+
+test "rules file with both services" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /a/{id} { allow read: if true; }
+  }
+}
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /a/{id} { allow read: if false; }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+    assert rules_test_allow(r, req)
+    let req2: RulesRequest = rules_test_req("storage", "get", "a/x")
+    assert !rules_test_allow(r, req2)
+}
+
+test "rules nested field access and map get" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /n/{id} {
+      allow create: if request.resource.data.profile.age >= 18
+        && request.resource.data.profile.get('nickname', 'anon') == 'anon'
+        && request.resource.data['profile']['age'] == 21;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "create", "n/x")
+    let profile: Map<str, Value> = Map.new<str, Value>()
+    profile.insert("age", .Integer(21))
+    let f: Map<str, Value> = Map.new<str, Value>()
+    f.insert("profile", .Map(Box.new(profile.clone())))
+    req.request_resource = .Some(f.clone())
+    assert rules_test_allow(r, req)
+}
+
+
+test "rules list matches collection paths with trailing wildcards unbound" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow list: if request.auth != null;
+      allow get: if true;
+    }
+    match /users/{uid}/posts/{pid} {
+      allow list: if uid == 'a';
+      allow get: if true;
+    }
+    match /secret/{id} {
+      allow list: if id == 'x';
+      allow get: if true;
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    // A list on the collection path matches /users/{uid} with uid unbound.
+    let req: RulesRequest = rules_test_req("firestore", "list", "users")
+    assert !rules_test_allow(r, req)
+    req.auth = rules_test_auth("alice")
+    assert rules_test_allow(r, req)
+    // A subcollection list binds the leading wildcard and leaves the trailing one unbound.
+    let sub: RulesRequest = rules_test_req("firestore", "list", "users/a/posts")
+    assert rules_test_allow(r, sub)
+    let sub_b: RulesRequest = rules_test_req("firestore", "list", "users/b/posts")
+    assert !rules_test_allow(r, sub_b)
+    // Referencing an unbound trailing wildcard is an error, so the rule denies.
+    let secret: RulesRequest = rules_test_req("firestore", "list", "secret")
+    assert !rules_test_allow(r, secret)
+    // A document path still matches exactly.
+    let doc: RulesRequest = rules_test_req("firestore", "get", "users/a")
+    assert rules_test_allow(r, doc)
+}
+

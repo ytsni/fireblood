@@ -150,6 +150,24 @@ async function main() {
   check('listDocuments kindless doc parent', !l8.err && l8.resp.documents.map((d) => d.name.split('/').pop()).join(',') === 'w1', l8);
   const l9 = await unary('listDocuments', { parent: `${DB}/documents`, collection_id: '', show_missing: true });
   check('listDocuments kindless showMissing rejected', l9.err && l9.err.code === 3, l9);
+  const l10 = await unary('listDocuments', { parent: `${DB}/documents`, collection_id: 'users', order_by: 'age desc, __name__ desc' });
+  check('listDocuments descending key tie-break allowed', !l10.err && l10.resp.documents.map((d) => d.name.split('/').pop()).join(',') === 'bob,dave', l10);
+  const l11 = await unary('listDocuments', { parent: `${DB}/documents`, collection_id: 'users', page_size: -1 });
+  check('listDocuments negative pageSize rejected', l11.err && l11.err.code === 3, l11);
+  const l12 = await unary('listDocuments', { parent: `${DB}/documents/users`, collection_id: 'x' });
+  check('listDocuments collection parent rejected', l12.err && l12.err.code === 3, l12);
+  const gd = await unary('getDocument', { name: `${DB}/documents/users` });
+  check('getDocument collection name rejected', gd.err && gd.err.code === 3, gd);
+
+  // CreateDocument in a collection whose id ends in an action-like suffix.
+  const cd = await unary('createDocument', { parent: `${DB}/documents`, collection_id: 'jobs:write', document_id: 'j1', document: { fields: { a: { integer_value: '1' } } } });
+  check('createDocument action-suffix collection', !cd.err && cd.resp.name.endsWith('/jobs:write/j1'), cd);
+  const cd2 = await unary('createDocument', { parent: `${DB}/documents`, collection_id: 'jobs:write', document_id: 'j1', document: { fields: { a: { integer_value: '1' } } } });
+  check('createDocument duplicate rejected', cd2.err && cd2.err.code === 6, cd2);
+
+  // BatchGetDocuments with an explicitly empty mask.
+  const bg = await serverStream('batchGetDocuments', { database: DB, documents: [`${DB}/documents/users/bob`], mask: { field_paths: [] } });
+  check('batchGetDocuments empty mask has no fields', !bg.err && bg.out.length === 1 && bg.out[0].found && !bg.out[0].found.fields && bg.out[0].found.name.endsWith('/users/bob'), bg);
 
   // RunQuery newTransaction: separate transaction message.
   const rq = await serverStream('runQuery', {
@@ -213,6 +231,15 @@ async function main() {
     structured_aggregation_query: { structured_query: { from: [{ collection_id: 'users' }] }, aggregations: [{ count: { up_to: {} } }] },
   });
   check('count zero upTo wrapper', !cnt0.err && cnt0.out.length === 1 && cnt0.out[0].result.aggregate_fields.field_1.integer_value === '0', cnt0);
+  const lim0 = await serverStream('runQuery', {
+    parent: `${DB}/documents`,
+    structured_query: { from: [{ collection_id: 'users' }], limit: {} },
+  });
+  check('structuredQuery zero limit wrapper returns no documents', !lim0.err && lim0.out.length === 1 && lim0.out[0].done === true && !lim0.out[0].document, lim0);
+  const pq0 = await unary('partitionQuery', { parent: `${DB}/documents`, structured_query: { from: [{ collection_id: 'users' }] }, page_size: -1 });
+  check('partitionQuery negative pageSize rejected', pq0.err && pq0.err.code === 3, pq0);
+  const lc0 = await unary('listCollectionIds', { parent: `${DB}/documents`, page_size: -1 });
+  check('listCollectionIds negative pageSize rejected', lc0.err && lc0.err.code === 3, lc0);
 
   // Unary framing.
   const commitPath = '/google.firestore.v1.Firestore/Commit';

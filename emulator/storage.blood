@@ -1,0 +1,1136 @@
+/// In-memory Firebase Storage (Cloud Storage for Firebase) emulator: the GCS
+/// JSON API upload, download, listing, metadata, rewrite/copy and emulator
+/// clear endpoints.
+namespace fireblood;
+
+/// One stored object and its metadata.
+priv struct StorageObject {
+    priv name: str
+    priv bucket: str
+    priv content: Vec<u8>
+    priv content_type: str
+    priv generation: u64
+    priv metageneration: u64
+    priv time_created: str
+    priv updated: str
+    priv md5_hash: str
+    priv crc32c: str
+    priv etag: str
+    priv download_token: str
+    priv custom_metadata: Map<str, str>
+    priv cache_control: Option<str>
+    priv content_disposition: Option<str>
+    priv content_encoding: Option<str>
+    priv content_language: Option<str>
+}
+
+/// Metadata supplied with an upload, rewrite or metadata patch.
+priv struct ObjectMeta {
+    priv content_type: Option<str>
+    priv custom_metadata: Map<str, str>
+    priv cache_control: Option<str>
+    priv content_disposition: Option<str>
+    priv content_encoding: Option<str>
+    priv content_language: Option<str>
+}
+
+/// A resumable upload that has been initiated but not yet finalized.
+priv struct PendingUpload {
+    priv bucket: str
+    priv name: str
+    priv content_type: str
+    priv meta: ObjectMeta
+    priv received: Vec<u8>
+}
+
+/// A bucket and object name pair.
+priv struct ObjectRef {
+    priv bucket: str
+    priv name: str
+}
+
+/// One entry in a bucket listing: either an object or a delimiter prefix.
+priv struct ListEntry {
+    priv key: str
+    priv is_prefix: bool
+}
+
+/// In-memory Firebase Storage emulator state for one project.
+pub struct StorageState {
+    priv project: str
+    priv objects: Map<str, StorageObject>
+    priv uploads: Map<str, PendingUpload>
+    priv next_generation: u64
+    priv next_upload: u64
+}
+
+/// Creates empty storage state for one project.
+pub fn storage_state_new(project: str) -> StorageState {
+    StorageState {
+        project: project.clone()
+        objects: Map.new<str, StorageObject>()
+        uploads: Map.new<str, PendingUpload>()
+        next_generation: 1
+        next_upload: 1
+    }
+}
+
+// --- helpers ---
+
+priv fn object_key(bucket: str, name: str) -> str {
+    "${bucket}/${name}"
+}
+
+priv fn storage_now() -> str {
+    let ns: u64 = std.perf.now_ns()
+    let seconds: i64 = (ns / 1_000_000_000).to_i64()
+    let millis: u32 = ((ns % 1_000_000_000) / 1_000_000).to_u32()
+    let ts: Timestamp = Timestamp { seconds, nanos: millis * 1_000_000 }
+    format_timestamp(ts)
+}
+
+priv fn storage_md5(bytes: [u8]) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, bytes)
+    let digest: [u8; 32] = std.crypto.Sha256.finish(mut h)
+    let first: Vec<u8> = Vec.new<u8>()
+    for i in 0..16 { first.push(digest[i]) }
+    std.enc.base64_str(first.view_of(), .Standard)
+}
+
+priv fn storage_crc32c(bytes: [u8]) -> str {
+    let crc: u32 = 0xFFFFFFFF
+    for i in 0..bytes.len() {
+        crc = crc ^ bytes[i].to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F63B78
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc = crc ^ 0xFFFFFFFF
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(((crc >> 24) & 0xFF).to_u8())
+    out.push(((crc >> 16) & 0xFF).to_u8())
+    out.push(((crc >> 8) & 0xFF).to_u8())
+    out.push((crc & 0xFF).to_u8())
+    std.enc.base64_str(out.view_of(), .Standard)
+}
+
+priv fn storage_etag(generation: u64, metageneration: u64) -> str {
+    let text: str = "${generation}/${metageneration}"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+priv fn object_metadata_json(obj: StorageObject) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", .Str { value: "storage#object" })
+    o.push("name", .Str { value: obj.name.clone() })
+    o.push("bucket", .Str { value: obj.bucket.clone() })
+    o.push("generation", .Str { value: "${obj.generation}" })
+    o.push("metageneration", .Str { value: "${obj.metageneration}" })
+    o.push("contentType", .Str { value: obj.content_type.clone() })
+    o.push("timeCreated", .Str { value: obj.time_created.clone() })
+    o.push("updated", .Str { value: obj.updated.clone() })
+    o.push("storageClass", .Str { value: "STANDARD" })
+    o.push("size", .Str { value: "${obj.content.len()}" })
+    o.push("md5Hash", .Str { value: obj.md5_hash.clone() })
+    o.push("crc32c", .Str { value: obj.crc32c.clone() })
+    o.push("etag", .Str { value: obj.etag.clone() })
+    o.push("downloadTokens", .Str { value: obj.download_token.clone() })
+    if obj.custom_metadata.len() > 0 {
+        let m = std.json.object()
+        obj.custom_metadata.for_each { k, v => m.push(k.clone(), .Str { value: v.clone() }) }
+        o.push("metadata", m.finish())
+    }
+    match obj.cache_control {
+        .Some(v) => o.push("cacheControl", .Str { value: v.clone() })
+        .None => {}
+    }
+    match obj.content_disposition {
+        .Some(v) => o.push("contentDisposition", .Str { value: v.clone() })
+        .None => {}
+    }
+    match obj.content_encoding {
+        .Some(v) => o.push("contentEncoding", .Str { value: v.clone() })
+        .None => {}
+    }
+    match obj.content_language {
+        .Some(v) => o.push("contentLanguage", .Str { value: v.clone() })
+        .None => {}
+    }
+    o.finish()
+}
+
+priv fn json_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn parse_metadata_json(v: std.json.Value) -> ObjectMeta {
+    let meta: ObjectMeta = ObjectMeta {
+        content_type: .None
+        custom_metadata: Map.new<str, str>()
+        cache_control: .None
+        content_disposition: .None
+        content_encoding: .None
+        content_language: .None
+    }
+    if !(v is .Object { .. }) { return meta }
+    meta.content_type = json_opt_str(v, "contentType")
+    meta.cache_control = json_opt_str(v, "cacheControl")
+    meta.content_disposition = json_opt_str(v, "contentDisposition")
+    meta.content_encoding = json_opt_str(v, "contentEncoding")
+    meta.content_language = json_opt_str(v, "contentLanguage")
+    let cm: Option<view std.json.Value> = match v.get_view("customMetadata") {
+        .Some(x) => .Some(x)
+        .None => v.get_view("metadata")
+    }
+    match cm {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let item: std.json.Value = values.get(i).clone()
+                let val: str = match item {
+                    .Str { value } => value.clone()
+                    _ => ""
+                }
+                meta.custom_metadata.insert(k, val)
+            }
+        }
+        _ => {}
+    }
+    meta
+}
+
+priv fn apply_meta_overrides(meta_in: ObjectMeta, v: std.json.Value) -> ObjectMeta {
+    let meta: ObjectMeta = meta_in.clone()
+    if !(v is .Object { .. }) { return meta }
+    match v.get_view("contentType") {
+        .Some(.Str { value }) => meta.content_type = .Some(value.clone())
+        .Some(.Null) => meta.content_type = .None
+        _ => {}
+    }
+    match v.get_view("cacheControl") {
+        .Some(.Str { value }) => meta.cache_control = .Some(value.clone())
+        .Some(.Null) => meta.cache_control = .None
+        _ => {}
+    }
+    match v.get_view("contentDisposition") {
+        .Some(.Str { value }) => meta.content_disposition = .Some(value.clone())
+        .Some(.Null) => meta.content_disposition = .None
+        _ => {}
+    }
+    match v.get_view("contentEncoding") {
+        .Some(.Str { value }) => meta.content_encoding = .Some(value.clone())
+        .Some(.Null) => meta.content_encoding = .None
+        _ => {}
+    }
+    match v.get_view("contentLanguage") {
+        .Some(.Str { value }) => meta.content_language = .Some(value.clone())
+        .Some(.Null) => meta.content_language = .None
+        _ => {}
+    }
+    let cm: Option<view std.json.Value> = match v.get_view("customMetadata") {
+        .Some(x) => .Some(x)
+        .None => v.get_view("metadata")
+    }
+    match cm {
+        .Some(.Object { keys, values }) => {
+            let m: Map<str, str> = Map.new<str, str>()
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let item: std.json.Value = values.get(i).clone()
+                let val: str = match item {
+                    .Str { value } => value.clone()
+                    _ => ""
+                }
+                m.insert(k, val)
+            }
+            meta.custom_metadata = m
+        }
+        .Some(.Null) => { meta.custom_metadata = Map.new<str, str>() }
+        _ => {}
+    }
+    meta
+}
+
+priv fn apply_metadata_patch(mut obj: StorageObject, v: std.json.Value) {
+    if !(v is .Object { .. }) { return }
+    match v.get_view("contentType") {
+        .Some(.Str { value }) => obj.content_type = value.clone()
+        .Some(.Null) => obj.content_type = "application/octet-stream"
+        _ => {}
+    }
+    match v.get_view("cacheControl") {
+        .Some(.Str { value }) => obj.cache_control = .Some(value.clone())
+        .Some(.Null) => obj.cache_control = .None
+        _ => {}
+    }
+    match v.get_view("contentDisposition") {
+        .Some(.Str { value }) => obj.content_disposition = .Some(value.clone())
+        .Some(.Null) => obj.content_disposition = .None
+        _ => {}
+    }
+    match v.get_view("contentEncoding") {
+        .Some(.Str { value }) => obj.content_encoding = .Some(value.clone())
+        .Some(.Null) => obj.content_encoding = .None
+        _ => {}
+    }
+    match v.get_view("contentLanguage") {
+        .Some(.Str { value }) => obj.content_language = .Some(value.clone())
+        .Some(.Null) => obj.content_language = .None
+        _ => {}
+    }
+    let cm: Option<view std.json.Value> = match v.get_view("customMetadata") {
+        .Some(x) => .Some(x)
+        .None => v.get_view("metadata")
+    }
+    match cm {
+        .Some(.Object { keys, values }) => {
+            let m: Map<str, str> = Map.new<str, str>()
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let item: std.json.Value = values.get(i).clone()
+                let val: str = match item {
+                    .Str { value } => value.clone()
+                    _ => ""
+                }
+                m.insert(k, val)
+            }
+            obj.custom_metadata = m
+        }
+        .Some(.Null) => { obj.custom_metadata = Map.new<str, str>() }
+        _ => {}
+    }
+    obj.metageneration += 1
+    obj.updated = storage_now()
+    obj.etag = storage_etag(obj.generation, obj.metageneration)
+}
+
+priv fn parse_json_body(body: Vec<u8>) -> std.json.Value fails { ApiError } {
+    if body.len() == 0 { return std.json.object().finish() }
+    try { std.json.decode_bytes<std.json.Value>(body.view_of())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "request body is not valid JSON" } } }
+}
+
+priv fn header_lookup(headers: Map<str, str>, key: str) -> Option<str> {
+    match headers.lookup(key) {
+        .Some(v) => {
+            let t: str = v.trim()
+            if t.len() > 0 { .Some(t) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+priv fn check_generation_precondition(state: StorageState, bucket: str, name: str, params: Map<str, Vec<str>>) fails { ApiError } {
+    match http_query_first(params, "ifGenerationMatch") {
+        .Some(v) => {
+            let expected: u64 = try { std.num.parse_u64(v.trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ifGenerationMatch" } } }
+            let key: str = object_key(bucket, name)
+            let current: u64 = match state.objects.get_view(key) {
+                .Some(obj) => obj.generation
+                .None => 0
+            }
+            if current != expected {
+                fail ApiError.FailedPrecondition { message: "Precondition Failed" }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn store_object(mut state: StorageState, bucket: str, name: str, content: Vec<u8>, content_type: str, meta: ObjectMeta) -> std.json.Value {
+    let gen: u64 = state.next_generation
+    state.next_generation += 1
+    let now: str = storage_now()
+    let md5: str = storage_md5(content.view_of())
+    let crc: str = storage_crc32c(content.view_of())
+    let etag: str = storage_etag(gen, 1)
+    let token: str = "fb-${gen}-${state.next_generation}"
+    let obj: StorageObject = StorageObject {
+        name: name.clone()
+        bucket: bucket.clone()
+        content: content.clone()
+        content_type: content_type.clone()
+        generation: gen
+        metageneration: 1
+        time_created: now.clone()
+        updated: now
+        md5_hash: md5
+        crc32c: crc
+        etag
+        download_token: token
+        custom_metadata: meta.custom_metadata.clone()
+        cache_control: meta.cache_control.clone()
+        content_disposition: meta.content_disposition.clone()
+        content_encoding: meta.content_encoding.clone()
+        content_language: meta.content_language.clone()
+    }
+    let json: std.json.Value = object_metadata_json(obj)
+    state.objects.insert(object_key(bucket, name), obj)
+    json
+}
+
+// --- byte helpers for multipart parsing ---
+
+priv fn find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 { return .Some(from) }
+    if haystack.len() < needle.len() { return .None }
+    let last: u64 = haystack.len() - needle.len()
+    let i: u64 = from
+    while i <= last {
+        let matched: bool = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else { true }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn bytes_slice_to_vec(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let stop: u64 = if end > bytes.len() { bytes.len() } else { end }
+    let i: u64 = start
+    while i < stop {
+        out.push(bytes[i])
+        i += 1
+    }
+    out
+}
+
+priv fn skip_crlf(body: [u8], at: u64) -> u64 {
+    if at + 1 < body.len() && body[at] == 13 && body[at + 1] == 10 { at + 2 } else { at }
+}
+
+priv fn parse_boundary(content_type: str) -> Option<str> {
+    let lower: str = std.text.lower(content_type)
+    let at: u64 = match std.text.find_sub_in(lower, 0, lower.len(), "boundary=") {
+        .Some(i) => i
+        .None => return .None
+    }
+    let rest: str = content_type[at + 9..].clone()
+    let semi: u64 = match std.text.find_sub_in(rest, 0, rest.len(), ";") {
+        .Some(i) => i
+        .None => rest.len()
+    }
+    let raw: str = rest[..semi].trim()
+    if raw.len() >= 2 && raw.byte(0) == 34 && raw.byte(raw.len() - 1) == 34 {
+        return .Some(raw[1..raw.len() - 1].clone())
+    }
+    .Some(raw)
+}
+
+priv fn split_part(part: Vec<u8>) -> (Map<str, str>, Vec<u8>) {
+    let bytes: [u8] = part.view_of()
+    let sep: [u8] = b"\r\n\r\n"
+    let headers: Map<str, str> = Map.new<str, str>()
+    match find_bytes(bytes, sep, 0) {
+        .Some(i) => {
+            let head: str = std.text.from_utf8_lossy(bytes[0..i])
+            let lines: Vec<str> = head.split("\r\n")
+            for j in 0..lines.len() {
+                let line: str = lines[j].clone()
+                match std.text.find_sub_in(line, 0, line.len(), ":") {
+                    .Some(c) => {
+                        let k: str = std.text.lower(line[..c].trim())
+                        let v: str = line[c + 1..].trim()
+                        headers.insert(k, v)
+                    }
+                    .None => {}
+                }
+            }
+            let body: Vec<u8> = bytes_slice_to_vec(bytes, i + 4, bytes.len())
+            (headers, body)
+        }
+        .None => (headers, bytes_slice_to_vec(bytes, 0, bytes.len()))
+    }
+}
+
+// --- handlers ---
+
+priv fn handle_media_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let name: str = match http_query_first(params, "name") {
+        .Some(v) => v.clone()
+        .None => fail ApiError.InvalidArgument { message: "name is required" }
+    }
+    if name.len() == 0 { fail ApiError.InvalidArgument { message: "name is required" } }
+    let content_type: str = match header_lookup(req.headers, "content-type") {
+        .Some(v) => v
+        .None => "application/octet-stream"
+    }
+    check_generation_precondition(state, bucket, name, params)?
+    let meta: ObjectMeta = ObjectMeta {
+        content_type: .Some(content_type.clone())
+        custom_metadata: Map.new<str, str>()
+        cache_control: .None
+        content_disposition: .None
+        content_encoding: .None
+        content_language: .None
+    }
+    let json: std.json.Value = store_object(mut state, bucket, name, req.body, content_type, meta)
+    http_json(200, json.encode())
+}
+
+priv fn handle_multipart_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let content_type: str = match req.headers.lookup("content-type") {
+        .Some(v) => v.clone()
+        .None => fail ApiError.InvalidArgument { message: "multipart upload requires Content-Type" }
+    }
+    let boundary: str = match parse_boundary(content_type) {
+        .Some(b) => b.clone()
+        .None => fail ApiError.InvalidArgument { message: "multipart Content-Type is missing a boundary" }
+    }
+    let body: [u8] = req.body.view_of()
+    let delim: Vec<u8> = std.bytes.of_str("--${boundary}")
+    let delim_view: [u8] = delim.view_of()
+    let first: u64 = match find_bytes(body, delim_view, 0) {
+        .Some(i) => i
+        .None => fail ApiError.InvalidArgument { message: "malformed multipart body" }
+    }
+    let part1_start: u64 = skip_crlf(body, first + delim_view.len())
+    let sep: Vec<u8> = std.bytes.of_str("\r\n--${boundary}")
+    let sep_view: [u8] = sep.view_of()
+    let next: u64 = match find_bytes(body, sep_view, part1_start) {
+        .Some(i) => i
+        .None => fail ApiError.InvalidArgument { message: "malformed multipart body" }
+    }
+    let part1: Vec<u8> = bytes_slice_to_vec(body, part1_start, next)
+    let part2_start: u64 = skip_crlf(body, next + sep_view.len())
+    let next2: u64 = match find_bytes(body, sep_view, part2_start) {
+        .Some(i) => i
+        .None => body.len()
+    }
+    let part2: Vec<u8> = bytes_slice_to_vec(body, part2_start, next2)
+    let (_p1_headers, p1_body) = split_part(part1)
+    let meta_json: std.json.Value = if p1_body.len() == 0 {
+        std.json.object().finish()
+    } else {
+        try { std.json.decode_bytes<std.json.Value>(p1_body.view_of())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "multipart metadata is not valid JSON" } } }
+    }
+    let meta: ObjectMeta = parse_metadata_json(meta_json)
+    let name: str = match http_query_first(params, "name") {
+        .Some(v) => if v.len() > 0 { v.clone() } else { json_opt_str(meta_json, "name") ?? "" }
+        .None => json_opt_str(meta_json, "name") ?? ""
+    }
+    if name.len() == 0 { fail ApiError.InvalidArgument { message: "name is required" } }
+    let (p2_headers, p2_body) = split_part(part2)
+    let part2_ct: Option<str> = header_lookup(p2_headers, "content-type")
+    let ct: str = match meta.content_type.clone() {
+        .Some(v) => v
+        .None => match part2_ct {
+            .Some(v) => v
+            .None => "application/octet-stream"
+        }
+    }
+    check_generation_precondition(state, bucket, name, params)?
+    let json: std.json.Value = store_object(mut state, bucket, name, p2_body, ct, meta)
+    http_json(200, json.encode())
+}
+
+priv fn handle_resumable_start(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_json_body(req.body)?
+    let meta: ObjectMeta = parse_metadata_json(json)
+    let name: str = match http_query_first(params, "name") {
+        .Some(v) => if v.len() > 0 { v.clone() } else { json_opt_str(json, "name") ?? "" }
+        .None => json_opt_str(json, "name") ?? ""
+    }
+    if name.len() == 0 { fail ApiError.InvalidArgument { message: "name is required" } }
+    let content_type: str = match req.headers.lookup("x-upload-content-type") {
+        .Some(v) => {
+            let t: str = v.trim()
+            if t.len() > 0 { t } else { meta.content_type.clone() ?? "application/octet-stream" }
+        }
+        .None => meta.content_type.clone() ?? "application/octet-stream"
+    }
+    check_generation_precondition(state, bucket, name, params)?
+    let id: str = "fb-upload-${state.next_upload}"
+    state.next_upload += 1
+    let pending: PendingUpload = PendingUpload {
+        bucket: bucket.clone()
+        name: name.clone()
+        content_type: content_type.clone()
+        meta
+        received: Vec.new<u8>()
+    }
+    state.uploads.insert(id.clone(), pending)
+    let host: str = match req.headers.lookup("host") {
+        .Some(h) => {
+            let t: str = h.trim()
+            if t.len() > 0 { t } else { "127.0.0.1" }
+        }
+        .None => "127.0.0.1"
+    }
+    let location: str = "http://${host}/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${id}"
+    let resp: HttpResponse = http_json(200, "")
+    resp.headers.insert("Location", location)
+    resp
+}
+
+priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: PendingUpload) -> HttpResponse {
+    let _ = state.uploads.remove(upload_id)
+    let bucket: str = pending.bucket.clone()
+    let name: str = pending.name.clone()
+    let content_type: str = pending.content_type.clone()
+    let meta: ObjectMeta = pending.meta.clone()
+    let content: Vec<u8> = pending.received.clone()
+    let json: std.json.Value = store_object(mut state, bucket, name, content, content_type, meta)
+    http_json(200, json.encode())
+}
+
+priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let segments: Vec<str> = req.path.split("/")
+    if segments.len() < 7 || segments[1] != "upload" || segments[2] != "storage" || segments[3] != "v1" || segments[4] != "b" || segments[6] != "o" {
+        fail ApiError.NotFound { message: "Not Found" }
+    }
+    let bucket: str = segments[5].clone()
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    let upload_id: str = match http_query_first(params, "upload_id") {
+        .Some(v) => v.clone()
+        .None => fail ApiError.InvalidArgument { message: "upload_id is required" }
+    }
+    if req.method != "PUT" {
+        fail ApiError.InvalidArgument { message: "resumable upload requires PUT" }
+    }
+    let pending_opt: Option<PendingUpload> = state.uploads.lookup(upload_id.clone())
+    let .Some(pending) = pending_opt else { fail ApiError.NotFound { message: "upload not found" } }
+    if pending.bucket != bucket { fail ApiError.NotFound { message: "upload not found" } }
+    let range_opt: Option<str> = header_lookup(req.headers, "content-range")
+    match range_opt {
+        .Some(range_view) => {
+            let range: str = range_view.clone()
+            if range.starts_with("bytes */") {
+                let total_text: str = range[8..].trim()
+                let total: u64 = try { std.num.parse_u64(total_text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
+                let received: u64 = pending.received.len()
+                if received >= total {
+                    return finalize_upload(mut state, upload_id, pending)
+                }
+                let resp: HttpResponse = http_json(308, "")
+                if received > 0 {
+                    resp.headers.insert("Range", "bytes=0-${received - 1}")
+                }
+                return resp
+            }
+            if !range.starts_with("bytes ") {
+                fail ApiError.InvalidArgument { message: "invalid Content-Range" }
+            }
+            let spec: str = range[6..].clone()
+            let slash: u64 = match std.text.find_sub_in(spec, 0, spec.len(), "/") {
+                .Some(i) => i
+                .None => fail ApiError.InvalidArgument { message: "invalid Content-Range" }
+            }
+            let span: str = spec[..slash].clone()
+            let total_text: str = spec[slash + 1..].trim()
+            let dash: u64 = match std.text.find_sub_in(span, 0, span.len(), "-") {
+                .Some(i) => i
+                .None => fail ApiError.InvalidArgument { message: "invalid Content-Range" }
+            }
+            let start: u64 = try { std.num.parse_u64(span[..dash].trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
+            let _end: u64 = try { std.num.parse_u64(span[dash + 1..].trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
+            let total: Option<u64> = if total_text == "*" {
+                .None
+            } else {
+                .Some(try { std.num.parse_u64(total_text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } })
+            }
+            let new_received: Vec<u8> = Vec.new<u8>()
+            let keep: u64 = if start < pending.received.len() { start } else { pending.received.len() }
+            for i in 0..keep { new_received.push(pending.received[i]) }
+            if start > new_received.len() { new_received.resize_u8(start, 0u8) }
+            for i in 0..req.body.len() { new_received.push(req.body[i]) }
+            let received_len: u64 = new_received.len()
+            let complete: bool = match total {
+                .Some(t) => received_len >= t
+                .None => false
+            }
+            pending.received = new_received
+            if complete {
+                return finalize_upload(mut state, upload_id, pending)
+            }
+            state.uploads.insert(upload_id.clone(), pending)
+            let resp: HttpResponse = http_json(308, "")
+            if received_len > 0 {
+                resp.headers.insert("Range", "bytes=0-${received_len - 1}")
+            }
+            return resp
+        }
+        .None => {
+            pending.received = req.body.clone()
+            return finalize_upload(mut state, upload_id, pending)
+        }
+    }
+}
+
+priv fn handle_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let upload_type: str = match http_query_first(params, "uploadType") {
+        .Some(v) => v.clone()
+        .None => "media"
+    }
+    if upload_type == "resumable" { return handle_resumable_start(mut state, bucket, params, req)? }
+    if upload_type == "multipart" { return handle_multipart_upload(mut state, bucket, params, req)? }
+    if upload_type == "media" || upload_type.len() == 0 { return handle_media_upload(mut state, bucket, params, req)? }
+    fail ApiError.InvalidArgument { message: "unsupported uploadType: ${upload_type}" }
+}
+
+priv fn handle_get(state: StorageState, bucket: str, object: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    let key: str = object_key(bucket, object)
+    let obj_opt: Option<StorageObject> = state.objects.lookup(key)
+    let .Some(obj) = obj_opt else { fail ApiError.NotFound { message: "Not Found" } }
+    let alt: Option<str> = http_query_first(params, "alt")
+    match alt {
+        .Some(a) => if a == "media" {
+            let ct: str = obj.content_type.clone()
+            let content: Vec<u8> = obj.content.clone()
+            return http_bytes(200, ct, content)
+        }
+        .None => {}
+    }
+    http_json(200, object_metadata_json(obj).encode())
+}
+
+priv fn handle_list(state: StorageState, bucket: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    let prefix: str = match http_query_first(params, "prefix") {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    let delimiter: str = match http_query_first(params, "delimiter") {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    let start_offset: Option<str> = http_query_first(params, "startOffset")
+    let end_offset: Option<str> = http_query_first(params, "endOffset")
+    let max_results: u64 = match http_query_first(params, "maxResults") {
+        .Some(v) => {
+            let n: u64 = try { std.num.parse_u64(v.trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid maxResults" } } }
+            if n == 0 { 1000 } else { n }
+        }
+        .None => 1000
+    }
+    let page_token: Option<str> = match http_query_first(params, "pageToken") {
+        .Some(v) => if v.len() > 0 { .Some(v.clone()) } else { .None }
+        .None => .None
+    }
+    let after: Option<str> = match page_token {
+        .Some(tok) => {
+            let tok_s: str = tok.clone()
+            let bytes: Vec<u8> = try { std.enc.base64_decode_vec(tok_s, .Standard)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid pageToken" } } }
+            let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid pageToken" } } }
+            .Some(text)
+        }
+        .None => .None
+    }
+    let names: Vec<str> = Vec.new<str>()
+    state.objects.for_each { _k, obj => {
+        if obj.bucket == bucket {
+            let name: str = obj.name.clone()
+            if name.starts_with(prefix) {
+                let ok_start: bool = match start_offset {
+                    .Some(s) => compare_str(name, s) != .Less
+                    .None => true
+                }
+                let ok_end: bool = match end_offset {
+                    .Some(s) => compare_str(name, s) == .Less
+                    .None => true
+                }
+                if ok_start && ok_end { names.push(name) }
+            }
+        }
+    } }
+    names.sort_by { a, b => compare_str(a, b) }
+    let entries: Vec<ListEntry> = Vec.new<ListEntry>()
+    let seen_prefixes: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..names.len() {
+        let name: str = names[i].clone()
+        if delimiter.len() > 0 {
+            let rest: str = name[prefix.len()..].clone()
+            match std.text.find_sub_in(rest, 0, rest.len(), delimiter) {
+                .Some(at) => {
+                    let p: str = name[..prefix.len() + at + delimiter.len()].clone()
+                    if !seen_prefixes.contains(p.clone()) {
+                        seen_prefixes.insert(p.clone(), true)
+                        entries.push(ListEntry { key: p, is_prefix: true })
+                    }
+                }
+                .None => entries.push(ListEntry { key: name, is_prefix: false })
+            }
+        } else {
+            entries.push(ListEntry { key: name, is_prefix: false })
+        }
+    }
+    entries.sort_by { a, b => compare_str(a.key, b.key) }
+    let start: u64 = 0
+    match after {
+        .Some(tok) => {
+            let tok_s: str = tok.clone()
+            let found: bool = for i in 0..entries.len() {
+                if compare_str(entries[i].key, tok_s) == .Greater { start = i; break true }
+            } else { false }
+            if !found { start = entries.len() }
+        }
+        .None => {}
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let prefixes: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = start
+    let taken: u64 = 0
+    while i < entries.len() && taken < max_results {
+        let e: ListEntry = entries[i].clone()
+        if e.is_prefix {
+            prefixes.push(.Str { value: e.key.clone() })
+        } else {
+            let key: str = object_key(bucket, e.key)
+            match state.objects.lookup(key) {
+                .Some(obj) => items.push(object_metadata_json(obj)),
+                .None => {}
+            }
+        }
+        taken += 1
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("kind", .Str { value: "storage#objects" })
+    o.push("items", .List { items })
+    o.push("prefixes", .List { items: prefixes })
+    if i < entries.len() && taken > 0 {
+        let last_key: str = entries[i - 1].key.clone()
+        let token_bytes: Vec<u8> = std.bytes.of_str(last_key)
+        o.push("nextPageToken", .Str { value: std.enc.base64_str(token_bytes.view_of(), .Standard) })
+    }
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_patch(mut state: StorageState, bucket: str, object: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let key: str = object_key(bucket, object)
+    if !state.objects.contains(key.clone()) { fail ApiError.NotFound { message: "Not Found" } }
+    let json: std.json.Value = parse_json_body(body)?
+    let _ = state.objects.modify(key.clone(), { mut obj => {
+        apply_metadata_patch(mut obj, json)
+    } })
+    let updated_opt: Option<StorageObject> = state.objects.lookup(key)
+    let .Some(updated) = updated_opt else { fail ApiError.NotFound { message: "Not Found" } }
+    http_json(200, object_metadata_json(updated).encode())
+}
+
+priv fn handle_delete(mut state: StorageState, bucket: str, object: str) -> HttpResponse fails { ApiError } {
+    let key: str = object_key(bucket, object)
+    match state.objects.remove(key) {
+        .Some(_) => {}
+        .None => fail ApiError.NotFound { message: "Not Found" }
+    }
+    HttpResponse { status: 204, content_type: "application/json", body: "", raw_body: .None, headers: Map.new<str, str>() }
+}
+
+priv fn handle_rewrite(mut state: StorageState, src: ObjectRef, dest: ObjectRef, body: Vec<u8>, is_copy: bool) -> HttpResponse fails { ApiError } {
+    let src_key: str = object_key(src.bucket, src.name)
+    let src_opt: Option<StorageObject> = state.objects.lookup(src_key)
+    let .Some(src_obj) = src_opt else { fail ApiError.NotFound { message: "Not Found" } }
+    let overrides: std.json.Value = parse_json_body(body)?
+    let base_meta: ObjectMeta = ObjectMeta {
+        content_type: .Some(src_obj.content_type.clone())
+        custom_metadata: src_obj.custom_metadata.clone()
+        cache_control: src_obj.cache_control.clone()
+        content_disposition: src_obj.content_disposition.clone()
+        content_encoding: src_obj.content_encoding.clone()
+        content_language: src_obj.content_language.clone()
+    }
+    let meta: ObjectMeta = apply_meta_overrides(base_meta, overrides)
+    let content_type: str = match meta.content_type.clone() {
+        .Some(v) => v
+        .None => "application/octet-stream"
+    }
+    let content: Vec<u8> = src_obj.content.clone()
+    let size: u64 = src_obj.content.len()
+    let json: std.json.Value = store_object(mut state, dest.bucket, dest.name, content, content_type, meta)
+    if is_copy {
+        return http_json(200, json.encode())
+    }
+    let o = std.json.object()
+    o.push("kind", .Str { value: "storage#rewriteResponse" })
+    o.push("totalBytesRewritten", .Str { value: "${size}" })
+    o.push("objectSize", .Str { value: "${size}" })
+    o.push("done", .Bool { value: true })
+    o.push("resource", json)
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_emulator_clear(mut state: StorageState, req: HttpRequest, segments: Vec<str>) -> HttpResponse fails { ApiError } {
+    if req.method != "DELETE" {
+        fail ApiError.InvalidArgument { message: "unsupported emulator method" }
+    }
+    if segments.len() < 6 || segments[1] != "emulator" || segments[2] != "v1" || segments[3] != "projects" || segments[5] != "buckets" {
+        fail ApiError.NotFound { message: "Not Found" }
+    }
+    let project: str = segments[4].clone()
+    if project != state.project {
+        fail ApiError.NotFound { message: "unknown project: ${project}" }
+    }
+    if segments.len() == 6 {
+        state.objects = Map.new<str, StorageObject>()
+        state.uploads = Map.new<str, PendingUpload>()
+        return http_json(200, "{}")
+    }
+    let bucket: str = segments[6].clone()
+    if segments.len() == 7 || (segments.len() == 8 && segments[7] == "objects") {
+        let keys: Vec<str> = Vec.new<str>()
+        state.objects.for_each { k, obj => {
+            if obj.bucket == bucket { keys.push(k.clone()) }
+        } }
+        for i in 0..keys.len() {
+            let _ = state.objects.remove(keys[i].clone())
+        }
+        let upload_ids: Vec<str> = Vec.new<str>()
+        state.uploads.for_each { k, p => {
+            if p.bucket == bucket { upload_ids.push(k.clone()) }
+        } }
+        for i in 0..upload_ids.len() {
+            let _ = state.uploads.remove(upload_ids[i].clone())
+        }
+        return http_json(200, "{}")
+    }
+    fail ApiError.NotFound { message: "Not Found" }
+}
+
+priv fn join_segments(segments: Vec<str>, start: u64) -> str {
+    let out: str = ""
+    for i in start..segments.len() {
+        if i > start { out.push("/") }
+        out.push(segments[i])
+    }
+    out
+}
+
+priv fn handle_v0(mut state: StorageState, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    let segments: Vec<str> = req.path.split("/")
+    if segments.len() < 5 || segments[1] != "v0" || segments[2] != "b" || segments[4] != "o" {
+        fail ApiError.NotFound { message: "Not Found" }
+    }
+    let bucket: str = segments[3].clone()
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    let rest: str = if segments.len() > 5 { join_segments(segments, 5) } else { "" }
+    if rest.len() == 0 {
+        if req.method == "POST" { return handle_upload(mut state, bucket, params, req)? }
+        if req.method == "GET" { return handle_list(state, bucket, params)? }
+        fail ApiError.InvalidArgument { message: "unsupported method on bucket objects" }
+    }
+    let rw: Option<u64> = std.text.find_sub_in(rest, 0, rest.len(), "/rewriteTo/b/")
+    let cp: Option<u64> = std.text.find_sub_in(rest, 0, rest.len(), "/copyTo/b/")
+    match rw {
+        .Some(idx) => {
+            if req.method != "POST" { fail ApiError.InvalidArgument { message: "rewrite requires POST" } }
+            let src_raw: str = rest[..idx].clone()
+            let after: str = rest[idx + 13..].clone()
+            let o_at: u64 = match std.text.find_sub_in(after, 0, after.len(), "/o/") {
+                .Some(i) => i
+                .None => fail ApiError.InvalidArgument { message: "malformed rewrite path" }
+            }
+            let dest_bucket: str = after[..o_at].clone()
+            let dest_raw: str = after[o_at + 3..].clone()
+            let src_name: str = http_percent_decode(src_raw)
+            let dest_name: str = http_percent_decode(dest_raw)
+            let src_ref: ObjectRef = ObjectRef { bucket: bucket.clone(), name: src_name }
+            let dest_ref: ObjectRef = ObjectRef { bucket: dest_bucket, name: dest_name }
+            return handle_rewrite(mut state, src_ref, dest_ref, req.body, false)?
+        }
+        .None => {}
+    }
+    match cp {
+        .Some(idx) => {
+            if req.method != "POST" { fail ApiError.InvalidArgument { message: "copy requires POST" } }
+            let src_raw: str = rest[..idx].clone()
+            let after: str = rest[idx + 10..].clone()
+            let o_at: u64 = match std.text.find_sub_in(after, 0, after.len(), "/o/") {
+                .Some(i) => i
+                .None => fail ApiError.InvalidArgument { message: "malformed copy path" }
+            }
+            let dest_bucket: str = after[..o_at].clone()
+            let dest_raw: str = after[o_at + 3..].clone()
+            let src_name: str = http_percent_decode(src_raw)
+            let dest_name: str = http_percent_decode(dest_raw)
+            let src_ref: ObjectRef = ObjectRef { bucket: bucket.clone(), name: src_name }
+            let dest_ref: ObjectRef = ObjectRef { bucket: dest_bucket, name: dest_name }
+            return handle_rewrite(mut state, src_ref, dest_ref, req.body, true)?
+        }
+        .None => {}
+    }
+    let object: str = http_percent_decode(rest)
+    if req.method == "GET" { return handle_get(state, bucket, object, params)? }
+    if req.method == "PATCH" { return handle_patch(mut state, bucket, object, req.body)? }
+    if req.method == "DELETE" { return handle_delete(mut state, bucket, object)? }
+    fail ApiError.InvalidArgument { message: "unsupported method on object" }
+}
+
+priv fn storage_error_status(e: ApiError) -> u16 {
+    match e {
+        .FailedPrecondition { .. } => 412
+        _ => api_error_status(e)
+    }
+}
+
+priv fn storage_error_response(e: ApiError) -> HttpResponse {
+    let status: u16 = storage_error_status(e)
+    let message: str = api_error_message(e)
+    let reason: str = match e {
+        .NotFound { .. } => "notFound"
+        .AlreadyExists { .. } => "conflict"
+        .FailedPrecondition { .. } => "conditionNotMet"
+        .InvalidArgument { .. } => "invalid"
+        .Unimplemented { .. } => "notImplemented"
+        .Unavailable { .. } => "backendError"
+        .Aborted { .. } => "conflict"
+        .Internal { .. } => "internalError"
+    }
+    let o = std.json.object()
+    let err = std.json.object()
+    err.push("code", std.json.Value.from_u64(status.to_u64()))
+    err.push("message", .Str { value: message.clone() })
+    let errors: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let item = std.json.object()
+    item.push("message", .Str { value: message.clone() })
+    item.push("domain", .Str { value: "global" })
+    item.push("reason", .Str { value: reason })
+    errors.push(item.finish())
+    err.push("errors", .List { items: errors })
+    o.push("error", err.finish())
+    http_json(status, o.finish().encode())
+}
+
+/// Builds the object metadata map used by Storage security rules.
+pub fn storage_rules_map(name: str, bucket: str, content_type: str, size: u64, custom: Map<str, str>, cache_control: Option<str>, content_disposition: Option<str>, content_encoding: Option<str>, content_language: Option<str>) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("name", .String(name.clone()))
+    m.insert("bucket", .String(bucket.clone()))
+    m.insert("contentType", .String(content_type.clone()))
+    m.insert("size", .Integer(size.to_i64()))
+    let cm: Map<str, Value> = Map.new<str, Value>()
+    custom.for_each { k, v => cm.insert(k.clone(), .String(v.clone())) }
+    m.insert("metadata", .Map(Box.new(cm)))
+    match cache_control {
+        .Some(v) => m.insert("cacheControl", .String(v.clone())),
+        .None => {}
+    }
+    match content_disposition {
+        .Some(v) => m.insert("contentDisposition", .String(v.clone())),
+        .None => {}
+    }
+    match content_encoding {
+        .Some(v) => m.insert("contentEncoding", .String(v.clone())),
+        .None => {}
+    }
+    match content_language {
+        .Some(v) => m.insert("contentLanguage", .String(v.clone())),
+        .None => {}
+    }
+    m
+}
+
+/// Rules metadata for an existing object, or `.None` when it does not exist.
+pub fn storage_rules_resource(state: StorageState, bucket: str, name: str) -> Option<Map<str, Value>> {
+    match state.objects.lookup(object_key(bucket, name)) {
+        .Some(obj) => .Some(storage_rules_map(obj.name, obj.bucket, obj.content_type, obj.content.len(), obj.custom_metadata, obj.cache_control, obj.content_disposition, obj.content_encoding, obj.content_language)),
+        .None => .None
+    }
+}
+
+/// Parses an upload request into (name, contentType, size, custom metadata)
+/// without mutating state, for security rules.
+pub fn storage_upload_info(req: HttpRequest) -> Option<(str, str, u64, Map<str, str>)> {
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    let upload_type: str = http_query_first(params, "uploadType") ?? "media"
+    if upload_type == "multipart" {
+        let content_type: str = match req.headers.lookup("content-type") { .Some(v) => v.clone(), .None => return .None }
+        let boundary: str = match parse_boundary(content_type) { .Some(b) => b.clone(), .None => return .None }
+        let body: [u8] = req.body.view_of()
+        let delim: Vec<u8> = std.bytes.of_str("--${boundary}")
+        let delim_view: [u8] = delim.view_of()
+        let first: u64 = match find_bytes(body, delim_view, 0) { .Some(i) => i, .None => return .None }
+        let part1_start: u64 = skip_crlf(body, first + delim_view.len())
+        let sep: Vec<u8> = std.bytes.of_str("\r\n--${boundary}")
+        let sep_view: [u8] = sep.view_of()
+        let next: u64 = match find_bytes(body, sep_view, part1_start) { .Some(i) => i, .None => return .None }
+        let part1: Vec<u8> = bytes_slice_to_vec(body, part1_start, next)
+        let part2_start: u64 = skip_crlf(body, next + sep_view.len())
+        let next2: u64 = match find_bytes(body, sep_view, part2_start) { .Some(i) => i, .None => body.len() }
+        let part2: Vec<u8> = bytes_slice_to_vec(body, part2_start, next2)
+        let (_p1_headers, p1_body) = split_part(part1)
+        let meta_json: std.json.Value = if p1_body.len() == 0 {
+            std.json.object().finish()
+        } else {
+            try { std.json.decode_bytes<std.json.Value>(p1_body.view_of())? } catch { e => { let _ = e; return .None } }
+        }
+        let meta: ObjectMeta = parse_metadata_json(meta_json)
+        let name: str = match http_query_first(params, "name") {
+            .Some(v) => if v.len() > 0 { v.clone() } else { json_opt_str(meta_json, "name") ?? "" }
+            .None => json_opt_str(meta_json, "name") ?? ""
+        }
+        let (p2_headers, p2_body) = split_part(part2)
+        let ct: str = match meta.content_type.clone() {
+            .Some(v) => v
+            .None => match header_lookup(p2_headers, "content-type") { .Some(v) => v, .None => "application/octet-stream" }
+        }
+        return .Some((name, ct, p2_body.len(), meta.custom_metadata.clone()))
+    }
+    if upload_type == "resumable" {
+        let json: std.json.Value = try { parse_json_body(req.body)? } catch { e => { let _ = e; std.json.object().finish() } }
+        let meta: ObjectMeta = parse_metadata_json(json)
+        let name: str = match http_query_first(params, "name") {
+            .Some(v) => if v.len() > 0 { v.clone() } else { json_opt_str(json, "name") ?? "" }
+            .None => json_opt_str(json, "name") ?? ""
+        }
+        let ct: str = match req.headers.lookup("x-upload-content-type") {
+            .Some(v) => {
+                let t: str = v.trim()
+                if t.len() > 0 { t } else { meta.content_type.clone() ?? "application/octet-stream" }
+            }
+            .None => meta.content_type.clone() ?? "application/octet-stream"
+        }
+        return .Some((name, ct, 0, meta.custom_metadata.clone()))
+    }
+    let name: str = http_query_first(params, "name") ?? ""
+    let ct: str = match header_lookup(req.headers, "content-type") { .Some(v) => v, .None => "application/octet-stream" }
+    .Some((name, ct, req.body.len(), Map.new<str, str>()))
+}
+
+/// Metadata for a pending resumable upload: name, content type, received size
+/// and custom metadata. Used by security rules on the finalizing PUT.
+pub fn storage_pending_upload(state: StorageState, bucket: str, upload_id: str) -> Option<(str, str, u64, Map<str, str>)> {
+    match state.uploads.lookup(upload_id) {
+        .Some(u) => if u.bucket == bucket { .Some((u.name.clone(), u.content_type.clone(), u.received.len(), u.meta.custom_metadata.clone())) } else { .None },
+        .None => .None
+    }
+}
+
+priv fn storage_dispatch(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> fails { ApiError } {
+    let kind: u8 = if req.path.starts_with("/v0/b/") {
+        1
+    } else if req.path.starts_with("/upload/storage/v1/b/") {
+        2
+    } else if req.path.starts_with("/emulator/v1/projects/") {
+        3
+    } else {
+        0
+    }
+    if kind == 0 { return .None }
+    if kind == 1 { return .Some(handle_v0(mut state, req)?) }
+    if kind == 2 { return .Some(handle_resumable_put(mut state, req)?) }
+    let segments: Vec<str> = req.path.split("/")
+    if segments.len() >= 6 && segments[5] == "buckets" {
+        return .Some(handle_emulator_clear(mut state, req, segments)?)
+    }
+    .None
+}
+
+/// Handles Firebase Storage REST requests. Returns `.None` when `req.path` is
+/// not a Storage endpoint. Never fails: errors become JSON error responses.
+pub fn storage_route(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> {
+    try {
+        storage_dispatch(mut state, req)?
+    } catch { e => .Some(storage_error_response(e)) }
+}

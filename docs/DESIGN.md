@@ -159,6 +159,20 @@ clients:
   leaves the live store intact. Document listing at a snapshot uses
   `Store.direct_children_at` and supports `showMissing`, `orderBy` and
   kindless scopes.
+- `auth.blood` implements the Firebase Auth emulator in memory: accounts,
+  password/phone/IdP/custom-token sign-in, OOB and SMS codes, refresh tokens,
+  unsigned JWT ID tokens with standard and custom claims, and the emulator
+  control endpoints.
+- `storage.blood` implements the Firebase Storage emulator in memory: GCS
+  JSON API media, multipart and resumable uploads, downloads, listing with
+  prefixes/delimiters/pagination, metadata patches, rewrite/copy and emulator
+  clear.
+- `rules.blood` (with `rules_lexer.blood` and `rules_regex.blood`) parses and
+  evaluates `firestore.rules` and `storage.rules`. `route` evaluates the
+  ruleset before dispatching Firestore and Storage requests, building a
+  `RulesRequest` from the request path, method, decoded ID token claims,
+  existing and proposed document/object fields, and pending batch writes.
+  `Bearer owner` bypasses rules as admin.
 - `main.blood` parses CLI flags, wraps the emulator state in
   `std.sync.Shared<std.sync.Mutex<EmulatorState>>`, and runs the accept loop;
   accepted descriptors are handed over a channel to a pool of worker tasks
@@ -179,4 +193,5 @@ queries), transforms, transactions, disk persistence and codecs, and
 randomized differential tests that compare the indexed engine against a
 brute-force scan/sort/slice implementation and MVCC history against a model.
 `emulator/tests/` covers HTTP plumbing, REST codecs, query/aggregation/vector
-endpoints, and server routing, transactions, batch operations and disk state.
+endpoints, server routing, transactions, batch operations, disk state, the
+Auth and Storage emulators, and the security rules engine and enforcement.

@@ -4,7 +4,7 @@ namespace fireblood;
 
 priv fn emu_usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("fireblood-emulator: Firestore-compatible REST emulator")
-    std.sys.Stdio.eprintln("usage: fireblood-emulator [--host HOST] [--port PORT] [--project ID] [--database ID] [--data DIR]")
+    std.sys.Stdio.eprintln("usage: fireblood-emulator [--host HOST] [--port PORT] [--project ID] [--database ID] [--data DIR] [--rules FILE]")
     2
 }
 
@@ -28,6 +28,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     let project: str = "demo-project"
     let database_id: str = "(default)"
     let data_dir: Option<str> = .None
+    let rules_path: Option<str> = .None
     let i: u64 = 0
     while i < args.len() {
         let arg: str = args[i].clone()
@@ -70,6 +71,9 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         } else if flag == "--data" {
             if !has_value { return emu_usage() }
             data_dir = .Some(value)
+        } else if flag == "--rules" {
+            if !has_value { return emu_usage() }
+            rules_path = .Some(value)
         } else {
             return emu_usage()
         }
@@ -85,6 +89,18 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
         return 1
     } }
+    match rules_path {
+        .Some(path) => {
+            let text: str = try { std.sys.Fs.read_text(path)? } catch { e => { let _ = e; std.sys.Stdio.eprintln("fireblood-emulator: cannot read rules file: ${path}"); return 1 } }
+            let parsed: Ruleset = try { rules_parse(text)? } catch { e => {
+                let msg: str = match e { RulesError.Syntax { message } => message.clone() }
+                std.sys.Stdio.eprintln("fireblood-emulator: invalid rules file ${path}: ${msg}")
+                return 1
+            } }
+            state.rules = parsed
+        }
+        .None => {}
+    }
     let shared: std.sync.Shared<std.sync.Mutex<EmulatorState>> = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
@@ -105,6 +121,13 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     banner.push(database_id)
     banner.push(")\n")
     std.sys.Stdio.write_out(banner) ?? ()
+    let workers: u64 = match std.sys.Env.var("BLOOD_THREADS") {
+        .Some(v) => {
+            let n: u64 = try { std.num.parse_u64(v.trim())? } catch { e => { let _ = e; 32 } }
+            if n < 1 { 1 } else if n > 256 { 256 } else { n }
+        }
+        .None => 32
+    }
     let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
     let sink: std.sync.Sink<std.os.Fd> = ch.sink()
     std.sync.Channel.with_receiver(ch, { rx =>
@@ -112,7 +135,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
             let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             defer Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t| std.tasks.Task.cancel(move t))
             let w: u64 = 0
-            while w < 32 {
+            while w < workers {
                 let t = fork {
                     let r = rx.share()
                     loop {

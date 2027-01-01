@@ -17,7 +17,7 @@ priv fn emu_row_names(rows: std.json.Value) -> Vec<str> {
 }
 
 test "emulator runs structured queries" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"},\"age\":{\"integerValue\":\"30\"}}}")
@@ -69,7 +69,7 @@ test "emulator runs structured queries" {
 }
 
 test "emulator runs vector nearest queries" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/vec?documentId=a", "{\"fields\":{\"embedding\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}")
@@ -91,7 +91,7 @@ test "emulator runs vector nearest queries" {
 }
 
 test "emulator runs aggregations, partitions and collection ids" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"age\":{\"integerValue\":\"10\"}}}")
@@ -127,7 +127,7 @@ test "emulator runs aggregations, partitions and collection ids" {
 }
 
 test "emulator validates query selectors and explain options" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"age\":{\"integerValue\":\"10\"}}}")

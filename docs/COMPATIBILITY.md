@@ -97,9 +97,11 @@ library. This page lists what is covered and what is not yet implemented.
   document), `409 ALREADY_EXISTS` (`exists: false` on an existing document)
   and `400 FAILED_PRECONDITION` (`updateTime` mismatch).
 - Connections are served concurrently by a worker pool (`BLOOD_THREADS` sets
-  its width, defaulting to the CPU count) over shared emulator state. Each
-  HTTP/1.1 connection handles one request, with a 10 second request read
-  deadline (`408`) and a 64 MiB body limit (`413`).
+  its width, defaulting to 32) over shared emulator state. Idle gRPC
+  connections are closed with GOAWAY after 30 seconds and calls without
+  `grpc-timeout` expire after 60 seconds. Each HTTP/1.1 connection handles one
+  request, with a 10 second request read deadline (`408`) and a 64 MiB body
+  limit (`413`).
 - gRPC front: unary Firestore v1 methods `GetDocument`, `ListDocuments`,
   `CreateDocument`, `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`,
   `BeginTransaction`, `Commit`, `Rollback`, `RunQuery`,
@@ -118,16 +120,72 @@ library. This page lists what is covered and what is not yet implemented.
   produces the same ingest, store and 26 query-shape digests as the in-memory
   library and the official emulator.
 
+### Auth emulator
+
+- Identity Toolkit `POST /identitytoolkit.googleapis.com/v1/accounts:<action>`:
+  `signUp` (email/password or anonymous), `signInWithPassword`,
+  `signInWithCustomToken`, `signInWithIdp`, `lookup`, `update`, `delete`,
+  `sendOobCode`, `resetPassword`, `applyActionCode`, `checkActionCode`,
+  `sendVerificationCode`, `signInWithPhoneNumber` and `batchGet`.
+- Secure Token `POST /securetoken.googleapis.com/v1/token` (refresh tokens).
+- Emulator control: `DELETE`/`POST /emulator/v1/projects/{p}/accounts`
+  (clear / seed), `GET`/`PATCH`/`PUT .../config`, `GET .../oobCodes` and
+  `GET .../smsCodes`.
+- ID tokens are unsigned JWTs (`alg: none`) with the standard Firebase claims
+  (`iss`, `aud`, `auth_time`, `iat`, `exp`, `user_id`, `sub`, `email`,
+  `firebase.identities`, `firebase.sign_in_provider`) and merged custom
+  claims. Password or email changes bump `validSince` and revoke old tokens.
+- In-memory only; no persistence across restarts.
+
+### Storage emulator
+
+- GCS JSON API under `/v0/b/{bucket}/o`: media, multipart and resumable
+  uploads (`POST`, `PUT /upload/storage/v1/b/{bucket}/o`), metadata `GET`,
+  `?alt=media` downloads, listing with `prefix`, `delimiter`, `startOffset`,
+  `endOffset`, `maxResults` and `pageToken`, metadata `PATCH`, `DELETE`
+  (`204`), `rewriteTo` and `copyTo`.
+- Object metadata includes `generation`, `metageneration`, `contentType`,
+  `timeCreated`, `updated`, `size`, `md5Hash`, `crc32c`, `etag`,
+  `downloadTokens` and optional custom metadata and cache headers.
+- Emulator control: `DELETE /emulator/v1/projects/{p}/buckets`,
+  `.../buckets/{bucket}` and `.../buckets/{bucket}/objects` clear objects.
+- In-memory only; `md5Hash` is a deterministic placeholder (SHA-256 prefix)
+  and timestamps use the monotonic clock.
+
+### Security rules
+
+- `--rules FILE` loads a `firestore.rules` or `storage.rules` file and
+  enforces it on Firestore and Storage requests (REST and gRPC). Requests with
+  `Authorization: Bearer owner` bypass rules as admin; other requests are
+  evaluated with the decoded ID token claims (`request.auth.uid`,
+  `request.auth.token`), or unauthenticated when no valid token is present.
+- Firestore: `get`, `list` (collection and collection-group queries, with
+  `request.query.limit`/`offset`/`orderBy`), `create`, `update`, `delete`,
+  `commit`/`batchWrite` (per write, with `getAfter` seeing the batch's pending
+  writes), and `batchGet` (per document). List rules match the collection path
+  with trailing wildcards unbound, as in the official emulator.
+- Storage: `get` (metadata and downloads), `list`, `create` (media, multipart
+  and resumable uploads), `update` (metadata patch) and `delete`.
+- Rules language: `rules_version = '2'`, `service cloud.firestore` and
+  `service firebase.storage`, nested `match` paths with `{wildcard}` and
+  `{rest=**}`, `allow` with method lists and conditions, `function` and `let`
+  bindings, `request`/`resource`/`request.resource`/`request.auth`/
+  `request.time`/`request.query`, `get`/`exists`/`getAfter`/`existsAfter`,
+  `is` type tests, path literals with `$(expr)` interpolation, list/map/string/
+  timestamp/duration/number methods, `matches()` with a built-in regex engine,
+  and `math`/`timestamp`/`duration` helpers. Evaluation errors deny.
+- Denied requests return `403 PERMISSION_DENIED` with the Google API error
+  envelope.
+
 ## Not yet implemented
 
 - WebChannel protocol front.
 - Real-time listeners and watch streams (gRPC `Listen` and `Write` streams
   return `UNIMPLEMENTED`; REST `documents:listen` and `documents:write` return
   `501 UNIMPLEMENTED`).
-- Security rules evaluation and authentication enforcement.
 - Composite indexes and index merging.
 - Multi-database and multi-tenant stores (one project/database per process).
 - Official import/export formats and the Emulator Hub.
-- Authentication, storage and other emulator services.
+- Persistence of Auth and Storage state across restarts.
 - Persistence of MVCC history across compaction (a snapshot stores current
   documents; history is rebuilt only from WAL replay).

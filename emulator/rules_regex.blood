@@ -1,0 +1,648 @@
+/// A small backtracking regular-expression engine for the rules `matches()`,
+/// `split()` and `replace()` string methods. Supports `^ $ . * + ? [...] (a|b)`,
+/// `\d \w \s \D \W \S`, escaped literals, `{n,m}` quantifiers, non-greedy
+/// quantifiers, `(?:...)` groups and a leading `(?i)` flag. Unsupported syntax
+/// fails evaluation, which denies the rule.
+namespace fireblood;
+
+@derive(Copy, Eq)
+priv struct ReRange {
+    lo: u8
+    hi: u8
+}
+
+priv enum ReNode {
+    Empty
+    Char(u8)
+    Any
+    Class { negated: bool, ranges: Vec<ReRange> }
+    Start
+    End
+    Concat(Vec<ReNode>)
+    Alt(Vec<ReNode>)
+    Repeat { node: Box<ReNode>, min: u64, max: u64, greedy: bool }
+    Group { index: u64, node: Box<ReNode> }
+}
+
+priv struct ReParser {
+    pat: str
+    pos: u64
+    groups: u64
+    ignore_case: bool
+}
+
+priv fn re_peek(p: ReParser) -> u8 {
+    if p.pos < p.pat.len() { p.pat.byte(p.pos) } else { 0 }
+}
+
+priv fn re_make_char(c: u8, ic: bool) -> ReNode {
+    if ic && c >= 97 && c <= 122 {
+        return ReNode.Class { negated: false, ranges: [ReRange { lo: c, hi: c }, ReRange { lo: c - 32, hi: c - 32 }] }
+    }
+    if ic && c >= 65 && c <= 90 {
+        return ReNode.Class { negated: false, ranges: [ReRange { lo: c, hi: c }, ReRange { lo: c + 32, hi: c + 32 }] }
+    }
+    ReNode.Char(c)
+}
+
+priv fn re_escape_char(e: u8, mut p: ReParser) -> u8 fails { EvalError } {
+    if e == 110 { return 10 }
+    if e == 114 { return 13 }
+    if e == 116 { return 9 }
+    if e == 102 { return 12 }
+    if e == 118 { return 11 }
+    if e == 48 { return 0 }
+    if e == 120 {
+        if p.pos + 2 > p.pat.len() { fail .Failed }
+        let h1: u32 = rules_hex_value(p.pat.byte(p.pos))
+        let h2: u32 = rules_hex_value(p.pat.byte(p.pos + 1))
+        if h1 > 15 || h2 > 15 { fail .Failed }
+        p.pos += 2
+        return (h1 * 16 + h2).to_u8()
+    }
+    e
+}
+
+priv fn re_digit_ranges() -> Vec<ReRange> {
+    [ReRange { lo: 48, hi: 57 }]
+}
+
+priv fn re_word_ranges() -> Vec<ReRange> {
+    [ReRange { lo: 48, hi: 57 }, ReRange { lo: 65, hi: 90 }, ReRange { lo: 95, hi: 95 }, ReRange { lo: 97, hi: 122 }]
+}
+
+priv fn re_space_ranges() -> Vec<ReRange> {
+    [ReRange { lo: 9, hi: 13 }, ReRange { lo: 32, hi: 32 }]
+}
+
+priv fn re_parse_escape(mut p: ReParser) -> ReNode fails { EvalError } {
+    p.pos += 1
+    if p.pos >= p.pat.len() { fail .Failed }
+    let e: u8 = p.pat.byte(p.pos)
+    p.pos += 1
+    if e == 100 { return ReNode.Class { negated: false, ranges: re_digit_ranges() } }
+    if e == 68 { return ReNode.Class { negated: true, ranges: re_digit_ranges() } }
+    if e == 119 { return ReNode.Class { negated: false, ranges: re_word_ranges() } }
+    if e == 87 { return ReNode.Class { negated: true, ranges: re_word_ranges() } }
+    if e == 115 { return ReNode.Class { negated: false, ranges: re_space_ranges() } }
+    if e == 83 { return ReNode.Class { negated: true, ranges: re_space_ranges() } }
+    let lit: u8 = re_escape_char(e, mut p)?
+    re_make_char(lit, p.ignore_case)
+}
+
+priv fn re_parse_class(mut p: ReParser) -> ReNode fails { EvalError } {
+    p.pos += 1
+    let negated: bool = false
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == 94 {
+        negated = true
+        p.pos += 1
+    }
+    let ranges: Vec<ReRange> = Vec.new<ReRange>()
+    let first: bool = true
+    let closed: bool = false
+    while p.pos < p.pat.len() {
+        let c: u8 = p.pat.byte(p.pos)
+        if c == 93 && !first {
+            p.pos += 1
+            closed = true
+            break
+        }
+        first = false
+        let item_ranges: Vec<ReRange> = Vec.new<ReRange>()
+        let single: bool = false
+        let ch: u8 = 0
+        if c == 92 {
+            p.pos += 1
+            if p.pos >= p.pat.len() { fail .Failed }
+            let e: u8 = p.pat.byte(p.pos)
+            p.pos += 1
+            if e == 100 {
+                item_ranges.push(ReRange { lo: 48, hi: 57 })
+            } else if e == 119 {
+                item_ranges.push(ReRange { lo: 48, hi: 57 })
+                item_ranges.push(ReRange { lo: 65, hi: 90 })
+                item_ranges.push(ReRange { lo: 95, hi: 95 })
+                item_ranges.push(ReRange { lo: 97, hi: 122 })
+            } else if e == 115 {
+                item_ranges.push(ReRange { lo: 9, hi: 13 })
+                item_ranges.push(ReRange { lo: 32, hi: 32 })
+            } else if e == 68 || e == 87 || e == 83 {
+                fail .Failed
+            } else {
+                single = true
+                ch = re_escape_char(e, mut p)?
+            }
+        } else {
+            p.pos += 1
+            single = true
+            ch = c
+        }
+        if single {
+            if p.pos + 1 < p.pat.len() && p.pat.byte(p.pos) == 45 && p.pat.byte(p.pos + 1) != 93 {
+                p.pos += 1
+                let hi: u8 = 0
+                let hc: u8 = p.pat.byte(p.pos)
+                if hc == 92 {
+                    p.pos += 1
+                    if p.pos >= p.pat.len() { fail .Failed }
+                    let e: u8 = p.pat.byte(p.pos)
+                    p.pos += 1
+                    hi = re_escape_char(e, mut p)?
+                } else {
+                    p.pos += 1
+                    hi = hc
+                }
+                if ch > hi { fail .Failed }
+                item_ranges.push(ReRange { lo: ch, hi })
+            } else {
+                item_ranges.push(ReRange { lo: ch, hi: ch })
+            }
+        }
+        for i in 0..item_ranges.len() { ranges.push(item_ranges[i]) }
+    }
+    if !closed { fail .Failed }
+    if p.ignore_case {
+        let extra: Vec<ReRange> = Vec.new<ReRange>()
+        for i in 0..ranges.len() {
+            let r: ReRange = ranges[i]
+            if r.lo <= 122 && r.hi >= 97 {
+                let lo2: u8 = if r.lo < 97 { 97 } else { r.lo }
+                let hi2: u8 = if r.hi > 122 { 122 } else { r.hi }
+                extra.push(ReRange { lo: lo2 - 32, hi: hi2 - 32 })
+            }
+            if r.lo <= 90 && r.hi >= 65 {
+                let lo2: u8 = if r.lo < 65 { 65 } else { r.lo }
+                let hi2: u8 = if r.hi > 90 { 90 } else { r.hi }
+                extra.push(ReRange { lo: lo2 + 32, hi: hi2 + 32 })
+            }
+        }
+        for i in 0..extra.len() { ranges.push(extra[i]) }
+    }
+    ReNode.Class { negated, ranges }
+}
+
+priv fn re_parse_atom(mut p: ReParser) -> ReNode fails { EvalError } {
+    if p.pos >= p.pat.len() { fail .Failed }
+    let c: u8 = p.pat.byte(p.pos)
+    if c == 40 {
+        p.pos += 1
+        if p.pos < p.pat.len() && p.pat.byte(p.pos) == 63 {
+            p.pos += 1
+            if p.pos >= p.pat.len() { fail .Failed }
+            let k: u8 = p.pat.byte(p.pos)
+            if k == 58 {
+                p.pos += 1
+                let inner: ReNode = re_parse_alt(mut p)?
+                if p.pos >= p.pat.len() || p.pat.byte(p.pos) != 41 { fail .Failed }
+                p.pos += 1
+                return inner
+            }
+            if k == 105 {
+                p.pos += 1
+                if p.pos >= p.pat.len() || p.pat.byte(p.pos) != 41 { fail .Failed }
+                p.pos += 1
+                p.ignore_case = true
+                return ReNode.Empty
+            }
+            fail .Failed
+        }
+        p.groups += 1
+        let idx: u64 = p.groups
+        let inner: ReNode = re_parse_alt(mut p)?
+        if p.pos >= p.pat.len() || p.pat.byte(p.pos) != 41 { fail .Failed }
+        p.pos += 1
+        return ReNode.Group { index: idx, node: Box.new(inner) }
+    }
+    if c == 91 { return re_parse_class(mut p)? }
+    if c == 46 {
+        p.pos += 1
+        return ReNode.Any
+    }
+    if c == 94 {
+        p.pos += 1
+        return ReNode.Start
+    }
+    if c == 36 {
+        p.pos += 1
+        return ReNode.End
+    }
+    if c == 92 { return re_parse_escape(mut p)? }
+    if c == 42 || c == 43 || c == 63 || c == 41 || c == 123 {
+        fail .Failed
+    }
+    p.pos += 1
+    re_make_char(c, p.ignore_case)
+}
+
+priv fn re_parse_repeat(mut p: ReParser) -> ReNode fails { EvalError } {
+    let atom: ReNode = re_parse_atom(mut p)?
+    if p.pos >= p.pat.len() { return atom }
+    let c: u8 = p.pat.byte(p.pos)
+    let min: u64 = 1
+    let max: u64 = 1
+    let has_quant: bool = false
+    if c == 42 {
+        min = 0
+        max = std.u64.MAX
+        has_quant = true
+        p.pos += 1
+    } else if c == 43 {
+        min = 1
+        max = std.u64.MAX
+        has_quant = true
+        p.pos += 1
+    } else if c == 63 {
+        min = 0
+        max = 1
+        has_quant = true
+        p.pos += 1
+    } else if c == 123 {
+        let save: u64 = p.pos
+        p.pos += 1
+        let n1: u64 = 0
+        let digits: u64 = 0
+        while p.pos < p.pat.len() && p.pat.byte(p.pos) >= 48 && p.pat.byte(p.pos) <= 57 {
+            n1 = n1 * 10 + (p.pat.byte(p.pos) - 48).to_u64()
+            p.pos += 1
+            digits += 1
+            if n1 > 1000 { fail .Failed }
+        }
+        if digits == 0 {
+            p.pos = save
+        } else if p.pos < p.pat.len() && p.pat.byte(p.pos) == 125 {
+            p.pos += 1
+            min = n1
+            max = n1
+            has_quant = true
+        } else if p.pos < p.pat.len() && p.pat.byte(p.pos) == 44 {
+            p.pos += 1
+            if p.pos < p.pat.len() && p.pat.byte(p.pos) == 125 {
+                p.pos += 1
+                min = n1
+                max = std.u64.MAX
+                has_quant = true
+            } else {
+                let n2: u64 = 0
+                let d2: u64 = 0
+                while p.pos < p.pat.len() && p.pat.byte(p.pos) >= 48 && p.pat.byte(p.pos) <= 57 {
+                    n2 = n2 * 10 + (p.pat.byte(p.pos) - 48).to_u64()
+                    p.pos += 1
+                    d2 += 1
+                    if n2 > 1000 { fail .Failed }
+                }
+                if d2 == 0 || p.pos >= p.pat.len() || p.pat.byte(p.pos) != 125 { fail .Failed }
+                p.pos += 1
+                if n2 < n1 { fail .Failed }
+                min = n1
+                max = n2
+                has_quant = true
+            }
+        } else {
+            fail .Failed
+        }
+    }
+    if !has_quant { return atom }
+    let greedy: bool = true
+    if p.pos < p.pat.len() && p.pat.byte(p.pos) == 63 {
+        greedy = false
+        p.pos += 1
+    }
+    ReNode.Repeat { node: Box.new(atom), min, max, greedy }
+}
+
+priv fn re_parse_concat(mut p: ReParser) -> ReNode fails { EvalError } {
+    let items: Vec<ReNode> = Vec.new<ReNode>()
+    while p.pos < p.pat.len() {
+        let c: u8 = p.pat.byte(p.pos)
+        if c == 124 || c == 41 { break }
+        items.push(re_parse_repeat(mut p)?)
+    }
+    if items.len() == 0 { return ReNode.Empty }
+    if items.len() == 1 { return items.pop() ?? ReNode.Empty }
+    ReNode.Concat(items)
+}
+
+priv fn re_parse_alt(mut p: ReParser) -> ReNode fails { EvalError } {
+    let first: ReNode = re_parse_concat(mut p)?
+    if p.pos >= p.pat.len() || p.pat.byte(p.pos) != 124 { return first }
+    let alts: Vec<ReNode> = Vec.new<ReNode>()
+    alts.push(first)
+    while p.pos < p.pat.len() && p.pat.byte(p.pos) == 124 {
+        p.pos += 1
+        alts.push(re_parse_concat(mut p)?)
+    }
+    ReNode.Alt(alts)
+}
+
+priv fn re_parse(pattern: str) -> (ReNode, u64) fails { EvalError } {
+    let p: ReParser = ReParser { pat: pattern.clone(), pos: 0, groups: 0, ignore_case: false }
+    let node: ReNode = re_parse_alt(mut p)?
+    if p.pos != p.pat.len() { fail .Failed }
+    (node, p.groups)
+}
+
+priv enum ReInst {
+    Char(u8)
+    Any
+    Class { negated: bool, ranges: Vec<ReRange> }
+    Start
+    End
+    Split { first: u64, second: u64 }
+    Jump(u64)
+    Save(u64)
+    Match
+}
+
+priv fn re_emit(node: ReNode, mut out: Vec<ReInst>) fails { EvalError } {
+    match node {
+        .Empty => {}
+        .Char(c) => out.push(ReInst.Char(c))
+        .Any => out.push(ReInst.Any)
+        .Class { negated, ranges } => out.push(ReInst.Class { negated, ranges: ranges.clone() })
+        .Start => out.push(ReInst.Start)
+        .End => out.push(ReInst.End)
+        .Concat(items) => {
+            for i in 0..items.len() { re_emit(items[i], mut out)? }
+        }
+        .Alt(alts) => {
+            let jumps: Vec<u64> = Vec.new<u64>()
+            for i in 0..alts.len() {
+                if i + 1 < alts.len() {
+                    let split_at: u64 = out.len()
+                    out.push(ReInst.Split { first: split_at + 1, second: 0 })
+                    re_emit(alts[i], mut out)?
+                    let j: u64 = out.len()
+                    out.push(ReInst.Jump(0))
+                    jumps.push(j)
+                    let next: u64 = out.len()
+                    out[split_at] = ReInst.Split { first: split_at + 1, second: next }
+                } else {
+                    re_emit(alts[i], mut out)?
+                }
+            }
+            let end: u64 = out.len()
+            for i in 0..jumps.len() {
+                let j: u64 = jumps[i]
+                out[j] = ReInst.Jump(end)
+            }
+        }
+        .Repeat { node: inner, min, max, greedy } => {
+            for _ in 0..min { re_emit(inner.view(), mut out)? }
+            if max == std.u64.MAX {
+                let l1: u64 = out.len()
+                out.push(ReInst.Split { first: 0, second: 0 })
+                let body: u64 = out.len()
+                re_emit(inner.view(), mut out)?
+                out.push(ReInst.Jump(l1))
+                let after: u64 = out.len()
+                if greedy {
+                    out[l1] = ReInst.Split { first: body, second: after }
+                } else {
+                    out[l1] = ReInst.Split { first: after, second: body }
+                }
+            } else {
+                let extra: u64 = max - min
+                let splits: Vec<u64> = Vec.new<u64>()
+                for _ in 0..extra {
+                    let sp: u64 = out.len()
+                    out.push(ReInst.Split { first: 0, second: 0 })
+                    splits.push(sp)
+                    re_emit(inner.view(), mut out)?
+                }
+                let after: u64 = out.len()
+                for i in 0..splits.len() {
+                    let sp: u64 = splits[i]
+                    if greedy {
+                        out[sp] = ReInst.Split { first: sp + 1, second: after }
+                    } else {
+                        out[sp] = ReInst.Split { first: after, second: sp + 1 }
+                    }
+                }
+            }
+        }
+        .Group { index, node: inner } => {
+            out.push(ReInst.Save(index * 2))
+            re_emit(inner.view(), mut out)?
+            out.push(ReInst.Save(index * 2 + 1))
+        }
+    }
+}
+
+priv fn re_class_match(negated: bool, ranges: Vec<ReRange>, b: u8) -> bool {
+    let hit: bool = for i in 0..ranges.len() {
+        let r: ReRange = ranges[i]
+        if b >= r.lo && b <= r.hi { break true }
+    } else {
+        false
+    }
+    if negated { !hit } else { hit }
+}
+
+priv struct ReThread {
+    pc: u64
+    pos: u64
+    saves: Vec<i64>
+}
+
+priv struct ReMatch {
+    start: u64
+    end: u64
+    saves: Vec<i64>
+}
+
+priv const RE_STEP_LIMIT: u64 = 200000
+
+priv fn re_run(insts: Vec<ReInst>, text: str, start: u64, require_end: bool, slots: u64) -> Option<ReMatch> fails { EvalError } {
+    let stack: Vec<ReThread> = Vec.new<ReThread>()
+    let init: Vec<i64> = Vec.new<i64>()
+    for _ in 0..slots { init.push(-1) }
+    stack.push(ReThread { pc: 0, pos: start, saves: init })
+    let steps: u64 = 0
+    while stack.len() > 0 {
+        steps += 1
+        if steps > RE_STEP_LIMIT { fail .Failed }
+        let t: ReThread = match stack.try_pop() {
+            .Some(x) => x,
+            .None => break
+        }
+        let pc: u64 = t.pc
+        let pos: u64 = t.pos
+        match insts[pc] {
+            .Char(c) => {
+                if pos < text.len() && text.byte(pos) == c {
+                    stack.push(ReThread { pc: pc + 1, pos: pos + 1, saves: t.saves })
+                }
+            }
+            .Any => {
+                if pos < text.len() && text.byte(pos) != 10 {
+                    stack.push(ReThread { pc: pc + 1, pos: pos + 1, saves: t.saves })
+                }
+            }
+            .Class { negated, ranges } => {
+                if pos < text.len() && re_class_match(negated, ranges, text.byte(pos)) {
+                    stack.push(ReThread { pc: pc + 1, pos: pos + 1, saves: t.saves })
+                }
+            }
+            .Start => {
+                if pos == 0 { stack.push(ReThread { pc: pc + 1, pos, saves: t.saves }) }
+            }
+            .End => {
+                if pos == text.len() { stack.push(ReThread { pc: pc + 1, pos, saves: t.saves }) }
+            }
+            .Split { first, second } => {
+                stack.push(ReThread { pc: second, pos, saves: t.saves.clone() })
+                stack.push(ReThread { pc: first, pos, saves: t.saves })
+            }
+            .Jump(target) => {
+                stack.push(ReThread { pc: target, pos, saves: t.saves })
+            }
+            .Save(slot) => {
+                let saves: Vec<i64> = t.saves
+                if slot < saves.len() { saves[slot] = pos.to_i64() }
+                stack.push(ReThread { pc: pc + 1, pos, saves })
+            }
+            .Match => {
+                if !require_end || pos == text.len() {
+                    return .Some(ReMatch { start, end: pos, saves: t.saves })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn re_compile(pattern: str) -> (Vec<ReInst>, u64) fails { EvalError } {
+    let (node, groups) = re_parse(pattern)?
+    let insts: Vec<ReInst> = Vec.new<ReInst>()
+    re_emit(node, mut insts)?
+    insts.push(ReInst.Match)
+    (insts, (groups + 1) * 2)
+}
+
+priv fn re_search_compiled(insts: Vec<ReInst>, text: str, from: u64, slots: u64) -> Option<ReMatch> fails { EvalError } {
+    let start: u64 = from
+    while start <= text.len() {
+        match re_run(insts, text, start, false, slots)? {
+            .Some(m) => return .Some(m),
+            .None => {}
+        }
+        start += 1
+    }
+    .None
+}
+
+/// Whether the whole of `text` matches `pattern`.
+priv fn rules_regex_full(pattern: str, text: str) -> bool fails { EvalError } {
+    let (insts, slots) = re_compile(pattern)?
+    match re_run(insts, text, 0, true, slots)? {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn re_push_range(mut out: std.bytes.Bytes, text: str, a: u64, b: u64) {
+    let i: u64 = a
+    while i < b {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+}
+
+priv fn re_slice(text: str, a: u64, b: u64) -> str fails { EvalError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    re_push_range(mut buf, text, a, b)
+    try { buf.to_str()? } catch { std.Malformed { .. } => fail .Failed }
+}
+
+/// Splits `text` on every match of `pattern`.
+priv fn rules_regex_split(pattern: str, text: str) -> Vec<str> fails { EvalError } {
+    let (insts, slots) = re_compile(pattern)?
+    let out: Vec<str> = Vec.new<str>()
+    let pos: u64 = 0
+    let search_from: u64 = 0
+    loop {
+        let hit: Option<ReMatch> = re_search_compiled(insts, text, search_from, slots)?
+        match hit {
+            .Some(m) => {
+                out.push(re_slice(text, pos, m.start)?)
+                if m.end == m.start {
+                    if m.start >= text.len() {
+                        pos = text.len()
+                        break
+                    }
+                    search_from = m.start + 1
+                    pos = m.start + 1
+                } else {
+                    pos = m.end
+                    search_from = m.end
+                }
+            }
+            .None => break
+        }
+    }
+    out.push(re_slice(text, pos, text.len())?)
+    out
+}
+
+priv fn re_append_replacement(mut out: std.bytes.Bytes, sub: str, text: str, hit: ReMatch) {
+    let i: u64 = 0
+    while i < sub.len() {
+        let c: u8 = sub.byte(i)
+        if c == 36 && i + 1 < sub.len() {
+            let n: u8 = sub.byte(i + 1)
+            if n == 36 {
+                out.push_byte(36)
+                i += 2
+                continue
+            }
+            if n >= 48 && n <= 57 {
+                let g: u64 = (n - 48).to_u64()
+                let slot: u64 = g * 2
+                if slot + 1 < hit.saves.len() {
+                    let a: i64 = hit.saves[slot]
+                    let b: i64 = hit.saves[slot + 1]
+                    if a >= 0 && b >= a {
+                        re_push_range(mut out, text, a.to_u64(), b.to_u64())
+                    }
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+/// Replaces every match of `pattern` in `text` with `sub` (`$0`..`$9` expand
+/// capture groups, `$$` is a literal dollar).
+priv fn rules_regex_replace(pattern: str, text: str, sub: str) -> str fails { EvalError } {
+    let (insts, slots) = re_compile(pattern)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let search_from: u64 = 0
+    loop {
+        let hit: Option<ReMatch> = re_search_compiled(insts, text, search_from, slots)?
+        match hit {
+            .Some(m) => {
+                re_push_range(mut out, text, pos, m.start)
+                re_append_replacement(mut out, sub, text, m)
+                if m.end == m.start {
+                    if m.start >= text.len() {
+                        pos = text.len()
+                        break
+                    }
+                    re_push_range(mut out, text, m.start, m.start + 1)
+                    search_from = m.start + 1
+                    pos = m.start + 1
+                } else {
+                    pos = m.end
+                    search_from = m.end
+                }
+            }
+            .None => break
+        }
+    }
+    re_push_range(mut out, text, pos, text.len())
+    try { out.to_str()? } catch { std.Malformed { .. } => fail .Failed }
+}

@@ -1,0 +1,328 @@
+/// Lexer for Firebase Security Rules source text (Firestore and Storage).
+namespace fireblood;
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Ident
+    Int
+    Float
+    Str
+    Punct
+    Eof
+}
+
+priv struct Token {
+    kind: TokenKind
+    text: str
+    line: u64
+    col: u64
+}
+
+priv fn rules_hex_value(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u32() }
+    if b >= 97 && b <= 102 { return (b - 97 + 10).to_u32() }
+    if b >= 65 && b <= 70 { return (b - 65 + 10).to_u32() }
+    99
+}
+
+priv fn rules_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn rules_is_ident_char(b: u8) -> bool {
+    rules_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn rules_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn rules_is_hex_digit(b: u8) -> bool {
+    rules_is_digit(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+priv fn rules_lex(src: str) -> Vec<Token> fails { RulesError } {
+    let out: Vec<Token> = Vec.new<Token>()
+    let n: u64 = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            col += 1
+            continue
+        }
+        if c == 10 {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+        // Line comment.
+        if c == 47 && i + 1 < n && src.byte(i + 1) == 47 {
+            i += 2
+            while i < n && src.byte(i) != 10 { i += 1 }
+            continue
+        }
+        // Block comment.
+        if c == 47 && i + 1 < n && src.byte(i + 1) == 42 {
+            let start_line: u64 = line
+            let start_col: u64 = col
+            i += 2
+            col += 2
+            let closed: bool = false
+            while i < n {
+                if src.byte(i) == 42 && i + 1 < n && src.byte(i + 1) == 47 {
+                    i += 2
+                    col += 2
+                    closed = true
+                    break
+                }
+                if src.byte(i) == 10 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                fail RulesError.Syntax { message: "unterminated block comment at line ${start_line}, column ${start_col}" }
+            }
+            continue
+        }
+        // Raw string literal: r"..." or r'...'.
+        if c == 114 && i + 1 < n && (src.byte(i + 1) == 34 || src.byte(i + 1) == 39) {
+            let quote: u8 = src.byte(i + 1)
+            let start_line: u64 = line
+            let start_col: u64 = col
+            i += 2
+            col += 2
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < n {
+                let b: u8 = src.byte(i)
+                if b == quote {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if b == 10 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                buf.push_byte(b)
+                i += 1
+            }
+            if !closed {
+                fail RulesError.Syntax { message: "unterminated string literal at line ${start_line}, column ${start_col}" }
+            }
+            let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail RulesError.Syntax { message: "invalid UTF-8 in string literal at line ${start_line}, column ${start_col}" } }
+            out.push(Token { kind: .Str, text, line: start_line, col: start_col })
+            continue
+        }
+        // Quoted string literal.
+        if c == 34 || c == 39 {
+            let quote: u8 = c
+            let start_line: u64 = line
+            let start_col: u64 = col
+            i += 1
+            col += 1
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < n {
+                let b: u8 = src.byte(i)
+                if b == quote {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if b == 10 {
+                    fail RulesError.Syntax { message: "unterminated string literal at line ${start_line}, column ${start_col}" }
+                }
+                if b == 92 {
+                    i += 1
+                    col += 1
+                    if i >= n { break }
+                    let e: u8 = src.byte(i)
+                    i += 1
+                    col += 1
+                    if e == 110 {
+                        buf.push_byte(10)
+                    } else if e == 114 {
+                        buf.push_byte(13)
+                    } else if e == 116 {
+                        buf.push_byte(9)
+                    } else if e == 98 {
+                        buf.push_byte(8)
+                    } else if e == 102 {
+                        buf.push_byte(12)
+                    } else if e == 92 {
+                        buf.push_byte(92)
+                    } else if e == 39 {
+                        buf.push_byte(39)
+                    } else if e == 34 {
+                        buf.push_byte(34)
+                    } else if e == 47 {
+                        buf.push_byte(47)
+                    } else if e == 48 {
+                        buf.push_byte(0)
+                    } else if e == 117 {
+                        if i + 4 > n {
+                            fail RulesError.Syntax { message: "invalid unicode escape at line ${line}, column ${col}" }
+                        }
+                        let cp: u32 = 0
+                        for k in 0..4 {
+                            let d: u32 = rules_hex_value(src.byte(i + k))
+                            if d > 15 {
+                                fail RulesError.Syntax { message: "invalid unicode escape at line ${line}, column ${col}" }
+                            }
+                            cp = cp * 16 + d
+                        }
+                        i += 4
+                        col += 4
+                        buf.push_str(std.text.from_scalar(cp))
+                    } else if e == 120 {
+                        if i + 2 > n {
+                            fail RulesError.Syntax { message: "invalid hex escape at line ${line}, column ${col}" }
+                        }
+                        let cp: u32 = 0
+                        for k in 0..2 {
+                            let d: u32 = rules_hex_value(src.byte(i + k))
+                            if d > 15 {
+                                fail RulesError.Syntax { message: "invalid hex escape at line ${line}, column ${col}" }
+                            }
+                            cp = cp * 16 + d
+                        }
+                        i += 2
+                        col += 2
+                        buf.push_byte(cp.to_u8())
+                    } else {
+                        // Unknown escapes keep the backslash so regex patterns
+                        // such as '\d' survive into the regex engine.
+                        buf.push_byte(92)
+                        buf.push_byte(e)
+                    }
+                    continue
+                }
+                buf.push_byte(b)
+                i += 1
+                col += 1
+            }
+            if !closed {
+                fail RulesError.Syntax { message: "unterminated string literal at line ${start_line}, column ${start_col}" }
+            }
+            let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => fail RulesError.Syntax { message: "invalid UTF-8 in string literal at line ${start_line}, column ${start_col}" } }
+            out.push(Token { kind: .Str, text, line: start_line, col: start_col })
+            continue
+        }
+        // Number literal.
+        if rules_is_digit(c) {
+            let start: u64 = i
+            let start_col: u64 = col
+            let is_float: bool = false
+            if c == 48 && i + 1 < n && (src.byte(i + 1) == 120 || src.byte(i + 1) == 88) {
+                i += 2
+                while i < n && rules_is_hex_digit(src.byte(i)) { i += 1 }
+                let text: str = src[start..i].clone()
+                out.push(Token { kind: .Int, text, line, col: start_col })
+                col = start_col + (i - start)
+                continue
+            }
+            while i < n && rules_is_digit(src.byte(i)) { i += 1 }
+            if i + 1 < n && src.byte(i) == 46 && rules_is_digit(src.byte(i + 1)) {
+                is_float = true
+                i += 1
+                while i < n && rules_is_digit(src.byte(i)) { i += 1 }
+            }
+            if i < n && (src.byte(i) == 101 || src.byte(i) == 69) {
+                let j: u64 = i + 1
+                if j < n && (src.byte(j) == 43 || src.byte(j) == 45) { j += 1 }
+                if j < n && rules_is_digit(src.byte(j)) {
+                    is_float = true
+                    i = j
+                    while i < n && rules_is_digit(src.byte(i)) { i += 1 }
+                }
+            }
+            let text: str = src[start..i].clone()
+            out.push(Token { kind: if is_float { .Float } else { .Int }, text, line, col: start_col })
+            col = start_col + (i - start)
+            continue
+        }
+        // Identifier or keyword.
+        if rules_is_ident_start(c) {
+            let start: u64 = i
+            let start_col: u64 = col
+            while i < n && rules_is_ident_char(src.byte(i)) { i += 1 }
+            let text: str = src[start..i].clone()
+            out.push(Token { kind: .Ident, text, line, col: start_col })
+            col = start_col + (i - start)
+            continue
+        }
+        // Two-character operators.
+        if i + 1 < n {
+            let c2: u8 = src.byte(i + 1)
+            let two: str = if c == 61 && c2 == 61 {
+                "=="
+            } else if c == 33 && c2 == 61 {
+                "!="
+            } else if c == 60 && c2 == 61 {
+                "<="
+            } else if c == 62 && c2 == 61 {
+                ">="
+            } else if c == 38 && c2 == 38 {
+                "&&"
+            } else if c == 124 && c2 == 124 {
+                "||"
+            } else if c == 42 && c2 == 42 {
+                "**"
+            } else {
+                ""
+            }
+            if two.len() > 0 {
+                out.push(Token { kind: .Punct, text: two, line, col })
+                i += 2
+                col += 2
+                continue
+            }
+        }
+        let single: str = match c {
+            123 => "{"
+            125 => "}"
+            40 => "("
+            41 => ")"
+            91 => "["
+            93 => "]"
+            44 => ","
+            59 => ";"
+            58 => ":"
+            46 => "."
+            63 => "?"
+            33 => "!"
+            43 => "+"
+            45 => "-"
+            42 => "*"
+            47 => "/"
+            37 => "%"
+            61 => "="
+            60 => "<"
+            62 => ">"
+            36 => "$"
+            _ => ""
+        }
+        if single.len() == 0 {
+            fail RulesError.Syntax { message: "unexpected character at line ${line}, column ${col}" }
+        }
+        out.push(Token { kind: .Punct, text: single, line, col })
+        i += 1
+        col += 1
+    }
+    out.push(Token { kind: .Eof, text: "", line, col })
+    out
+}

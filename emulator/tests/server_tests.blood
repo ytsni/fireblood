@@ -9,7 +9,7 @@ priv fn emu_req(method: str, path: str, body: str) -> HttpRequest {
     HttpRequest { method: method.clone(), target: path.clone(), path: p, query, headers: Map.new<str, str>(), body: bytes }
 }
 
-priv fn emu_call(mut state: EmulatorState, method: str, path: str, body: str) -> (u16, std.json.Value) needs { std.sys.Fs } {
+priv fn emu_call(mut state: EmulatorState, method: str, path: str, body: str) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let resp: HttpResponse = try { route(mut state, emu_req(method, path, body))? } catch { e => api_error_response(e) }
     let parsed: std.json.Value = if resp.body.len() == 0 { .Null } else { std.json.decode<std.json.Value>(resp.body) ?? .Null }
     (resp.status, parsed)
@@ -41,7 +41,7 @@ priv fn emu_clear_path() -> str {
 }
 
 test "emulator routes document CRUD" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let (st, created) = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"},\"age\":{\"integerValue\":\"30\"}}}")
@@ -76,7 +76,7 @@ test "emulator routes document CRUD" {
 }
 
 test "emulator commit applies transforms and preconditions" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let (st, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"},\"visits\":{\"integerValue\":\"1\"}}}")
@@ -106,7 +106,7 @@ test "emulator commit applies transforms and preconditions" {
 }
 
 test "emulator transactions conflict and roll back" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let (st, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=bob", "{\"fields\":{\"age\":{\"integerValue\":\"20\"}}}")
@@ -139,7 +139,7 @@ test "emulator transactions conflict and roll back" {
 }
 
 test "emulator batch get, batch write and clear" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
@@ -167,7 +167,7 @@ test "emulator batch get, batch write and clear" {
 }
 
 test "emulator disk state persists and clears" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_emu")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -187,7 +187,7 @@ test "emulator disk state persists and clears" {
 }
 
 test "emulator commit write results and batch write semantics" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let name: str = "projects/demo-project/databases/(default)/documents/users/a"
@@ -241,7 +241,7 @@ test "emulator commit write results and batch write semantics" {
 }
 
 test "emulator transactions record reads and queries" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let name: str = "projects/demo-project/databases/(default)/documents/users/a"
@@ -303,7 +303,7 @@ test "emulator transactions record reads and queries" {
 }
 
 test "emulator newTransaction responses and defaults" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let name: str = "projects/demo-project/databases/(default)/documents/users/a"
@@ -354,7 +354,7 @@ test "emulator newTransaction responses and defaults" {
 }
 
 test "emulator read selectors, pagination and validation" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
@@ -423,7 +423,7 @@ test "emulator read selectors, pagination and validation" {
 }
 
 test "emulator document ids, masks and atomic validation" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         // Generated document IDs.
@@ -457,7 +457,7 @@ test "emulator document ids, masks and atomic validation" {
 }
 
 test "emulator verify writes report update times and require preconditions" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let name: str = "projects/demo-project/databases/(default)/documents/users/a"
@@ -497,7 +497,7 @@ test "emulator verify writes report update times and require preconditions" {
 }
 
 test "emulator handles options and unknown routes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let opt: HttpResponse = handle_request(mut state, emu_req("OPTIONS", "/v1/projects/demo-project/databases/(default)/documents/users", ""))
         assert opt.status == 204
@@ -515,7 +515,7 @@ test "emulator handles options and unknown routes" {
 }
 
 test "emulator colon collections, readTime listing, aliases and query completion" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         // A collection whose id contains a colon still accepts creates.
@@ -561,7 +561,7 @@ test "emulator colon collections, readTime listing, aliases and query completion
 }
 
 test "emulator transaction tokens are unique across instances" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state1: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let state2: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
@@ -577,7 +577,7 @@ test "emulator transaction tokens are unique across instances" {
 }
 
 test "emulator list documents showMissing, orderBy and kindless" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
         let root: str = emu_root()
         let _ = emu_call(mut state, "POST", "${root}/documents/users/alice/workouts?documentId=w1", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}")
@@ -632,3 +632,170 @@ test "emulator list documents showMissing, orderBy and kindless" {
         assert st10 == 400 && emu_str(err10.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
     }
 }
+
+test "emulator ordered pagination, tie-breaks and quoted order fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // Documents with equal `age` exercise the implicit __name__ tie-break.
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"age\":{\"integerValue\":\"10\"},\"a.b\":{\"integerValue\":\"3\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"age\":{\"integerValue\":\"10\"},\"a.b\":{\"integerValue\":\"1\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=c", "{\"fields\":{\"age\":{\"integerValue\":\"20\"},\"a.b\":{\"integerValue\":\"2\"}}}")
+        // Ascending order: the implicit __name__ tie-break ascends.
+        let (st, asc) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age", "")
+        assert st == 200
+        let ad: std.json.Value = asc.get("documents") ?? .Null
+        assert ad.len() == 3
+        assert emu_str(ad.at(0) ?? .Null, "name").ends_with("/users/a")
+        assert emu_str(ad.at(1) ?? .Null, "name").ends_with("/users/b")
+        assert emu_str(ad.at(2) ?? .Null, "name").ends_with("/users/c")
+        // Descending order: the implicit __name__ tie-break descends too.
+        let (st2, desc) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age%20desc", "")
+        assert st2 == 200
+        let dd: std.json.Value = desc.get("documents") ?? .Null
+        assert dd.len() == 3
+        assert emu_str(dd.at(0) ?? .Null, "name").ends_with("/users/c")
+        assert emu_str(dd.at(1) ?? .Null, "name").ends_with("/users/b")
+        assert emu_str(dd.at(2) ?? .Null, "name").ends_with("/users/a")
+        // An explicit descending key tie-break is allowed after a field order.
+        let (st3, tie) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age%20desc,__name__%20desc", "")
+        assert st3 == 200 && (tie.get("documents") ?? .Null).len() == 3
+        // An ordered page token resumes by order values even if the last row is deleted.
+        let (st4, p1) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age&pageSize=1", "")
+        assert st4 == 200
+        let tok: str = emu_str(p1, "nextPageToken")
+        assert tok.len() > 0
+        let _ = emu_call(mut state, "DELETE", "${root}/documents/users/a", "")
+        let (st5, p2) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age&pageSize=1&pageToken=${tok}", "")
+        assert st5 == 200
+        let p2d: std.json.Value = p2.get("documents") ?? .Null
+        assert p2d.len() == 1 && emu_str(p2d.at(0) ?? .Null, "name").ends_with("/users/b")
+        // Backtick-quoted field names may contain dots.
+        let (st6, quoted) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=%60a.b%60", "")
+        assert st6 == 200
+        let qd: std.json.Value = quoted.get("documents") ?? .Null
+        assert qd.len() == 2
+        assert emu_str(qd.at(0) ?? .Null, "name").ends_with("/users/b")
+        assert emu_str(qd.at(1) ?? .Null, "name").ends_with("/users/c")
+        // Plan-only explain validates the query without executing it.
+        let plan_body: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"explainOptions\":{\"analyze\":false}}"
+        let (st7, plan_rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", plan_body)
+        assert st7 == 200 && plan_rows.len() == 1
+        assert (plan_rows.at(0) ?? .Null).get_view("document") is .None
+        let bad_plan: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}},{\"field\":{\"fieldPath\":\"age\"}}]},\"explainOptions\":{\"analyze\":false}}"
+        let (st8, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad_plan)
+        assert st8 == 400
+    }
+}
+
+test "emulator routes auth and storage endpoints" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // Auth signUp through the router.
+        let (st, signup) = emu_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=test", "{\"email\":\"a@example.com\",\"password\":\"secret1\",\"returnSecureToken\":true}")
+        assert st == 200
+        let uid: str = emu_str(signup, "localId")
+        assert uid.len() > 0 && emu_str(signup, "idToken").len() > 0
+        // Storage media upload through the router.
+        let (st2, meta) = emu_call(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=dir%2Fa.txt&uploadType=media", "hello")
+        assert st2 == 200 && emu_str(meta, "name") == "dir/a.txt"
+        // Firestore still routes normally.
+        let (st3, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=u1", "{\"fields\":{}}")
+        assert st3 == 200
+        // An encoded slash in a Firestore path is rejected.
+        let (st4, err4) = emu_call(mut state, "GET", "${root}/documents/users%2Fu1", "")
+        assert st4 == 400 && emu_str(err4.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+    }
+}
+
+priv fn emu_call_auth(mut state: EmulatorState, method: str, path: str, body: str, token: str) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let req: HttpRequest = emu_req(method, path, body)
+    if token.len() > 0 { req.headers.insert("authorization", "Bearer ${token}") }
+    let resp: HttpResponse = try { route(mut state, req)? } catch { e => api_error_response(e) }
+    let parsed: std.json.Value = if resp.body.len() == 0 { .Null } else { std.json.decode<std.json.Value>(resp.body) ?? .Null }
+    (resp.status, parsed)
+}
+
+priv fn emu_test_token(uid: str) -> str {
+    let header: str = std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"), .UrlNoPad)
+    let payload_json: str = "{\"user_id\":\"${uid}\",\"sub\":\"${uid}\",\"aud\":\"demo-project\"}"
+    let payload: str = std.enc.base64_str(std.bytes.of_str(payload_json), .UrlNoPad)
+    "${header}.${payload}."
+}
+
+test "emulator enforces security rules on firestore and storage" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow get, create, update, delete: if request.auth != null && request.auth.uid == uid;
+      allow list: if request.auth != null;
+    }
+    match /open/{id} {
+      allow read, write: if true;
+    }
+  }
+}
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /public/{name=**} {
+      allow read, write: if true;
+    }
+    match /private/{name=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        // Unauthenticated Firestore access is denied.
+        let (st, err) = emu_call(mut state, "GET", "${root}/documents/users/alice", "")
+        assert st == 403 && emu_str(err.get("error") ?? .Null, "status") == "PERMISSION_DENIED"
+        let (st2, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}")
+        assert st2 == 403
+        // Open collection is allowed without auth.
+        let (st3, _) = emu_call(mut state, "POST", "${root}/documents/open?documentId=x", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}")
+        assert st3 == 200
+        // Authenticated alice may write her own document but not bob's.
+        let alice: str = emu_test_token("alice")
+        let (st4, _) = emu_call_auth(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", alice)
+        assert st4 == 200
+        let (st5, _) = emu_call_auth(mut state, "POST", "${root}/documents/users?documentId=bob", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", alice)
+        assert st5 == 403
+        let (st6, _) = emu_call_auth(mut state, "GET", "${root}/documents/users/alice", "", alice)
+        assert st6 == 200
+        // Listing users requires auth; listing open does not.
+        let (st7, _) = emu_call(mut state, "GET", "${root}/documents/users", "")
+        assert st7 == 403
+        let (st8, _) = emu_call_auth(mut state, "GET", "${root}/documents/users", "", alice)
+        assert st8 == 200
+        let (st9, _) = emu_call(mut state, "GET", "${root}/documents/open", "")
+        assert st9 == 200
+        // Commit checks each write.
+        let commit_deny: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/bob\",\"fields\":{\"a\":{\"integerValue\":\"1\"}}}}]}"
+        let (st10, _) = emu_call_auth(mut state, "POST", "${root}/documents:commit", commit_deny, alice)
+        assert st10 == 403
+        let commit_ok: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"fields\":{\"a\":{\"integerValue\":\"2\"}}}}]}"
+        let (st11, _) = emu_call_auth(mut state, "POST", "${root}/documents:commit", commit_ok, alice)
+        assert st11 == 200
+        // Storage rules: public objects are open, private objects need auth.
+        let (st12, _) = emu_call(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=public%2Fa.txt&uploadType=media", "hi")
+        assert st12 == 200
+        let (st13, _) = emu_call(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=private%2Fa.txt&uploadType=media", "hi")
+        assert st13 == 403
+        let (st14, _) = emu_call_auth(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=private%2Fa.txt&uploadType=media", "hi", alice)
+        assert st14 == 200
+        let (st15, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/private%2Fa.txt?alt=media", "")
+        assert st15 == 403
+        let (st16, _) = emu_call_auth(mut state, "GET", "/v0/b/demo-project.appspot.com/o/private%2Fa.txt?alt=media", "", alice)
+        assert st16 == 200
+        // Admin bypass with Bearer owner.
+        let (st17, _) = emu_call_auth(mut state, "GET", "${root}/documents/users/bob", "", "owner")
+        assert st17 == 404
+    }
+}
+

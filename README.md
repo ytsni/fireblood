@@ -32,8 +32,13 @@ trademark of Google LLC.
 | `emulator/commit_json.blood` | REST `Write` decoding: update/set/delete/transform/verify, preconditions, field transforms |
 | `emulator/proto_codec.blood` | Firestore v1 protobuf codecs: values, documents, masks, preconditions, writes, transforms, queries, aggregations, cursors, write results and status |
 | `emulator/grpc_server.blood` | HTTP/2 gRPC loop over `http.H2Conn`, Firestore v1 method dispatch, proto-to-REST translation |
-| `emulator/server.blood` | routing, document/commit/transaction/query handlers, emulator clear endpoint, deferred disk flush |
-| `emulator/main.blood` | `fireblood-emulator` CLI (`--host`, `--port`, `--project`, `--database`, `--data`) |
+| `emulator/auth.blood` | Firebase Auth emulator: Identity Toolkit accounts, Secure Token refresh, emulator control, JWT claims |
+| `emulator/storage.blood` | Firebase Storage emulator: GCS JSON API uploads (media/multipart/resumable), downloads, listing, metadata, rewrite/copy, emulator clear |
+| `emulator/rules.blood` | Firebase Security Rules engine: lexer, parser, evaluator for Firestore and Storage rules |
+| `emulator/rules_lexer.blood` | rules tokenizer |
+| `emulator/rules_regex.blood` | small regex engine for `matches()` |
+| `emulator/server.blood` | routing, document/commit/transaction/query handlers, emulator clear endpoint, security rules enforcement, synchronous WAL writes |
+| `emulator/main.blood` | `fireblood-emulator` CLI (`--host`, `--port`, `--project`, `--database`, `--data`, `--rules`) |
 | `tests/*_tests.blood` | value ordering/digest, store/MVCC/index/GC, query semantics, transforms, transactions, disk persistence/codecs, randomized differential tests (indexed engine vs brute-force scan, MVCC history) |
 | `emulator/tests/*_tests.blood` | HTTP plumbing, REST codecs, query/aggregation/vector endpoints, server routing/transactions/disk state |
 | `docs/` | workload spec, benchmark results, design notes, compatibility matrix |
@@ -45,14 +50,14 @@ ordering, cursors, offset/limit, projection, count, vector nearest-neighbor,
 aggregations, partitioning, planning, incremental queries), server-side
 transforms, transactions, disk persistence (snapshot + WAL + recovery +
 compaction), change feeds with reset signalling, a Firestore-compatible REST
-and gRPC server front with emulator control endpoints, and a benchmark
+and gRPC server front with emulator control endpoints, Firebase Auth and
+Storage emulators, a Firestore/Storage security rules engine, and a benchmark
 harness.
 
 Not yet implemented: WebChannel front, real-time listeners (gRPC `Listen` and
-`Write` streams, REST `documents:listen` and `documents:write`), security
-rules, composite indexes, multi-database support, import/export formats, and
-the Emulator Hub / Auth / Storage emulators. See `docs/COMPATIBILITY.md` for
-the full matrix.
+`Write` streams, REST `documents:listen` and `documents:write`), composite
+indexes, multi-database support, import/export formats, and the Emulator Hub.
+See `docs/COMPATIBILITY.md` for the full matrix.
 
 ## Running
 
@@ -76,8 +81,9 @@ blood build --release fireblood_emulator.main -o fireblood-emulator
 
 Flags: `--host HOST` (default `127.0.0.1`), `--port PORT` (default `8080`),
 `--project ID` (default `demo-project`), `--database ID` (default `(default)`),
-`--data DIR` (persist to a snapshot + WAL directory; omit for in-memory), and
-`--help`.
+`--data DIR` (persist to a snapshot + WAL directory; omit for in-memory),
+`--rules FILE` (enforce a `firestore.rules` / `storage.rules` file; requests
+with `Authorization: Bearer owner` bypass rules as admin), and `--help`.
 
 The server accepts one project/database per process and exposes:
 
@@ -99,6 +105,15 @@ The server accepts one project/database per process and exposes:
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:listCollectionIds` | direct collection ids (`pageSize`, `pageToken`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:batchWrite` | per-write status batch |
 | `DELETE` | `/emulator/v1/projects/{p}/databases/{d}/documents` | clear all documents (and reset disk state) |
+| `POST` | `/identitytoolkit.googleapis.com/v1/accounts:{action}` | Firebase Auth: `signUp`, `signInWithPassword`, `signInWithCustomToken`, `signInWithIdp`, `lookup`, `update`, `delete`, `sendOobCode`, `resetPassword`, `applyActionCode`, `checkActionCode`, `sendVerificationCode`, `signInWithPhoneNumber`, `batchGet` |
+| `POST` | `/securetoken.googleapis.com/v1/token` | Auth refresh-token exchange |
+| `DELETE`/`POST` | `/emulator/v1/projects/{p}/accounts` | clear / seed Auth accounts |
+| `GET`/`PATCH` | `/emulator/v1/projects/{p}/config` | Auth emulator config (`signIn` providers) |
+| `GET` | `/emulator/v1/projects/{p}/oobCodes`, `/smsCodes` | Auth emulator out-of-band and SMS codes |
+| `POST`/`GET`/`PATCH`/`DELETE` | `/v0/b/{bucket}/o[/{object}]` | Storage: upload (media/multipart/resumable), metadata, `?alt=media` download, list, patch, delete |
+| `PUT` | `/upload/storage/v1/b/{bucket}/o?upload_id={id}` | Storage resumable upload chunks |
+| `POST` | `/v0/b/{bucket}/o/{object}/rewriteTo/b/{b}/o/{o}`, `.../copyTo/b/{b}/o/{o}` | Storage copy/rewrite |
+| `DELETE` | `/emulator/v1/projects/{p}/buckets[/{bucket}[/objects]]` | clear Storage objects |
 
 Connections that open with the HTTP/2 client preface are served as gRPC on
 the same port, so `@google-cloud/firestore` and `cloud_firestore` can connect
@@ -131,7 +146,9 @@ authentication enforcement (any `Authorization` header is accepted), one
 project/database per process, no Emulator Hub or import/export, and one
 request per HTTP/1.1 connection (`Connection: close`). Connections are served
 concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to
-the CPU count) over shared emulator state; each request has a 10 second read
+32) over shared emulator state; idle gRPC connections are closed with GOAWAY
+after 30 seconds and calls without `grpc-timeout` expire after 60 seconds.
+Each request has a 10 second read
 deadline (`408` on timeout) and bodies over 64 MiB are rejected (`413`). gRPC
 requests must be uncompressed (`grpc-encoding` is ignored; compressed messages
 return `UNIMPLEMENTED`). `ListDocuments` supports `showMissing`, `orderBy` and

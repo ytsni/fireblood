@@ -112,6 +112,7 @@ jobs:
         run: npm ci
         working-directory: bench/emulator
       - name: Smoke gRPC endpoints
+        timeout-minutes: 5
         run: |
           ./fireblood-emulator --port 8080 --project demo-project > emulator-grpc.log 2>&1 &
           pid=$!

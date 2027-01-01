@@ -13,6 +13,9 @@ pub struct EmulatorState {
     pub next_tx: u64
     pub next_doc: u64
     pub wal_broken: bool
+    pub auth: AuthState
+    pub storage: StorageState
+    pub rules: Ruleset
 }
 
 /// Transactions idle for longer than this are evicted, matching Firestore's
@@ -41,6 +44,9 @@ pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>)
         next_tx: 1
         next_doc: 1
         wal_broken: false
+        auth: auth_state_new(project)
+        storage: storage_state_new(project)
+        rules: rules_empty()
     }
 }
 
@@ -416,33 +422,85 @@ priv struct ListRow {
     priv doc: Document
 }
 
+/// Splits an orderBy string at commas outside backtick-quoted field names.
+priv fn split_order_clauses(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    let in_tick: bool = false
+    let escaped: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if in_tick {
+            if escaped { escaped = false }
+            else if b == 92 { escaped = true }
+            else if b == 96 { in_tick = false }
+        } else if b == 96 {
+            in_tick = true
+        } else if b == 44 {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+/// Splits one orderBy clause into its field path and optional direction token.
+priv fn split_order_clause(clause: str) -> (str, Option<str>) fails { ApiError } {
+    let in_tick: bool = false
+    let escaped: bool = false
+    let space: u64 = clause.len()
+    for i in 0..clause.len() {
+        let b: u8 = clause.byte(i)
+        if in_tick {
+            if escaped { escaped = false }
+            else if b == 92 { escaped = true }
+            else if b == 96 { in_tick = false }
+        } else if b == 96 {
+            in_tick = true
+        } else if b == 32 || b == 9 {
+            space = i
+            break
+        }
+    }
+    if in_tick { fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } }
+    if space == clause.len() {
+        return (clause.trim(), .None)
+    }
+    let field_text: str = clause[..space].trim()
+    let rest: str = clause[space..].trim()
+    if rest.len() == 0 { return (field_text, .None) }
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 32 || b == 9 { fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } }
+    }
+    (field_text, .Some(rest))
+}
+
 priv fn decode_list_order(text: str) -> Vec<ListOrder> fails { ApiError } {
     let out: Vec<ListOrder> = Vec.new<ListOrder>()
-    let clauses: Vec<str> = text.split(",")
+    let clauses: Vec<str> = split_order_clauses(text)
     for i in 0..clauses.len() {
         let clause: str = clauses[i].trim()
-        let tokens: Vec<str> = Vec.new<str>()
-        let parts: Vec<str> = clause.split(" ")
-        for j in 0..parts.len() {
-            let p: str = parts[j].trim()
-            if p.len() > 0 { tokens.push(p) }
-        }
-        if tokens.len() == 0 || tokens.len() > 2 {
+        let (field_text, dir_opt) = split_order_clause(clause)?
+        if field_text.len() == 0 {
             fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." }
         }
-        let field_text: str = tokens[0].clone()
-        let descending: bool = if tokens.len() == 2 {
-            let dir: str = std.text.lower(tokens[1].clone())
-            if dir == "asc" { false } else if dir == "desc" { true } else { fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } }
-        } else {
-            false
+        let descending: bool = match dir_opt {
+            .Some(d) => {
+                let dir: str = std.text.lower(d)
+                if dir == "asc" { false } else if dir == "desc" { true } else { fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } }
+            }
+            .None => false
         }
         let field: FieldPath = if field_text == "__name__" {
             .DocumentId
         } else {
             try { decode_query_field_path(field_text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } } }
         }
-        if field is .DocumentId && descending {
+        // A descending key scan is only unsupported when the key is the
+        // leading order; `field desc, __name__ desc` is a normal tie-break.
+        if field is .DocumentId && descending && out.len() == 0 {
             fail ApiError.FailedPrecondition { message: "Firestore does not support descending key scans" }
         }
         out.push(ListOrder { field, descending })
@@ -472,7 +530,80 @@ priv fn compare_list_rows(a: ListRow, b: ListRow, orders: Vec<ListOrder>) -> Ord
         }
         if adjusted != .Equal { return adjusted }
     }
+    // The implicit __name__ order follows the direction of the last field.
+    if orders.len() > 0 && orders[orders.len() - 1].descending {
+        return compare_document_paths(b.path, a.path)
+    }
     compare_document_paths(a.path, b.path)
+}
+
+/// Encodes the last row of an ordered listing as a page token carrying its
+/// order values, so resuming still works if that document is deleted or its
+/// ordered fields change.
+priv fn encode_list_token(path: str, doc: Option<Document>, orders: Vec<ListOrder>) -> str {
+    if orders.len() == 0 { return encode_page_token(path) }
+    let .Some(d) = doc else { return encode_page_token(path) }
+    let o = std.json.object()
+    o.push("p", .Str { value: path.clone() })
+    let vals = std.buf.new<std.json.Value>()
+    for i in 0..orders.len() {
+        let v: Value = match orders[i].field {
+            .DocumentId => .String(path.clone()),
+            .Field(segments) => nested_value(d.fields, segments) ?? .Null
+        }
+        vals.push(rest_encode_value(v))
+    }
+    o.push("o", .List { items: vals })
+    encode_page_token(o.finish().encode())
+}
+
+priv struct ListToken {
+    priv path: str
+    priv ordered: bool
+    priv values: Vec<Value>
+}
+
+priv fn decode_list_token(token: str, orders: Vec<ListOrder>) -> ListToken fails { ApiError } {
+    let text: str = decode_page_token(token)?
+    if orders.len() > 0 && text.len() > 0 && text.byte(0) == 123 {
+        let v: std.json.Value = std.json.decode<std.json.Value>(text) ?? .Null
+        match v.get_view("p") {
+            .Some(.Str { value }) => {
+                let p: str = value.clone()
+                let vals: Vec<Value> = Vec.new<Value>()
+                match v.get_view("o") {
+                    .Some(.List { items }) => {
+                        for i in 0..items.len() {
+                            let item: std.json.Value = items.get(i).clone()
+                            vals.push(try { rest_decode_value(item)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid pageToken" } } })
+                        }
+                    }
+                    _ => {}
+                }
+                if vals.len() == orders.len() {
+                    return ListToken { path: p, ordered: true, values: vals }
+                }
+            }
+            _ => {}
+        }
+    }
+    ListToken { path: text, ordered: false, values: Vec.new<Value>() }
+}
+
+priv fn list_row_from_token(token: ListToken, orders: Vec<ListOrder>) -> ListRow {
+    let fields: Map<str, Value> = Map.new<str, Value>()
+    for i in 0..orders.len() {
+        match orders[i].field {
+            .DocumentId => {}
+            .Field(segments) => set_nested_value(mut fields, segments, 0, token.values[i].clone())
+        }
+    }
+    let doc: Document = Document {
+        fields
+        create_time: Timestamp { seconds: 0, nanos: 0 }
+        update_time: Timestamp { seconds: 0, nanos: 0 }
+    }
+    ListRow { path: token.path.clone(), doc }
 }
 
 priv fn handle_list_documents(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
@@ -552,6 +683,16 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
             let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
             let s: Snapshot = tx.snapshot
             tx.record_query(listing)
+            if show_missing {
+                // Placeholders are derived from descendants, so any write under
+                // the parent can change the listing.
+                let g: Query = Query.kindless()
+                match parent_opt {
+                    .Some(p) => { try { g.under_ancestor(p)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ancestor: ${p}" } } } }
+                    .None => {}
+                }
+                tx.record_query(g)
+            }
             tx_put(mut state, id, tx)
             s
         }
@@ -560,18 +701,27 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
             .None => state.store.snapshot()
         }
     }
-    let children: Vec<ChildEntry> = state.store.direct_children_at(snap, parent_opt, collection_id_opt)
-    let entries: Vec<ChildEntry> = if show_missing {
-        children
+    let entries: Vec<ChildEntry> = if !show_missing && collection_id_opt is .Some(_) {
+        // Ordinary collection listing: read the collection's own path index
+        // instead of scanning every document in the store.
+        let paths: Vec<str> = state.store.collection_paths_at(snap, collection)
+        let out: Vec<ChildEntry> = Vec.new<ChildEntry>()
+        for i in 0..paths.len() { out.push(ChildEntry { path: paths[i].clone(), present: true }) }
+        out
     } else {
-        let kept: Vec<ChildEntry> = Vec.new<ChildEntry>()
-        for i in 0..children.len() { if children[i].present { kept.push(children[i].clone()) } }
-        kept
+        let children: Vec<ChildEntry> = state.store.direct_children_at(snap, parent_opt, collection_id_opt)
+        if show_missing {
+            children
+        } else {
+            let kept: Vec<ChildEntry> = Vec.new<ChildEntry>()
+            for i in 0..children.len() { if children[i].present { kept.push(children[i].clone()) } }
+            kept
+        }
     }
-    let ordered: Vec<ChildEntry> = if orders.len() == 0 {
-        entries
+    let rows: Vec<ListRow> = if orders.len() == 0 {
+        Vec.new<ListRow>()
     } else {
-        let rows: Vec<ListRow> = Vec.new<ListRow>()
+        let built: Vec<ListRow> = Vec.new<ListRow>()
         for i in 0..entries.len() {
             if !entries[i].present { continue }
             let doc_opt: Option<Document> = match tx_id {
@@ -592,26 +742,39 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
                     .Field(segments) => if nested_value(doc.fields, segments) is .None { has_all = false }
                 }
             }
-            if has_all { rows.push(ListRow { path: entries[i].path.clone(), doc }) }
+            if has_all { built.push(ListRow { path: entries[i].path.clone(), doc }) }
         }
-        rows.sort_by { a, b => compare_list_rows(a, b, orders) }
+        built.sort_by { a, b => compare_list_rows(a, b, orders) }
+        built
+    }
+    let ordered: Vec<ChildEntry> = if orders.len() == 0 {
+        entries
+    } else {
         let out: Vec<ChildEntry> = Vec.new<ChildEntry>()
         for i in 0..rows.len() { out.push(ChildEntry { path: rows[i].path.clone(), present: true }) }
         out
     }
     let start: u64 = match page_token {
         .Some(tok) => {
-            let after: str = decode_page_token(tok)?
+            let parsed: ListToken = decode_list_token(tok, orders)?
             let found: u64 = ordered.len()
-            let matched: bool = false
-            if orders.len() > 0 {
-                for i in 0..ordered.len() {
-                    if ordered[i].path == after { found = i + 1; matched = true; break }
+            if orders.len() > 0 && parsed.ordered {
+                let token_row: ListRow = list_row_from_token(parsed, orders)
+                for i in 0..rows.len() {
+                    if compare_list_rows(rows[i], token_row, orders) == .Greater { found = i; break }
                 }
-            }
-            if !matched {
-                for i in 0..ordered.len() {
-                    if compare_document_paths(ordered[i].path, after) == .Greater { found = i; break }
+            } else {
+                let after: str = parsed.path
+                let matched: bool = false
+                if orders.len() > 0 {
+                    for i in 0..ordered.len() {
+                        if ordered[i].path == after { found = i + 1; matched = true; break }
+                    }
+                }
+                if !matched {
+                    for i in 0..ordered.len() {
+                        if compare_document_paths(ordered[i].path, after) == .Greater { found = i; break }
+                    }
                 }
             }
             found
@@ -646,7 +809,22 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
     let o = std.json.object()
     o.push("documents", .List { items: docs })
     if i < ordered.len() && i > start {
-        o.push("nextPageToken", .Str { value: encode_page_token(ordered[i - 1].path) })
+        let last_path: str = ordered[i - 1].path.clone()
+        let last_doc: Option<Document> = if orders.len() > 0 {
+            match tx_id {
+                .Some(id) => {
+                    let tx_opt: Option<Transaction> = tx_take(mut state, id)
+                    let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+                    let d: Option<Document> = tx.get(state.store, last_path)
+                    tx_put(mut state, id, tx)
+                    d
+                }
+                .None => snap.get(state.store, last_path)
+            }
+        } else {
+            .None
+        }
+        o.push("nextPageToken", .Str { value: encode_list_token(last_path, last_doc, orders) })
     }
     http_json(200, o.finish().encode())
 }
@@ -845,6 +1023,33 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
     let read_time: Option<str> = optional_str(json, "readTime")?
     let new_tx: Option<std.json.Value> = optional_json(json, "newTransaction")
     if selector_count(tx_id, new_tx, read_time) > 1 { fail ApiError.InvalidArgument { message: "cannot set more than one of transaction, newTransaction and readTime" } }
+    let explain_only: bool = match explain_analyze {
+        .Some(false) => true,
+        _ => false
+    }
+    if explain_only {
+        // Plan-only explain validates the query without executing it or
+        // recording a transaction query dependency.
+        let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let snap: Snapshot = match new_tx {
+            .Some(options) => {
+                let (tx, token) = begin_tx_from_options(mut state, options, true)?
+                let s: Snapshot = tx.snapshot
+                tx_put(mut state, token.clone(), tx)
+                let meta = std.json.object()
+                meta.push("transaction", .Str { value: token.clone() })
+                out.push(meta.finish())
+                s
+            }
+            .None => resolve_snapshot(mut state, tx_id, read_time)?
+        }
+        try { let _ = plan(state.store, snap, query)?; true } catch { e => fail query_error_api(e) }
+        let elapsed: u64 = std.perf.now_ns() - started
+        let item = std.json.object()
+        item.push("explainMetrics", explain_metrics_json(false, 0, 0, elapsed))
+        out.push(item.finish())
+        return http_json(200, std.json.Value.List { items: out }.encode())
+    }
     let new_token: Option<str> = .None
     let prefetched: Vec<QueryDocument> = Vec.new<QueryDocument>()
     let snap: Snapshot = match new_tx {
@@ -872,10 +1077,6 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
         .Some(analyze) => .Some(explain_metrics_json(analyze, docs.len(), docs.len(), elapsed)),
         .None => .None
     }
-    let explain_only: bool = match explain_analyze {
-        .Some(false) => true,
-        _ => false
-    }
     let explain_full: bool = match explain_analyze {
         .Some(true) => true,
         _ => false
@@ -888,12 +1089,6 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
             out.push(meta.finish())
         }
         .None => {}
-    }
-    if explain_only {
-        let item = std.json.object()
-        item.push("explainMetrics", explain_metrics ?? .Null)
-        out.push(item.finish())
-        return http_json(200, std.json.Value.List { items: out }.encode())
     }
     if docs.len() == 0 {
         let item = std.json.object()
@@ -941,6 +1136,33 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
     let read_time: Option<str> = optional_str(json, "readTime")?
     let new_tx: Option<std.json.Value> = optional_json(json, "newTransaction")
     if selector_count(tx_id, new_tx, read_time) > 1 { fail ApiError.InvalidArgument { message: "cannot set more than one of transaction, newTransaction and readTime" } }
+    let explain_only: bool = match explain_analyze {
+        .Some(false) => true,
+        _ => false
+    }
+    if explain_only {
+        // Plan-only explain validates the query without executing it or
+        // recording a transaction query dependency.
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let snap: Snapshot = match new_tx {
+            .Some(options) => {
+                let (tx, token) = begin_tx_from_options(mut state, options, true)?
+                let s: Snapshot = tx.snapshot
+                tx_put(mut state, token.clone(), tx)
+                let meta = std.json.object()
+                meta.push("transaction", .Str { value: token.clone() })
+                items.push(meta.finish())
+                s
+            }
+            .None => resolve_snapshot(mut state, tx_id, read_time)?
+        }
+        try { let _ = plan(state.store, snap, query)?; true } catch { e => fail query_error_api(e) }
+        let elapsed: u64 = std.perf.now_ns() - started
+        let em = std.json.object()
+        em.push("explainMetrics", explain_metrics_json(false, 0, 0, elapsed))
+        items.push(em.finish())
+        return http_json(200, std.json.Value.List { items }.encode())
+    }
     let new_token: Option<str> = .None
     let prefetched: Vec<QueryDocument> = Vec.new<QueryDocument>()
     let snap: Snapshot = match new_tx {
@@ -972,10 +1194,6 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
         .Some(analyze) => .Some(explain_metrics_json(analyze, 1, docs.len(), elapsed)),
         .None => .None
     }
-    let explain_only: bool = match explain_analyze {
-        .Some(false) => true,
-        _ => false
-    }
     let explain_full: bool = match explain_analyze {
         .Some(true) => true,
         _ => false
@@ -993,12 +1211,6 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
             items.push(meta.finish())
         }
         .None => {}
-    }
-    if explain_only {
-        let em = std.json.object()
-        em.push("explainMetrics", explain_metrics ?? .Null)
-        items.push(em.finish())
-        return http_json(200, std.json.Value.List { items }.encode())
     }
     items.push(item.finish())
     http_json(200, std.json.Value.List { items }.encode())
@@ -1251,8 +1463,449 @@ priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req:
     fail ApiError.NotFound { message: "unknown action: ${action}" }
 }
 
+// --- security rules ---
+
+priv fn rules_is_firestore_path(path: str) -> bool {
+    std.text.starts_with(path, "/v1/projects/")
+}
+
+priv fn rules_is_storage_path(path: str) -> bool {
+    std.text.starts_with(path, "/v0/b/") || std.text.starts_with(path, "/upload/storage/v1/b/")
+}
+
+priv fn rules_now() -> Timestamp needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    let seconds: i64 = ns / 1_000_000_000
+    let rem: i64 = ns % 1_000_000_000
+    let nanos: u32 = if rem < 0 { 0 } else { rem.to_u32() }
+    Timestamp { seconds, nanos }
+}
+
+priv fn rules_auth(headers: Map<str, str>) -> Option<Map<str, Value>> {
+    match headers.lookup("authorization") {
+        .Some(v) => {
+            let t: str = v.trim()
+            let lower: str = std.text.lower(t.clone())
+            if std.text.starts_with(lower, "bearer ") {
+                let token: str = t[7..].trim()
+                rules_auth_claims(token)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn rules_is_admin(headers: Map<str, str>) -> bool {
+    match headers.lookup("authorization") {
+        .Some(v) => {
+            let t: str = v.trim()
+            let lower: str = std.text.lower(t.clone())
+            std.text.starts_with(lower, "bearer ") && t[7..].trim() == "owner"
+        }
+        .None => false
+    }
+}
+
+priv fn rules_base(state: EmulatorState, req: HttpRequest, service: str) -> RulesRequest needs { std.sys.Clock } {
+    RulesRequest {
+        service: service.clone()
+        method: "get"
+        path: ""
+        database: state.database_id.clone()
+        bucket: ""
+        auth: rules_auth(req.headers)
+        resource: .None
+        request_resource: .None
+        pending: Map.new<str, Option<Map<str, Value>>>()
+        now: rules_now()
+        query_limit: .None
+        query_offset: .None
+        query_order_by: Vec.new<str>()
+    }
+}
+
+priv fn rules_doc_fields(state: EmulatorState, path: str) -> Option<Map<str, Value>> {
+    let snap: Snapshot = state.store.snapshot()
+    match snap.get(state.store, path) {
+        .Some(doc) => .Some(doc.fields.clone())
+        .None => .None
+    }
+}
+
+priv fn rules_merge_fields(current: Option<Map<str, Value>>, fields: Map<str, Value>, mask: Option<Vec<Vec<str>>>) -> Map<str, Value> {
+    match mask {
+        .Some(paths) => {
+            let next: Map<str, Value> = match current {
+                .Some(m) => m.clone()
+                .None => Map.new<str, Value>()
+            }
+            for i in 0..paths.len() {
+                let segments: Vec<str> = paths[i].clone()
+                match nested_value(fields, segments) {
+                    .Some(v) => set_nested_value(mut next, segments, 0, v)
+                    .None => delete_nested_value(mut next, segments, 0)
+                }
+            }
+            next
+        }
+        .None => fields.clone()
+    }
+}
+
+priv fn rules_write_decision(state: EmulatorState, req: HttpRequest, w: Write, pending: Map<str, Option<Map<str, Value>>>) -> RulesDecision needs { std.sys.Clock } {
+    let r: RulesRequest = rules_base(state, req, "firestore")
+    r.pending = pending.clone()
+    match w {
+        .Create { key, fields } => {
+            r.method = "create"
+            r.path = key.path.clone()
+            r.resource = rules_doc_fields(state, key.path)
+            r.request_resource = .Some(fields.clone())
+        }
+        .Set { key, fields, .. } => {
+            let cur: Option<Map<str, Value>> = rules_doc_fields(state, key.path)
+            r.method = if cur is .Some(_) { "update" } else { "create" }
+            r.path = key.path.clone()
+            r.resource = cur
+            r.request_resource = .Some(fields.clone())
+        }
+        .Patch { key, fields, update_mask, .. } => {
+            let cur: Option<Map<str, Value>> = rules_doc_fields(state, key.path)
+            r.method = if cur is .Some(_) { "update" } else { "create" }
+            r.path = key.path.clone()
+            let merged: Map<str, Value> = rules_merge_fields(cur, fields, .Some(update_mask.clone()))
+            r.resource = cur
+            r.request_resource = .Some(merged)
+        }
+        .Delete { key, .. } => {
+            r.method = "delete"
+            r.path = key.path.clone()
+            r.resource = rules_doc_fields(state, key.path)
+        }
+        .Verify { .. } => return .Allow
+    }
+    rules_evaluate(state.rules, r, state.store)
+}
+
+priv fn rules_writes_decision(state: EmulatorState, req: HttpRequest, writes: Vec<Write>) -> RulesDecision needs { std.sys.Clock } {
+    let pending: Map<str, Option<Map<str, Value>>> = Map.new<str, Option<Map<str, Value>>>()
+    for i in 0..writes.len() {
+        match writes[i] {
+            .Create { key, fields } => pending.insert(key.path.clone(), .Some(fields.clone())),
+            .Set { key, fields, .. } => pending.insert(key.path.clone(), .Some(fields.clone())),
+            .Patch { key, fields, update_mask, .. } => {
+                let cur: Option<Map<str, Value>> = rules_doc_fields(state, key.path)
+                pending.insert(key.path.clone(), .Some(rules_merge_fields(cur, fields, .Some(update_mask.clone()))))
+            }
+            .Delete { key, .. } => pending.insert(key.path.clone(), .None),
+            .Verify { .. } => {}
+        }
+    }
+    for i in 0..writes.len() {
+        match rules_write_decision(state, req, writes[i], pending) {
+            .Allow => {}
+            .Deny => return .Deny
+        }
+    }
+    .Allow
+}
+
+priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str, parent: str) -> RulesDecision needs { std.sys.Clock } {
+    if act == "commit" || act == "batchWrite" {
+        let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
+        let writes: Vec<Write> = try { decode_writes(json.get("writes") ?? .Null, state.store.database)? } catch { e => { let _ = e; return .Deny } }
+        return rules_writes_decision(state, req, writes)
+    }
+    if act == "batchGet" {
+        let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
+        let names: Vec<str> = Vec.new<str>()
+        match json.get_view("documents") {
+            .Some(.List { items }) => {
+                for i in 0..items.len() {
+                    match items.get(i).clone() {
+                        .Str { value } => names.push(value.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        for i in 0..names.len() {
+            let path: str = try { decode_document_name(state.store.database, names[i].clone())? } catch { e => { let _ = e; return .Deny } }
+            let r: RulesRequest = rules_base(state, req, "firestore")
+            r.method = "get"
+            r.path = path
+            r.resource = rules_doc_fields(state, r.path)
+            match rules_evaluate(state.rules, r, state.store) {
+                .Allow => {}
+                .Deny => return .Deny
+            }
+        }
+        return .Allow
+    }
+    if act == "runQuery" || act == "runAggregationQuery" || act == "partitionQuery" {
+        let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
+        let sq: std.json.Value = if act == "runAggregationQuery" {
+            (json.get("structuredAggregationQuery") ?? .Null).get("structuredQuery") ?? .Null
+        } else {
+            json.get("structuredQuery") ?? .Null
+        }
+        let first: std.json.Value = match sq.get_view("from") {
+            .Some(.List { items }) => if items.len() > 0 { items.get(0).clone() } else { .Null },
+            _ => .Null
+        }
+        let collection_id: str = (first.get("collectionId") ?? .Null).as_str() ?? ""
+        let path: str = if parent.len() > 0 && collection_id.len() > 0 {
+            "${parent}/${collection_id}"
+        } else if collection_id.len() > 0 {
+            collection_id.clone()
+        } else {
+            parent.clone()
+        }
+        let r: RulesRequest = rules_base(state, req, "firestore")
+        r.method = "list"
+        r.path = path
+        r.query_limit = decode_json_u64(sq.get("limit") ?? .Null)
+        r.query_offset = decode_json_u64(sq.get("offset") ?? .Null)
+        match sq.get_view("orderBy") {
+            .Some(.List { items }) => {
+                for i in 0..items.len() {
+                    let ob: std.json.Value = items.get(i).clone()
+                    let fp: std.json.Value = (ob.get("field") ?? .Null).get("fieldPath") ?? .Null
+                    let name: str = fp.as_str() ?? ""
+                    if name.len() > 0 { r.query_order_by.push(name) }
+                }
+            }
+            _ => {}
+        }
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    // beginTransaction, rollback, listCollectionIds and unknown actions do not
+    // read or write documents.
+    .Allow
+}
+
+priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> RulesDecision needs { std.sys.Clock } {
+    let segs: Vec<str> = req.path.split("/")
+    if segs.len() < 7 || segs[1] != "v1" || segs[2] != "projects" || segs[4] != "databases" {
+        return .Allow
+    }
+    let first: str = segs[6].clone()
+    if first.starts_with("documents:") {
+        if req.method == "POST" {
+            let act: str = first[10..].clone()
+            if is_action_name(act) { return rules_firestore_action(state, req, act, "") }
+        }
+        return .Allow
+    }
+    if first != "documents" { return .Allow }
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    let rest: Vec<str> = if segs.len() > 7 { segs[7..].to_vec() } else { Vec.new<str>() }
+    if rest.len() == 0 {
+        if req.method == "GET" {
+            let r: RulesRequest = rules_base(state, req, "firestore")
+            r.method = "list"
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        return .Allow
+    }
+    let last: str = rest[rest.len() - 1].clone()
+    if req.method == "POST" {
+        let colon: u64 = last.len()
+        for i in 0..last.len() { if last.byte(i) == 58 { colon = i } }
+        if colon < last.len() && is_action_name(last[colon + 1..].clone()) {
+            let act: str = last[colon + 1..].clone()
+            let base: str = last[..colon].clone()
+            let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
+            return rules_firestore_action(state, req, act, parent)
+        }
+    }
+    let path: str = join_path(rest, "")
+    if rest.len() % 2 == 1 {
+        // Collection path: list or create.
+        if req.method == "GET" {
+            let r: RulesRequest = rules_base(state, req, "firestore")
+            r.method = "list"
+            r.path = path
+            match http_query_first(params, "pageSize") {
+                .Some(v) => r.query_limit = decode_json_u64(.Str { value: v.clone() }),
+                .None => {}
+            }
+            match http_query_first(params, "orderBy") {
+                .Some(v) => {
+                    let clauses: Vec<str> = split_order_clauses(v)
+                    for i in 0..clauses.len() {
+                        let (field_text, _dir) = try { split_order_clause(clauses[i].trim())? } catch { e => { let _ = e; let none_dir: Option<str> = .None; ("", none_dir) } }
+                        if field_text.len() > 0 { r.query_order_by.push(field_text) }
+                    }
+                }
+                .None => {}
+            }
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        if req.method == "POST" {
+            let doc_id: str = match http_query_first(params, "documentId") {
+                .Some(v) => v.clone()
+                .None => "fb${state.next_doc}"
+            }
+            let doc_path: str = "${path}/${doc_id}"
+            let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
+            let fields: Map<str, Value> = try { decode_document_fields(json)? } catch { e => { let _ = e; return .Deny } }
+            let r: RulesRequest = rules_base(state, req, "firestore")
+            r.method = "create"
+            r.path = doc_path
+            r.resource = rules_doc_fields(state, r.path)
+            r.request_resource = .Some(fields)
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        return .Allow
+    }
+    // Document path: get, update or delete.
+    if req.method == "GET" {
+        let r: RulesRequest = rules_base(state, req, "firestore")
+        r.method = "get"
+        r.path = path
+        r.resource = rules_doc_fields(state, r.path)
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    if req.method == "PATCH" {
+        let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
+        let fields: Map<str, Value> = try { decode_document_fields(json)? } catch { e => { let _ = e; return .Deny } }
+        let mask_paths: Option<Vec<Vec<str>>> = try { decode_update_mask(params)? } catch { e => { let _ = e; return .Deny } }
+        let cur: Option<Map<str, Value>> = rules_doc_fields(state, path)
+        let r: RulesRequest = rules_base(state, req, "firestore")
+        r.method = if cur is .Some(_) { "update" } else { "create" }
+        r.path = path
+        r.resource = cur.clone()
+        r.request_resource = .Some(rules_merge_fields(cur, fields, mask_paths))
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    if req.method == "DELETE" {
+        let r: RulesRequest = rules_base(state, req, "firestore")
+        r.method = "delete"
+        r.path = path
+        r.resource = rules_doc_fields(state, r.path)
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    .Allow
+}
+
+priv fn rules_storage_decision(state: EmulatorState, req: HttpRequest) -> RulesDecision needs { std.sys.Clock } {
+    // Decode the raw target so object names with encoded slashes resolve to
+    // their real path segments.
+    let raw_q: u64 = try { req.target.find("?")? } catch { std.NotFound { .. } => req.target.len() }
+    let decoded_path: str = http_percent_decode(req.target[..raw_q].clone()).clone()
+    let segs: Vec<str> = decoded_path.split("/")
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    if segs.len() >= 5 && segs[1] == "v0" && segs[2] == "b" && segs[4] == "o" {
+        let bucket: str = segs[3].clone()
+        if segs.len() == 5 {
+            if req.method == "GET" {
+                let r: RulesRequest = rules_base(state, req, "storage")
+                r.method = "list"
+                r.bucket = bucket
+                r.path = http_query_first(params, "prefix") ?? ""
+                return rules_evaluate(state.rules, r, state.store)
+            }
+            if req.method == "POST" {
+                let upload_type: str = http_query_first(params, "uploadType") ?? "media"
+                if upload_type == "resumable" { return .Allow }
+                match storage_upload_info(req) {
+                    .Some((name, content_type, size, custom)) => {
+                        let r: RulesRequest = rules_base(state, req, "storage")
+                        r.method = "create"
+                        r.bucket = bucket.clone()
+                        r.path = name.clone()
+                        r.resource = storage_rules_resource(state.storage, bucket, name)
+                        r.request_resource = .Some(storage_rules_map(name, bucket, content_type, size, custom, .None, .None, .None, .None))
+                        return rules_evaluate(state.rules, r, state.store)
+                    }
+                    .None => return .Deny
+                }
+            }
+            return .Allow
+        }
+        let name: str = join_path(segs[5..].to_vec(), "")
+        if req.method == "GET" {
+            let r: RulesRequest = rules_base(state, req, "storage")
+            r.method = "get"
+            r.bucket = bucket.clone()
+            r.path = name.clone()
+            r.resource = storage_rules_resource(state.storage, bucket, name)
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        if req.method == "PATCH" {
+            let r: RulesRequest = rules_base(state, req, "storage")
+            r.method = "update"
+            r.bucket = bucket.clone()
+            r.path = name.clone()
+            r.resource = storage_rules_resource(state.storage, bucket, name)
+            r.request_resource = r.resource.clone()
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        if req.method == "DELETE" {
+            let r: RulesRequest = rules_base(state, req, "storage")
+            r.method = "delete"
+            r.bucket = bucket.clone()
+            r.path = name.clone()
+            r.resource = storage_rules_resource(state.storage, bucket, name)
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        return .Allow
+    }
+    if segs.len() >= 7 && segs[1] == "upload" && segs[2] == "storage" && segs[3] == "v1" && segs[4] == "b" && segs[6] == "o" {
+        let bucket: str = segs[5].clone()
+        let upload_id: str = http_query_first(params, "upload_id") ?? ""
+        match storage_pending_upload(state.storage, bucket, upload_id) {
+            .Some((name, content_type, size, custom)) => {
+                let r: RulesRequest = rules_base(state, req, "storage")
+                r.method = "create"
+                r.bucket = bucket.clone()
+                r.path = name.clone()
+                r.resource = storage_rules_resource(state.storage, bucket, name)
+                r.request_resource = .Some(storage_rules_map(name, bucket, content_type, size, custom, .None, .None, .None, .None))
+                return rules_evaluate(state.rules, r, state.store)
+            }
+            .None => return .Allow
+        }
+    }
+    .Allow
+}
+
 /// Routes one request to its handler.
-pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    if !rules_is_empty(state.rules) && !rules_is_admin(req.headers) {
+        let decision: RulesDecision = if rules_is_storage_path(req.path) {
+            rules_storage_decision(state, req)
+        } else if rules_is_firestore_path(req.path) {
+            rules_firestore_decision(state, req)
+        } else {
+            .Allow
+        }
+        match decision {
+            .Allow => {}
+            .Deny => return http_error(403, "Missing or insufficient permissions.")
+        }
+    }
+    // Auth and Storage own their own paths and return .None for everything else.
+    match auth_route(mut state.auth, req) {
+        .Some(resp) => return resp,
+        .None => {}
+    }
+    match storage_route(mut state.storage, req) {
+        .Some(resp) => return resp,
+        .None => {}
+    }
+    // Firestore document and collection IDs cannot contain `/`, so an encoded
+    // slash in a Firestore path is invalid. Storage object names may contain
+    // slashes and are dispatched above.
+    let raw_q: u64 = try { req.target.find("?")? } catch { std.NotFound { .. } => req.target.len() }
+    let raw_path: str = req.target[..raw_q].clone()
+    if raw_path.contains("%2F") || raw_path.contains("%2f") {
+        fail ApiError.InvalidArgument { message: "encoded slash in path" }
+    }
     if req.path == "/" || req.path == "/health" {
         let o = std.json.object()
         o.push("name", .Str { value: "fireblood-emulator" })
@@ -1316,7 +1969,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
         let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
         return dispatch_action(mut state, action, parent, req, params)?
     }
-    if req.method == "POST" && rest.len() % 2 == 1 {
+    if req.method == "POST" && rest.len() % 2 == 1 && !query_flag(params, "createDocument") {
         let c: u64 = last.len()
         for i in 0..last.len() { if last.byte(i) == 58 { c = i } }
         if c < last.len() && is_action_name(last[c + 1..].clone()) {
@@ -1339,7 +1992,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
 }
 
 /// Handles one request, converting API errors to JSON error responses.
-pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     if req.method == "OPTIONS" {
         return HttpResponse { status: 204, content_type: "text/plain", body: "", raw_body: .None, headers: Map.new<str, str>() }
     }
@@ -1350,11 +2003,12 @@ pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpRespons
 /// Connections that open with the HTTP/2 preface are served by the gRPC front.
 pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    if http_read_preface(fd, mut buf) {
+    let read_deadline: u64 = std.perf.now_ns() + 10000000000
+    if http_read_preface(fd, mut buf, read_deadline) {
         serve_grpc_connection(state, fd, move buf)
         return
     }
-    let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf)? } catch {
+    let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf, read_deadline)? } catch {
         HttpError.Malformed { message } => {
             let deadline: u64 = std.perf.now_ns() + 10000000000
             let _ = try { http_send_all(fd, http_render(http_error(400, message), false), deadline)?; true } catch { e => { let _ = e; false } }

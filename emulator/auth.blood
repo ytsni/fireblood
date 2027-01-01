@@ -1,0 +1,1531 @@
+/// In-memory Firebase Auth emulator: Identity Toolkit, Secure Token and
+/// emulator control endpoints for one project.
+namespace fireblood;
+
+/// One federated or first-party provider linked to an account.
+pub struct AuthProvider {
+    pub provider_id: str
+    pub federated_id: str
+    pub email: str
+    pub display_name: str
+    pub photo_url: str
+    pub raw_id: str
+    pub phone_number: str
+}
+
+/// One Firebase Auth user.
+pub struct AuthAccount {
+    pub uid: str
+    pub email: str
+    pub email_verified: bool
+    pub password: str
+    pub display_name: str
+    pub photo_url: str
+    pub phone_number: str
+    pub disabled: bool
+    pub custom_attributes: str
+    pub valid_since: u64
+    pub created_at: u64
+    pub last_login_at: u64
+    pub providers: Vec<AuthProvider>
+    pub sign_in_provider: str
+}
+
+/// One stored out-of-band action code.
+pub struct AuthOob {
+    pub email: str
+    pub code: str
+    pub request_type: str
+    pub oob_link: str
+    pub new_email: str
+    pub uid: str
+    pub used: bool
+    pub created_ns: u64
+}
+
+/// One stored SMS verification session.
+pub struct AuthSms {
+    pub phone_number: str
+    pub session_info: str
+    pub code: str
+}
+
+/// Emulator sign-in configuration.
+pub struct AuthConfig {
+    pub email_enabled: bool
+    pub password_required: bool
+    pub anonymous_enabled: bool
+    pub phone_enabled: bool
+    pub email_link_enabled: bool
+    pub allow_duplicate_emails: bool
+    pub test_phone_numbers: Map<str, str>
+}
+
+/// In-memory Firebase Auth emulator state for one project.
+pub struct AuthState {
+    pub project: str
+    pub accounts: Map<str, AuthAccount>
+    pub email_index: Map<str, str>
+    pub phone_index: Map<str, str>
+    pub refresh_tokens: Map<str, str>
+    pub oob_codes: Map<str, AuthOob>
+    pub sms_codes: Map<str, AuthSms>
+    pub config: AuthConfig
+    pub next_uid: u64
+    pub next_token: u64
+    pub next_oob: u64
+    pub next_sms: u64
+}
+
+/// Creates empty Auth state for one project.
+pub fn auth_state_new(project: str) -> AuthState {
+    AuthState {
+        project: project.clone()
+        accounts: Map.new<str, AuthAccount>()
+        email_index: Map.new<str, str>()
+        phone_index: Map.new<str, str>()
+        refresh_tokens: Map.new<str, str>()
+        oob_codes: Map.new<str, AuthOob>()
+        sms_codes: Map.new<str, AuthSms>()
+        config: AuthConfig {
+            email_enabled: true
+            password_required: false
+            anonymous_enabled: true
+            phone_enabled: true
+            email_link_enabled: true
+            allow_duplicate_emails: false
+            test_phone_numbers: Map.new<str, str>()
+        }
+        next_uid: 1
+        next_token: 1
+        next_oob: 1
+        next_sms: 1
+    }
+}
+
+// --- small helpers ---
+
+priv fn auth_now_seconds() -> u64 {
+    std.perf.now_ns() / 1_000_000_000
+}
+
+priv fn auth_error_status(status: u16, code: str) -> HttpResponse {
+    let o = std.json.object()
+    let err = std.json.object()
+    err.push("code", std.json.Value.from_u64(status.to_u64()))
+    err.push("message", .Str { value: code.clone() })
+    let item = std.json.object()
+    item.push("message", .Str { value: code.clone() })
+    item.push("domain", .Str { value: "global" })
+    item.push("reason", .Str { value: "invalid" })
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    list.push(item.finish())
+    err.push("errors", .List { items: list })
+    o.push("error", err.finish())
+    http_json(status, o.finish().encode())
+}
+
+priv fn auth_error(code: str) -> HttpResponse {
+    auth_error_status(400, code)
+}
+
+priv fn auth_parse_json_opt(req: HttpRequest) -> Option<std.json.Value> {
+    if req.body.len() == 0 { return .Some(std.json.object().finish()) }
+    let v: std.json.Value = std.json.decode_bytes<std.json.Value>(req.body.view_of()) ?? .Null
+    if v is .Null { return .None }
+    .Some(v)
+}
+
+priv fn auth_parse_json(req: HttpRequest) -> std.json.Value {
+    match auth_parse_json_opt(req) {
+        .Some(v) => v
+        .None => .Null
+    }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(.Bool { value }) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn jstr_list(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    match v.get_view(key) {
+        .Some(.List { items }) => {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                let s: str = items.get(i).clone().as_str() ?? ""
+                if s.len() > 0 { out.push(s) }
+            }
+            .Some(out)
+        }
+        .Some(.Str { value }) => {
+            let out: Vec<str> = Vec.new<str>()
+            out.push(value.clone())
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn auth_valid_email(email: str) -> bool {
+    let e: str = email.trim()
+    if e.len() == 0 { return false }
+    match std.text.find_sub_in(e, 0, e.len(), "@") {
+        .Some(at) => at > 0 && at + 1 < e.len()
+        .None => false
+    }
+}
+
+priv fn auth_password_weak(password: str) -> bool {
+    password.len() < 6
+}
+
+priv fn auth_b64url(s: str) -> str {
+    std.enc.base64_str(s, .UrlNoPad)
+}
+
+priv fn auth_gen_token(mut state: AuthState, prefix: str) -> str {
+    let n: u64 = state.next_token
+    state.next_token = n + 1
+    let out: str = prefix.clone()
+    out.push("_")
+    out.push_u64(n)
+    out.push("_")
+    out.push_u64(std.perf.now_ns())
+    out
+}
+
+priv fn auth_new_uid(mut state: AuthState) -> str {
+    let n: u64 = state.next_uid
+    state.next_uid = n + 1
+    let out: str = "uid"
+    out.push_u64(n)
+    out.push("_")
+    out.push_u64(std.perf.now_ns())
+    out
+}
+
+priv fn auth_gen_oob(mut state: AuthState) -> str {
+    let n: u64 = state.next_oob
+    state.next_oob = n + 1
+    let out: str = "oob_"
+    out.push_u64(n)
+    out.push("_")
+    out.push_u64(std.perf.now_ns())
+    out
+}
+
+priv fn auth_empty_account(uid: str) -> AuthAccount {
+    AuthAccount {
+        uid: uid.clone()
+        email: ""
+        email_verified: false
+        password: ""
+        display_name: ""
+        photo_url: ""
+        phone_number: ""
+        disabled: false
+        custom_attributes: ""
+        valid_since: 0
+        created_at: 0
+        last_login_at: 0
+        providers: Vec.new<AuthProvider>()
+        sign_in_provider: "password"
+    }
+}
+
+priv fn auth_register_account(mut state: AuthState, move acct: AuthAccount) {
+    if acct.email.len() > 0 {
+        state.email_index.insert(std.text.lower(acct.email), acct.uid.clone())
+    }
+    if acct.phone_number.len() > 0 {
+        state.phone_index.insert(acct.phone_number.clone(), acct.uid.clone())
+    }
+    state.accounts.insert(acct.uid.clone(), acct)
+}
+
+priv fn auth_find_by_email(state: AuthState, email: str) -> Option<AuthAccount> {
+    let key: str = std.text.lower(email.trim())
+    match state.email_index.lookup(key) {
+        .Some(uid) => state.accounts.lookup(uid)
+        .None => .None
+    }
+}
+
+priv fn auth_find_by_phone(state: AuthState, phone: str) -> Option<AuthAccount> {
+    match state.phone_index.lookup(phone) {
+        .Some(uid) => state.accounts.lookup(uid)
+        .None => .None
+    }
+}
+
+priv fn auth_revoke_refresh_tokens(mut state: AuthState, uid: str) {
+    let doomed: Vec<str> = Vec.new<str>()
+    state.refresh_tokens.for_each { k, v => {
+        if v == uid { doomed.push(k.clone()) }
+    } }
+    for i in 0..doomed.len() {
+        let _ = state.refresh_tokens.remove(doomed[i].clone())
+    }
+}
+
+priv fn auth_remove_account(mut state: AuthState, uid: str) {
+    match state.accounts.remove(uid.clone()) {
+        .Some(acct) => {
+            if acct.email.len() > 0 {
+                let _ = state.email_index.remove(std.text.lower(acct.email))
+            }
+            if acct.phone_number.len() > 0 {
+                let _ = state.phone_index.remove(acct.phone_number.clone())
+            }
+        }
+        .None => {}
+    }
+    auth_revoke_refresh_tokens(mut state, uid)
+}
+
+priv fn auth_add_provider(mut acct: AuthAccount, move p: AuthProvider) {
+    let found: bool = false
+    for i in 0..acct.providers.len() {
+        if acct.providers[i].provider_id == p.provider_id { found = true }
+    }
+    if found {
+        let out: Vec<AuthProvider> = Vec.new<AuthProvider>()
+        for i in 0..acct.providers.len() {
+            if acct.providers[i].provider_id == p.provider_id {
+                out.push(p.clone())
+            } else {
+                out.push(acct.providers[i].clone())
+            }
+        }
+        acct.providers = out
+    } else {
+        acct.providers.push(p)
+    }
+}
+
+priv fn auth_password_hash(acct: AuthAccount) -> str {
+    "fakeHash:salt=fakeSalt:password=${acct.password}"
+}
+
+priv fn auth_providers_json(acct: AuthAccount) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let acct_email: str = acct.email.clone()
+    let acct_dn: str = acct.display_name.clone()
+    let acct_pu: str = acct.photo_url.clone()
+    for i in 0..acct.providers.len() {
+        let p: AuthProvider = acct.providers[i].clone()
+        let po = std.json.object()
+        po.push("providerId", .Str { value: p.provider_id.clone() })
+        let p_email: view str = if p.provider_id == "password" { acct_email } else { p.email }
+        if p_email.len() > 0 { po.push("email", .Str { value: p_email.to_owned() }) }
+        let p_dn: view str = if p.provider_id == "password" { acct_dn } else { p.display_name }
+        if p_dn.len() > 0 { po.push("displayName", .Str { value: p_dn.to_owned() }) }
+        let p_pu: view str = if p.provider_id == "password" { acct_pu } else { p.photo_url }
+        if p_pu.len() > 0 { po.push("photoUrl", .Str { value: p_pu.to_owned() }) }
+        po.push("federatedId", .Str { value: p.federated_id.clone() })
+        po.push("rawId", .Str { value: p.raw_id.clone() })
+        if p.phone_number.len() > 0 { po.push("phoneNumber", .Str { value: p.phone_number.clone() }) }
+        list.push(po.finish())
+    }
+    .List { items: list }
+}
+
+priv fn auth_account_info(acct: AuthAccount) -> std.json.Value {
+    let o = std.json.object()
+    o.push("localId", .Str { value: acct.uid.clone() })
+    if acct.email.len() > 0 {
+        o.push("email", .Str { value: acct.email.clone() })
+        o.push("emailVerified", .Bool { value: acct.email_verified })
+    }
+    if acct.display_name.len() > 0 { o.push("displayName", .Str { value: acct.display_name.clone() }) }
+    if acct.photo_url.len() > 0 { o.push("photoUrl", .Str { value: acct.photo_url.clone() }) }
+    if acct.phone_number.len() > 0 { o.push("phoneNumber", .Str { value: acct.phone_number.clone() }) }
+    if acct.password.len() > 0 { o.push("passwordHash", .Str { value: auth_password_hash(acct) }) }
+    o.push("providerUserInfo", auth_providers_json(acct))
+    let vs: str = ""
+    vs.push_u64(acct.valid_since)
+    o.push("validSince", .Str { value: vs })
+    if acct.disabled { o.push("disabled", .Bool { value: true }) }
+    if acct.custom_attributes.len() > 0 { o.push("customAttributes", .Str { value: acct.custom_attributes.clone() }) }
+    let created: str = ""
+    created.push_u64(acct.created_at * 1000)
+    o.push("createdAt", .Str { value: created })
+    let last: str = ""
+    last.push_u64(acct.last_login_at * 1000)
+    o.push("lastLoginAt", .Str { value: last })
+    o.finish()
+}
+
+priv fn auth_identities(acct: AuthAccount) -> std.json.Value {
+    let o = std.json.object()
+    if acct.email.len() > 0 {
+        let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        list.push(.Str { value: acct.email.clone() })
+        o.push("email", .List { items: list })
+    }
+    if acct.phone_number.len() > 0 {
+        let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        list.push(.Str { value: acct.phone_number.clone() })
+        o.push("phone", .List { items: list })
+    }
+    for i in 0..acct.providers.len() {
+        let p: AuthProvider = acct.providers[i].clone()
+        if p.provider_id != "password" && p.provider_id != "phone" && p.provider_id != "custom" {
+            let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            list.push(.Str { value: p.federated_id.clone() })
+            o.push(p.provider_id, .List { items: list })
+        }
+    }
+    o.finish()
+}
+
+// --- tokens ---
+
+priv fn auth_jwt_encode(project: str, acct: AuthAccount, provider: str, iat: u64, auth_time: u64) -> str {
+    let header: str = "{\"alg\":\"none\",\"typ\":\"JWT\"}"
+    let payload = std.json.object()
+    if acct.custom_attributes.len() > 0 {
+        let custom: std.json.Value = std.json.decode<std.json.Value>(acct.custom_attributes) ?? .Null
+        match custom {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    payload.push(keys.get(i).clone(), values.get(i).clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    payload.push("iss", .Str { value: "https://securetoken.google.com/${project}" })
+    payload.push("aud", .Str { value: project.clone() })
+    payload.push("auth_time", std.json.Value.from_u64(auth_time))
+    payload.push("iat", std.json.Value.from_u64(iat))
+    payload.push("exp", std.json.Value.from_u64(iat + 3600))
+    payload.push("user_id", .Str { value: acct.uid.clone() })
+    payload.push("sub", .Str { value: acct.uid.clone() })
+    if acct.email.len() > 0 {
+        payload.push("email", .Str { value: acct.email.clone() })
+        payload.push("email_verified", .Bool { value: acct.email_verified })
+    }
+    if acct.phone_number.len() > 0 {
+        payload.push("phone_number", .Str { value: acct.phone_number.clone() })
+    }
+    if acct.display_name.len() > 0 {
+        payload.push("name", .Str { value: acct.display_name.clone() })
+    }
+    if acct.photo_url.len() > 0 {
+        payload.push("picture", .Str { value: acct.photo_url.clone() })
+    }
+    if provider == "anonymous" || provider == "custom" {
+        payload.push("provider_id", .Str { value: provider.clone() })
+    }
+    let fb = std.json.object()
+    fb.push("identities", auth_identities(acct))
+    fb.push("sign_in_provider", .Str { value: provider.clone() })
+    payload.push("firebase", fb.finish())
+    let payload_text: str = payload.finish().encode()
+    let out: str = ""
+    out.push(auth_b64url(header))
+    out.push(".")
+    out.push(auth_b64url(payload_text))
+    out.push(".")
+    out
+}
+
+priv fn auth_issue_tokens(mut state: AuthState, acct: AuthAccount, provider: str) -> (str, str) {
+    let now: u64 = auth_now_seconds()
+    let iat: u64 = if acct.valid_since > 0 && now <= acct.valid_since { acct.valid_since + 1 } else { now }
+    let id_token: str = auth_jwt_encode(state.project, acct, provider, iat, now)
+    let rt: str = auth_gen_token(mut state, "rt")
+    state.refresh_tokens.insert(rt.clone(), acct.uid.clone())
+    (id_token, rt)
+}
+
+/// Decodes the payload of a JWT ID token into its claims (no signature check).
+/// Returns `.None` when the token is not a three-part JWT with a JSON object payload.
+pub fn auth_token_claims(token: str) -> Option<Map<str, std.json.Value>> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { return .None }
+    let payload: str = parts[1].clone()
+    if payload.len() == 0 { return .None }
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec_with(payload, .UrlNoPad, .Lenient)? } catch { e => { let _ = e; return .None } }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let value: std.json.Value = std.json.decode<std.json.Value>(text) ?? .Null
+    match value {
+        .Object { keys, values } => {
+            let out: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+            for i in 0..keys.len() {
+                out.insert(keys.get(i).clone(), values.get(i).clone())
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+// --- Identity Toolkit handlers ---
+
+priv fn auth_signup_response(acct: AuthAccount, id_token: str, refresh: str) -> HttpResponse {
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#SignupNewUserResponse" })
+    o.push("localId", .Str { value: acct.uid.clone() })
+    if acct.email.len() > 0 { o.push("email", .Str { value: acct.email.clone() }) }
+    o.push("idToken", .Str { value: id_token.clone() })
+    o.push("refreshToken", .Str { value: refresh.clone() })
+    o.push("expiresIn", .Str { value: "3600" })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_sign_up(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let email_opt: Option<str> = jstr(body, "email")
+    let password_opt: Option<str> = jstr(body, "password")
+    let has_email: bool = match email_opt {
+        .Some(e) => e.len() > 0
+        .None => false
+    }
+    let has_password: bool = match password_opt {
+        .Some(p) => p.len() > 0
+        .None => false
+    }
+    if !has_email && !has_password {
+        if !state.config.anonymous_enabled { return auth_error("OPERATION_NOT_ALLOWED") }
+        let uid: str = auth_new_uid(mut state)
+        let now: u64 = auth_now_seconds()
+        let acct: AuthAccount = auth_empty_account(uid)
+        acct.created_at = now
+        acct.last_login_at = now
+        acct.sign_in_provider = "anonymous"
+        auth_register_account(mut state, acct)
+        let .Some(stored) = state.accounts.lookup(uid) else { return auth_error("INTERNAL_ERROR") }
+        let (id_token, refresh) = auth_issue_tokens(mut state, stored, "anonymous")
+        return auth_signup_response(stored, id_token, refresh)
+    }
+    if !state.config.email_enabled { return auth_error("OPERATION_NOT_ALLOWED") }
+    if !has_email { return auth_error("MISSING_EMAIL") }
+    let email: str = email_opt ?? ""
+    if !auth_valid_email(email) { return auth_error("INVALID_EMAIL") }
+    if !has_password {
+        if state.config.password_required { return auth_error("PASSWORD_LOGIN_DISABLED") }
+        return auth_error("MISSING_PASSWORD")
+    }
+    let password: str = password_opt ?? ""
+    if auth_password_weak(password) { return auth_error("WEAK_PASSWORD") }
+    if auth_find_by_email(state, email) is .Some(_) { return auth_error("EMAIL_EXISTS") }
+    let uid: str = auth_new_uid(mut state)
+    let now: u64 = auth_now_seconds()
+    let acct: AuthAccount = auth_empty_account(uid)
+    acct.email = email.clone()
+    acct.password = password.clone()
+    acct.created_at = now
+    acct.last_login_at = now
+    acct.sign_in_provider = "password"
+    acct.providers.push(AuthProvider { provider_id: "password", federated_id: email.clone(), email: email.clone(), display_name: "", photo_url: "", raw_id: email.clone(), phone_number: "" })
+    auth_register_account(mut state, acct)
+    let .Some(stored) = state.accounts.lookup(uid) else { return auth_error("INTERNAL_ERROR") }
+    let (id_token, refresh) = auth_issue_tokens(mut state, stored, "password")
+    auth_signup_response(stored, id_token, refresh)
+}
+
+priv fn auth_sign_in_password(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    if !state.config.email_enabled { return auth_error("OPERATION_NOT_ALLOWED") }
+    let email: str = jstr(body, "email") ?? ""
+    let password: str = jstr(body, "password") ?? ""
+    if email.len() == 0 { return auth_error("MISSING_EMAIL") }
+    if !auth_valid_email(email) { return auth_error("INVALID_EMAIL") }
+    if password.len() == 0 {
+        if state.config.password_required { return auth_error("PASSWORD_LOGIN_DISABLED") }
+        return auth_error("MISSING_PASSWORD")
+    }
+    let acct_opt: Option<AuthAccount> = auth_find_by_email(state, email)
+    let .Some(acct) = acct_opt else { return auth_error("EMAIL_NOT_FOUND") }
+    if acct.disabled { return auth_error("USER_DISABLED") }
+    if acct.password != password { return auth_error("INVALID_PASSWORD") }
+    let now: u64 = auth_now_seconds()
+    let uid: str = acct.uid.clone()
+    let _ = state.accounts.modify(uid.clone(), { mut a => {
+        a.last_login_at = now
+        a.sign_in_provider = "password"
+    } })
+    let .Some(stored) = state.accounts.lookup(uid) else { return auth_error("INTERNAL_ERROR") }
+    let (id_token, refresh) = auth_issue_tokens(mut state, stored, "password")
+    auth_signup_response(stored, id_token, refresh)
+}
+
+priv fn auth_sign_in_custom(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let token: str = jstr(body, "token") ?? ""
+    if token.len() == 0 { return auth_error("INVALID_CUSTOM_TOKEN") }
+    let claims_opt: Option<Map<str, std.json.Value>> = auth_token_claims(token)
+    let .Some(claims) = claims_opt else { return auth_error("INVALID_CUSTOM_TOKEN") }
+    match claims.lookup("aud") {
+        .Some(aud) => {
+            let aud_text: str = aud.as_str() ?? ""
+            if aud_text.len() > 0 && aud_text != state.project { return auth_error("INVALID_CUSTOM_TOKEN") }
+        }
+        .None => {}
+    }
+    let uid_claim: str = (claims.lookup("uid") ?? .Null).as_str() ?? ""
+    let uid: str = if uid_claim.len() > 0 { uid_claim } else { (claims.lookup("sub") ?? .Null).as_str() ?? "" }
+    if uid.len() == 0 { return auth_error("INVALID_CUSTOM_TOKEN") }
+    let now: u64 = auth_now_seconds()
+    let existing: Option<AuthAccount> = state.accounts.lookup(uid)
+    let is_new: bool = existing is .None
+    match existing {
+        .Some(acct) => {
+            if acct.disabled { return auth_error("USER_DISABLED") }
+            let _ = state.accounts.modify(uid.clone(), { mut a => {
+                a.last_login_at = now
+                a.sign_in_provider = "custom"
+            } })
+        }
+        .None => {
+            let acct: AuthAccount = auth_empty_account(uid)
+            acct.created_at = now
+            acct.last_login_at = now
+            acct.sign_in_provider = "custom"
+            auth_register_account(mut state, acct)
+        }
+    }
+    let .Some(stored) = state.accounts.lookup(uid) else { return auth_error("INTERNAL_ERROR") }
+    let (id_token, refresh) = auth_issue_tokens(mut state, stored, "custom")
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#VerifyCustomTokenResponse" })
+    o.push("localId", .Str { value: stored.uid.clone() })
+    if stored.email.len() > 0 { o.push("email", .Str { value: stored.email.clone() }) }
+    o.push("idToken", .Str { value: id_token.clone() })
+    o.push("refreshToken", .Str { value: refresh.clone() })
+    o.push("expiresIn", .Str { value: "3600" })
+    o.push("isNewUser", .Bool { value: is_new })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_sign_in_idp(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let post_body: str = jstr(body, "postBody") ?? ""
+    let params: Map<str, Vec<str>> = http_query_params(post_body)
+    let id_token: str = http_query_first(params, "id_token") ?? ""
+    let access_token: str = http_query_first(params, "access_token") ?? ""
+    let provider_id: str = http_query_first(params, "providerId") ?? "google.com"
+    let email: str = ""
+    let sub: str = ""
+    let name: str = ""
+    let picture: str = ""
+    let email_verified: bool = false
+    let have_claims: bool = false
+    if id_token.len() > 0 {
+        match auth_token_claims(id_token) {
+            .Some(claims) => {
+                have_claims = true
+                email = (claims.lookup("email") ?? .Null).as_str() ?? ""
+                sub = (claims.lookup("sub") ?? .Null).as_str() ?? ""
+                if sub.len() == 0 { sub = (claims.lookup("user_id") ?? .Null).as_str() ?? "" }
+                name = (claims.lookup("name") ?? .Null).as_str() ?? ""
+                picture = (claims.lookup("picture") ?? .Null).as_str() ?? ""
+                match claims.lookup("email_verified") {
+                    .Some(.Bool { value }) => email_verified = value
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if !have_claims && access_token.len() > 0 {
+        match auth_token_claims(access_token) {
+            .Some(claims) => {
+                have_claims = true
+                email = (claims.lookup("email") ?? .Null).as_str() ?? ""
+                sub = (claims.lookup("sub") ?? .Null).as_str() ?? ""
+                name = (claims.lookup("name") ?? .Null).as_str() ?? ""
+                picture = (claims.lookup("picture") ?? .Null).as_str() ?? ""
+                match claims.lookup("email_verified") {
+                    .Some(.Bool { value }) => email_verified = value
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if sub.len() == 0 { sub = access_token.clone() }
+    if sub.len() == 0 { return auth_error("INVALID_IDP_RESPONSE") }
+    let federated_id: str = if provider_id == "google.com" {
+        "https://accounts.google.com/${sub}"
+    } else {
+        "${provider_id}:${sub}"
+    }
+    let found_uid: str = ""
+    state.accounts.for_each { k, v => {
+        if found_uid.len() == 0 {
+            for i in 0..v.providers.len() {
+                if v.providers[i].provider_id == provider_id && v.providers[i].federated_id == federated_id {
+                    found_uid = k.clone()
+                }
+            }
+        }
+    } }
+    let now: u64 = auth_now_seconds()
+    let is_new: bool = false
+    let uid: str = ""
+    if found_uid.len() > 0 {
+        uid = found_uid.clone()
+    } else {
+        let by_email: Option<AuthAccount> = if email.len() > 0 { auth_find_by_email(state, email) } else { .None }
+        match by_email {
+            .Some(existing) => { uid = existing.uid.clone() }
+            .None => {
+                uid = auth_new_uid(mut state)
+                is_new = true
+                let acct: AuthAccount = auth_empty_account(uid)
+                acct.email = email.clone()
+                acct.email_verified = email_verified
+                acct.display_name = name.clone()
+                acct.photo_url = picture.clone()
+                acct.created_at = now
+                acct.last_login_at = now
+                acct.sign_in_provider = provider_id.clone()
+                auth_register_account(mut state, acct)
+            }
+        }
+    }
+    let acct_opt: Option<AuthAccount> = state.accounts.remove(uid.clone())
+    let .Some(acct) = acct_opt else { return auth_error("INTERNAL_ERROR") }
+    if acct.disabled { state.accounts.insert(uid.clone(), acct); return auth_error("USER_DISABLED") }
+    if email.len() > 0 {
+        if acct.email.len() == 0 {
+            acct.email = email.clone()
+            acct.email_verified = email_verified
+        } else if std.text.lower(acct.email) != std.text.lower(email) {
+            let taken: bool = match auth_find_by_email(state, email) {
+                .Some(other) => other.uid != uid
+                .None => false
+            }
+            if !taken {
+                let _ = state.email_index.remove(std.text.lower(acct.email))
+                acct.email = email.clone()
+                acct.email_verified = email_verified
+            }
+        } else {
+            acct.email_verified = email_verified
+        }
+    }
+    if name.len() > 0 { acct.display_name = name.clone() }
+    if picture.len() > 0 { acct.photo_url = picture.clone() }
+    acct.last_login_at = now
+    acct.sign_in_provider = provider_id.clone()
+    let provider: AuthProvider = AuthProvider { provider_id: provider_id.clone(), federated_id: federated_id.clone(), email: email.clone(), display_name: name.clone(), photo_url: picture.clone(), raw_id: sub.clone(), phone_number: "" }
+    auth_add_provider(mut acct, provider)
+    if acct.email.len() > 0 {
+        state.email_index.insert(std.text.lower(acct.email), uid.clone())
+    }
+    state.accounts.insert(uid.clone(), acct)
+    let .Some(stored) = state.accounts.lookup(uid) else { return auth_error("INTERNAL_ERROR") }
+    let (id_token_out, refresh) = auth_issue_tokens(mut state, stored, provider_id)
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#VerifyAssertionResponse" })
+    o.push("localId", .Str { value: stored.uid.clone() })
+    if stored.email.len() > 0 {
+        o.push("email", .Str { value: stored.email.clone() })
+        o.push("emailVerified", .Bool { value: stored.email_verified })
+    }
+    if stored.display_name.len() > 0 { o.push("displayName", .Str { value: stored.display_name.clone() }) }
+    if stored.photo_url.len() > 0 { o.push("photoUrl", .Str { value: stored.photo_url.clone() }) }
+    o.push("idToken", .Str { value: id_token_out.clone() })
+    o.push("refreshToken", .Str { value: refresh.clone() })
+    o.push("expiresIn", .Str { value: "3600" })
+    o.push("providerId", .Str { value: provider_id.clone() })
+    o.push("federatedId", .Str { value: federated_id.clone() })
+    o.push("rawId", .Str { value: sub.clone() })
+    if id_token.len() > 0 { o.push("oauthIdToken", .Str { value: id_token.clone() }) }
+    let oauth_access: str = if access_token.len() > 0 { access_token.clone() } else { "FirebaseAuthEmulatorFakeAccessToken_${provider_id}" }
+    o.push("oauthAccessToken", .Str { value: oauth_access })
+    o.push("oauthExpireIn", std.json.Value.from_u64(3600))
+    o.push("isNewUser", .Bool { value: is_new })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_push_unique(mut users: Vec<AuthAccount>, move acct: AuthAccount) {
+    for i in 0..users.len() {
+        if users[i].uid == acct.uid { return }
+    }
+    users.push(acct)
+}
+
+priv fn auth_lookup(state: AuthState, body: std.json.Value) -> HttpResponse {
+    let users: Vec<AuthAccount> = Vec.new<AuthAccount>()
+    let id_token: str = jstr(body, "idToken") ?? ""
+    if id_token.len() > 0 {
+        match auth_token_claims(id_token) {
+            .Some(claims) => {
+                let uid: str = (claims.lookup("user_id") ?? .Null).as_str() ?? ""
+                let uid2: str = if uid.len() > 0 { uid } else { (claims.lookup("sub") ?? .Null).as_str() ?? "" }
+                if uid2.len() > 0 {
+                    match state.accounts.lookup(uid2) {
+                        .Some(acct) => {
+                            let iat: u64 = (claims.lookup("iat") ?? .Null).as_u64() ?? 0
+                            if acct.valid_since > 0 && iat <= acct.valid_since {
+                                return auth_error("TOKEN_EXPIRED")
+                            }
+                            auth_push_unique(mut users, acct)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => { return auth_error("INVALID_ID_TOKEN") }
+        }
+    }
+    match body.get_view("localId") {
+        .Some(.Str { value }) => {
+            match state.accounts.lookup(value.clone()) {
+                .Some(acct) => auth_push_unique(mut users, acct)
+                .None => {}
+            }
+        }
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let id: str = items.get(i).clone().as_str() ?? ""
+                if id.len() > 0 {
+                    match state.accounts.lookup(id) {
+                        .Some(acct) => auth_push_unique(mut users, acct)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    match body.get_view("email") {
+        .Some(.Str { value }) => {
+            match auth_find_by_email(state, value) {
+                .Some(acct) => auth_push_unique(mut users, acct)
+                .None => {}
+            }
+        }
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let em: str = items.get(i).clone().as_str() ?? ""
+                if em.len() > 0 {
+                    match auth_find_by_email(state, em) {
+                        .Some(acct) => auth_push_unique(mut users, acct)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if users.len() == 0 { return auth_error("USER_NOT_FOUND") }
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..users.len() { list.push(auth_account_info(users[i].clone())) }
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#GetAccountInfoResponse" })
+    o.push("users", .List { items: list })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_update(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let id_token: str = jstr(body, "idToken") ?? ""
+    if id_token.len() == 0 { return auth_error("MISSING_ID_TOKEN") }
+    let claims_opt: Option<Map<str, std.json.Value>> = auth_token_claims(id_token)
+    let .Some(claims) = claims_opt else { return auth_error("INVALID_ID_TOKEN") }
+    let uid: str = (claims.lookup("user_id") ?? .Null).as_str() ?? ""
+    let uid2: str = if uid.len() > 0 { uid } else { (claims.lookup("sub") ?? .Null).as_str() ?? "" }
+    if uid2.len() == 0 { return auth_error("INVALID_ID_TOKEN") }
+    let acct_opt: Option<AuthAccount> = state.accounts.remove(uid2.clone())
+    let .Some(acct) = acct_opt else { return auth_error("USER_NOT_FOUND") }
+    let iat: u64 = (claims.lookup("iat") ?? .Null).as_u64() ?? 0
+    if acct.valid_since > 0 && iat <= acct.valid_since {
+        state.accounts.insert(uid2.clone(), acct)
+        return auth_error("TOKEN_EXPIRED")
+    }
+    if acct.disabled {
+        state.accounts.insert(uid2.clone(), acct)
+        return auth_error("USER_DISABLED")
+    }
+    let now: u64 = auth_now_seconds()
+    let creds_changed: bool = false
+    let revoke: bool = false
+    match jstr(body, "displayName") {
+        .Some(v) => { acct.display_name = v }
+        .None => {}
+    }
+    match jstr(body, "photoUrl") {
+        .Some(v) => { acct.photo_url = v }
+        .None => {}
+    }
+    match body.get_view("deleteAttributes") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let attr: str = items.get(i).clone().as_str() ?? ""
+                if attr == "DISPLAY_NAME" { acct.display_name = "" }
+                if attr == "PHOTO_URL" { acct.photo_url = "" }
+            }
+        }
+        _ => {}
+    }
+    match jbool(body, "emailVerified") {
+        .Some(v) => { acct.email_verified = v }
+        .None => {}
+    }
+    match jbool(body, "disableUser") {
+        .Some(v) => { acct.disabled = v }
+        .None => {}
+    }
+    match jstr(body, "customAttributes") {
+        .Some(v) => { acct.custom_attributes = v }
+        .None => {}
+    }
+    match jstr(body, "password") {
+        .Some(pw) => {
+            if pw.len() > 0 {
+                if auth_password_weak(pw) {
+                    state.accounts.insert(uid2.clone(), acct)
+                    return auth_error("WEAK_PASSWORD")
+                }
+                acct.password = pw
+                creds_changed = true
+                revoke = true
+            }
+        }
+        .None => {}
+    }
+    match jstr(body, "email") {
+        .Some(new_email) => {
+            if !auth_valid_email(new_email) {
+                state.accounts.insert(uid2.clone(), acct)
+                return auth_error("INVALID_EMAIL")
+            }
+            if std.text.lower(new_email) != std.text.lower(acct.email) {
+                let taken: bool = match auth_find_by_email(state, new_email) {
+                    .Some(other) => other.uid != uid2
+                    .None => false
+                }
+                if taken {
+                    state.accounts.insert(uid2.clone(), acct)
+                    return auth_error("EMAIL_EXISTS")
+                }
+                if acct.email.len() > 0 {
+                    let _ = state.email_index.remove(std.text.lower(acct.email))
+                }
+                acct.email = new_email.clone()
+                state.email_index.insert(std.text.lower(new_email), uid2.clone())
+                creds_changed = true
+                revoke = true
+            }
+        }
+        .None => {}
+    }
+    match jstr(body, "validSince") {
+        .Some(vs_text) => {
+            let vs: u64 = try { std.num.parse_u64(vs_text.trim())? } catch { e => { let _ = e; 0 } }
+            if vs > acct.valid_since { acct.valid_since = vs }
+            revoke = true
+        }
+        .None => {}
+    }
+    if creds_changed {
+        let vs_new: u64 = if now > acct.valid_since { now } else { acct.valid_since + 1 }
+        acct.valid_since = vs_new
+    }
+    if revoke {
+        auth_revoke_refresh_tokens(mut state, uid2)
+    }
+    if acct.email.len() > 0 {
+        let has_pw_provider: bool = false
+        for i in 0..acct.providers.len() {
+            if acct.providers[i].provider_id == "password" { has_pw_provider = true }
+        }
+        if !has_pw_provider {
+            let p: AuthProvider = AuthProvider { provider_id: "password", federated_id: acct.email.clone(), email: acct.email.clone(), display_name: "", photo_url: "", raw_id: acct.email.clone(), phone_number: "" }
+            auth_add_provider(mut acct, p)
+        }
+    }
+    state.accounts.insert(uid2.clone(), acct)
+    let .Some(stored) = state.accounts.lookup(uid2) else { return auth_error("INTERNAL_ERROR") }
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#SetAccountInfoResponse" })
+    o.push("localId", .Str { value: stored.uid.clone() })
+    if stored.email.len() > 0 {
+        o.push("email", .Str { value: stored.email.clone() })
+        o.push("emailVerified", .Bool { value: stored.email_verified })
+    }
+    if stored.display_name.len() > 0 { o.push("displayName", .Str { value: stored.display_name.clone() }) }
+    if stored.photo_url.len() > 0 { o.push("photoUrl", .Str { value: stored.photo_url.clone() }) }
+    if stored.phone_number.len() > 0 { o.push("phoneNumber", .Str { value: stored.phone_number.clone() }) }
+    if stored.password.len() > 0 { o.push("passwordHash", .Str { value: auth_password_hash(stored) }) }
+    if stored.custom_attributes.len() > 0 { o.push("customAttributes", .Str { value: stored.custom_attributes.clone() }) }
+    if stored.disabled { o.push("disabled", .Bool { value: true }) }
+    o.push("providerUserInfo", auth_providers_json(stored))
+    if creds_changed {
+        let (id_token_out, refresh) = auth_issue_tokens(mut state, stored, stored.sign_in_provider)
+        o.push("idToken", .Str { value: id_token_out })
+        o.push("refreshToken", .Str { value: refresh })
+        o.push("expiresIn", .Str { value: "3600" })
+    }
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_delete(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let id_token: str = jstr(body, "idToken") ?? ""
+    if id_token.len() == 0 { return auth_error("MISSING_ID_TOKEN") }
+    let claims_opt: Option<Map<str, std.json.Value>> = auth_token_claims(id_token)
+    let .Some(claims) = claims_opt else { return auth_error("INVALID_ID_TOKEN") }
+    let uid: str = (claims.lookup("user_id") ?? .Null).as_str() ?? ""
+    let uid2: str = if uid.len() > 0 { uid } else { (claims.lookup("sub") ?? .Null).as_str() ?? "" }
+    if uid2.len() == 0 { return auth_error("INVALID_ID_TOKEN") }
+    if state.accounts.lookup(uid2) is .None { return auth_error("USER_NOT_FOUND") }
+    auth_remove_account(mut state, uid2)
+    http_json(200, "{}")
+}
+
+priv fn auth_oob_expired(oob: AuthOob) -> bool {
+    let now: u64 = std.perf.now_ns()
+    now > oob.created_ns && now - oob.created_ns > 3_600_000_000_000
+}
+
+priv fn auth_send_oob(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let request_type: str = jstr(body, "requestType") ?? ""
+    if request_type.len() == 0 { return auth_error("MISSING_REQUEST_TYPE") }
+    if request_type != "PASSWORD_RESET" && request_type != "VERIFY_EMAIL" && request_type != "VERIFY_AND_CHANGE_EMAIL" && request_type != "EMAIL_SIGNIN" {
+        return auth_error("INVALID_REQUEST_TYPE")
+    }
+    let email: str = jstr(body, "email") ?? ""
+    let id_token: str = jstr(body, "idToken") ?? ""
+    let uid: str = ""
+    if email.len() == 0 && id_token.len() > 0 {
+        match auth_token_claims(id_token) {
+            .Some(claims) => {
+                let t_uid: str = (claims.lookup("user_id") ?? .Null).as_str() ?? ""
+                let t_uid2: str = if t_uid.len() > 0 { t_uid } else { (claims.lookup("sub") ?? .Null).as_str() ?? "" }
+                if t_uid2.len() > 0 {
+                    uid = t_uid2.clone()
+                    match state.accounts.lookup(t_uid2) {
+                        .Some(acct) => { email = acct.email.clone() }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if email.len() == 0 { return auth_error("MISSING_EMAIL") }
+    if !auth_valid_email(email) { return auth_error("INVALID_EMAIL") }
+    let acct_opt: Option<AuthAccount> = auth_find_by_email(state, email)
+    if request_type != "EMAIL_SIGNIN" {
+        if acct_opt is .None { return auth_error("EMAIL_NOT_FOUND") }
+    }
+    match acct_opt {
+        .Some(acct) => { if uid.len() == 0 { uid = acct.uid.clone() } }
+        .None => {}
+    }
+    let new_email: str = jstr(body, "newEmail") ?? ""
+    if request_type == "VERIFY_AND_CHANGE_EMAIL" {
+        if new_email.len() == 0 { return auth_error("MISSING_NEW_EMAIL") }
+        if !auth_valid_email(new_email) { return auth_error("INVALID_EMAIL") }
+        if auth_find_by_email(state, new_email) is .Some(_) { return auth_error("EMAIL_EXISTS") }
+    }
+    let code: str = auth_gen_oob(mut state)
+    let mode: str = if request_type == "PASSWORD_RESET" {
+        "resetPassword"
+    } else if request_type == "VERIFY_EMAIL" {
+        "verifyEmail"
+    } else if request_type == "VERIFY_AND_CHANGE_EMAIL" {
+        "recoverEmail"
+    } else {
+        "signIn"
+    }
+    let link: str = "http://localhost:9099/emulator/action?mode=${mode}&lang=en&oobCode=${code}&apiKey=fake-api-key"
+    let oob: AuthOob = AuthOob { email: email.clone(), code: code.clone(), request_type: request_type.clone(), oob_link: link.clone(), new_email: new_email.clone(), uid: uid.clone(), used: false, created_ns: std.perf.now_ns() }
+    state.oob_codes.insert(code.clone(), oob)
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#GetOobConfirmationCodeResponse" })
+    o.push("email", .Str { value: email.clone() })
+    o.push("oobCode", .Str { value: code.clone() })
+    o.push("oobLink", .Str { value: link.clone() })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_reset_password(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let code: str = jstr(body, "oobCode") ?? ""
+    if code.len() == 0 { return auth_error("INVALID_OOB_CODE") }
+    let oob_opt: Option<AuthOob> = state.oob_codes.lookup(code)
+    let .Some(oob) = oob_opt else { return auth_error("INVALID_OOB_CODE") }
+    if oob.used { return auth_error("INVALID_OOB_CODE") }
+    if oob.request_type != "PASSWORD_RESET" { return auth_error("INVALID_OOB_CODE") }
+    if auth_oob_expired(oob) { return auth_error("EXPIRED_OOB_CODE") }
+    let new_password: str = jstr(body, "newPassword") ?? ""
+    if new_password.len() == 0 { return auth_error("MISSING_PASSWORD") }
+    if auth_password_weak(new_password) { return auth_error("WEAK_PASSWORD") }
+    let acct_opt: Option<AuthAccount> = auth_find_by_email(state, oob.email)
+    let .Some(acct) = acct_opt else { return auth_error("EMAIL_NOT_FOUND") }
+    let uid: str = acct.uid.clone()
+    let now: u64 = auth_now_seconds()
+    let _ = state.accounts.modify(uid.clone(), { mut a => {
+        a.password = new_password.clone()
+        let vs: u64 = if now > a.valid_since { now } else { a.valid_since + 1 }
+        a.valid_since = vs
+    } })
+    auth_revoke_refresh_tokens(mut state, uid)
+    let _ = state.oob_codes.modify(code.clone(), { mut o => { o.used = true } })
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#ResetPasswordResponse" })
+    o.push("email", .Str { value: oob.email.clone() })
+    o.push("requestType", .Str { value: "PASSWORD_RESET" })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_apply_action(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let code: str = jstr(body, "oobCode") ?? ""
+    if code.len() == 0 { return auth_error("INVALID_OOB_CODE") }
+    let oob_opt: Option<AuthOob> = state.oob_codes.lookup(code)
+    let .Some(oob) = oob_opt else { return auth_error("INVALID_OOB_CODE") }
+    if oob.used { return auth_error("INVALID_OOB_CODE") }
+    if auth_oob_expired(oob) { return auth_error("EXPIRED_OOB_CODE") }
+    if oob.request_type == "VERIFY_EMAIL" {
+        match auth_find_by_email(state, oob.email) {
+            .Some(acct) => {
+                let uid: str = acct.uid.clone()
+                let _ = state.accounts.modify(uid, { mut a => { a.email_verified = true } })
+            }
+            .None => {}
+        }
+    } else if oob.request_type == "VERIFY_AND_CHANGE_EMAIL" {
+        match auth_find_by_email(state, oob.email) {
+            .Some(acct) => {
+                let uid: str = acct.uid.clone()
+                let old_email: str = acct.email.clone()
+                let new_email: str = oob.new_email.clone()
+                if new_email.len() > 0 {
+                    let _ = state.email_index.remove(std.text.lower(old_email))
+                    state.email_index.insert(std.text.lower(new_email), uid.clone())
+                    let now: u64 = auth_now_seconds()
+                    let _ = state.accounts.modify(uid.clone(), { mut a => {
+                        a.email = new_email.clone()
+                        a.email_verified = true
+                        let vs: u64 = if now > a.valid_since { now } else { a.valid_since + 1 }
+                        a.valid_since = vs
+                    } })
+                    auth_revoke_refresh_tokens(mut state, uid)
+                }
+            }
+            .None => {}
+        }
+    }
+    let _ = state.oob_codes.modify(code.clone(), { mut o => { o.used = true } })
+    http_json(200, "{}")
+}
+
+priv fn auth_check_action(state: AuthState, body: std.json.Value) -> HttpResponse {
+    let code: str = jstr(body, "oobCode") ?? ""
+    if code.len() == 0 { return auth_error("INVALID_OOB_CODE") }
+    let oob_opt: Option<AuthOob> = state.oob_codes.lookup(code)
+    let .Some(oob) = oob_opt else { return auth_error("INVALID_OOB_CODE") }
+    if auth_oob_expired(oob) { return auth_error("EXPIRED_OOB_CODE") }
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#ResetPasswordResponse" })
+    o.push("operation", .Str { value: oob.request_type.clone() })
+    o.push("email", .Str { value: oob.email.clone() })
+    if oob.new_email.len() > 0 { o.push("newEmail", .Str { value: oob.new_email.clone() }) }
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_send_verification(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    if !state.config.phone_enabled { return auth_error("OPERATION_NOT_ALLOWED") }
+    let phone: str = jstr(body, "phoneNumber") ?? ""
+    if phone.len() == 0 { return auth_error("MISSING_PHONE_NUMBER") }
+    if !phone.starts_with("+") { return auth_error("INVALID_PHONE_NUMBER") }
+    let code: str = match state.config.test_phone_numbers.lookup(phone) {
+        .Some(c) => c
+        .None => "123456"
+    }
+    let n: u64 = state.next_sms
+    state.next_sms = n + 1
+    let session: str = "sess_"
+    session.push_u64(n)
+    session.push("_")
+    session.push_u64(std.perf.now_ns())
+    let sms: AuthSms = AuthSms { phone_number: phone.clone(), session_info: session.clone(), code: code.clone() }
+    state.sms_codes.insert(session.clone(), sms)
+    let o = std.json.object()
+    o.push("sessionInfo", .Str { value: session.clone() })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_sign_in_phone(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    if !state.config.phone_enabled { return auth_error("OPERATION_NOT_ALLOWED") }
+    let session: str = jstr(body, "sessionInfo") ?? ""
+    let code: str = jstr(body, "code") ?? ""
+    if session.len() == 0 { return auth_error("INVALID_CODE") }
+    let sms_opt: Option<AuthSms> = state.sms_codes.lookup(session)
+    let .Some(sms) = sms_opt else { return auth_error("INVALID_CODE") }
+    if sms.code != code { return auth_error("INVALID_CODE") }
+    let phone: str = sms.phone_number.clone()
+    let now: u64 = auth_now_seconds()
+    let existing: Option<AuthAccount> = auth_find_by_phone(state, phone)
+    let is_new: bool = existing is .None
+    match existing {
+        .Some(acct) => {
+            if acct.disabled { return auth_error("USER_DISABLED") }
+            let uid: str = acct.uid.clone()
+            let _ = state.accounts.modify(uid, { mut a => {
+                a.last_login_at = now
+                a.sign_in_provider = "phone"
+            } })
+        }
+        .None => {
+            let uid: str = auth_new_uid(mut state)
+            let acct: AuthAccount = auth_empty_account(uid)
+            acct.phone_number = phone.clone()
+            acct.created_at = now
+            acct.last_login_at = now
+            acct.sign_in_provider = "phone"
+            acct.providers.push(AuthProvider { provider_id: "phone", federated_id: phone.clone(), email: "", display_name: "", photo_url: "", raw_id: phone.clone(), phone_number: phone.clone() })
+            auth_register_account(mut state, acct)
+        }
+    }
+    let acct_opt: Option<AuthAccount> = auth_find_by_phone(state, phone)
+    let .Some(stored) = acct_opt else { return auth_error("INTERNAL_ERROR") }
+    let (id_token, refresh) = auth_issue_tokens(mut state, stored, "phone")
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#VerifyPhoneNumberResponse" })
+    o.push("localId", .Str { value: stored.uid.clone() })
+    o.push("phoneNumber", .Str { value: stored.phone_number.clone() })
+    if stored.email.len() > 0 { o.push("email", .Str { value: stored.email.clone() }) }
+    o.push("idToken", .Str { value: id_token.clone() })
+    o.push("refreshToken", .Str { value: refresh.clone() })
+    o.push("expiresIn", .Str { value: "3600" })
+    o.push("isNewUser", .Bool { value: is_new })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_batch_get(state: AuthState, body: std.json.Value) -> HttpResponse {
+    let users: Vec<AuthAccount> = Vec.new<AuthAccount>()
+    let local_ids: Option<Vec<str>> = jstr_list(body, "localIds")
+    match local_ids {
+        .Some(ids) => {
+            for i in 0..ids.len() {
+                match state.accounts.lookup(ids[i].clone()) {
+                    .Some(acct) => users.push(acct)
+                    .None => {}
+                }
+            }
+        }
+        .None => {
+            state.accounts.for_each { _k, v => { users.push(v.clone()) } }
+        }
+    }
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..users.len() { list.push(auth_account_info(users[i].clone())) }
+    let o = std.json.object()
+    o.push("kind", .Str { value: "identitytoolkit#DownloadAccountResponse" })
+    o.push("users", .List { items: list })
+    http_json(200, o.finish().encode())
+}
+
+priv fn auth_handle_identity(mut state: AuthState, action: str, req: HttpRequest) -> HttpResponse {
+    let body_opt: Option<std.json.Value> = auth_parse_json_opt(req)
+    let .Some(body) = body_opt else { return auth_error("INVALID_ARGUMENT") }
+    if action == "signUp" { return auth_sign_up(mut state, body) }
+    if action == "signInWithPassword" { return auth_sign_in_password(mut state, body) }
+    if action == "signInWithCustomToken" { return auth_sign_in_custom(mut state, body) }
+    if action == "signInWithIdp" { return auth_sign_in_idp(mut state, body) }
+    if action == "lookup" { return auth_lookup(state, body) }
+    if action == "update" { return auth_update(mut state, body) }
+    if action == "delete" { return auth_delete(mut state, body) }
+    if action == "sendOobCode" { return auth_send_oob(mut state, body) }
+    if action == "resetPassword" { return auth_reset_password(mut state, body) }
+    if action == "applyActionCode" { return auth_apply_action(mut state, body) }
+    if action == "checkActionCode" { return auth_check_action(state, body) }
+    if action == "sendVerificationCode" { return auth_send_verification(mut state, body) }
+    if action == "signInWithPhoneNumber" { return auth_sign_in_phone(mut state, body) }
+    if action == "batchGet" { return auth_batch_get(state, body) }
+    auth_error_status(404, "NOT_FOUND")
+}
+
+// --- Secure Token ---
+
+priv fn auth_handle_securetoken(mut state: AuthState, req: HttpRequest) -> HttpResponse {
+    let grant_type: str = ""
+    let refresh_token: str = ""
+    let text: str = std.bytes.to_str_ascii(req.body.view_of()) ?? ""
+    let trimmed: str = text.trim()
+    if trimmed.len() > 0 && trimmed.starts_with("{") {
+        let body: std.json.Value = std.json.decode<std.json.Value>(trimmed) ?? .Null
+        grant_type = jstr(body, "grant_type") ?? ""
+        refresh_token = jstr(body, "refresh_token") ?? ""
+    } else {
+        let params: Map<str, Vec<str>> = http_query_params(text)
+        grant_type = http_query_first(params, "grant_type") ?? ""
+        refresh_token = http_query_first(params, "refresh_token") ?? ""
+    }
+    if grant_type != "refresh_token" { return auth_error("INVALID_GRANT_TYPE") }
+    if refresh_token.len() == 0 { return auth_error("INVALID_REFRESH_TOKEN") }
+    let uid_opt: Option<str> = state.refresh_tokens.lookup(refresh_token)
+    let .Some(uid) = uid_opt else { return auth_error("INVALID_REFRESH_TOKEN") }
+    let acct_opt: Option<AuthAccount> = state.accounts.lookup(uid)
+    let .Some(acct) = acct_opt else { return auth_error("INVALID_REFRESH_TOKEN") }
+    if acct.disabled { return auth_error("USER_DISABLED") }
+    let now: u64 = auth_now_seconds()
+    let iat: u64 = if acct.valid_since > 0 && now <= acct.valid_since { acct.valid_since + 1 } else { now }
+    let id_token: str = auth_jwt_encode(state.project, acct, acct.sign_in_provider, iat, now)
+    let o = std.json.object()
+    o.push("access_token", .Str { value: id_token.clone() })
+    o.push("expires_in", .Str { value: "3600" })
+    o.push("token_type", .Str { value: "Bearer" })
+    o.push("refresh_token", .Str { value: refresh_token.clone() })
+    o.push("id_token", .Str { value: id_token.clone() })
+    o.push("user_id", .Str { value: acct.uid.clone() })
+    o.push("project_id", .Str { value: state.project.clone() })
+    http_json(200, o.finish().encode())
+}
+
+// --- emulator control ---
+
+priv fn auth_config_json(state: AuthState) -> std.json.Value {
+    let o = std.json.object()
+    let sign_in = std.json.object()
+    sign_in.push("allowDuplicateEmails", .Bool { value: state.config.allow_duplicate_emails })
+    let email = std.json.object()
+    email.push("enabled", .Bool { value: state.config.email_enabled })
+    email.push("passwordRequired", .Bool { value: state.config.password_required })
+    sign_in.push("email", email.finish())
+    let anon = std.json.object()
+    anon.push("enabled", .Bool { value: state.config.anonymous_enabled })
+    sign_in.push("anonymous", anon.finish())
+    let phone = std.json.object()
+    phone.push("enabled", .Bool { value: state.config.phone_enabled })
+    let test_numbers = std.json.object()
+    state.config.test_phone_numbers.for_each { k, v => {
+        test_numbers.push(k.clone(), .Str { value: v.clone() })
+    } }
+    phone.push("testPhoneNumbers", test_numbers.finish())
+    sign_in.push("phoneNumber", phone.finish())
+    let email_link = std.json.object()
+    email_link.push("enabled", .Bool { value: state.config.email_link_enabled })
+    sign_in.push("emailLink", email_link.finish())
+    o.push("signIn", sign_in.finish())
+    o.finish()
+}
+
+priv fn auth_apply_config(mut state: AuthState, body: std.json.Value) {
+    let sign_in: std.json.Value = match body.get_view("signIn") {
+        .Some(v) => v.to_owned()
+        .None => .Null
+    }
+    if sign_in.is_object() {
+        match jbool(sign_in, "allowDuplicateEmails") {
+            .Some(v) => { state.config.allow_duplicate_emails = v }
+            .None => {}
+        }
+        let email: std.json.Value = match sign_in.get_view("email") {
+            .Some(v) => v.to_owned()
+            .None => .Null
+        }
+        match jbool(email, "enabled") {
+            .Some(v) => { state.config.email_enabled = v }
+            .None => {}
+        }
+        match jbool(email, "passwordRequired") {
+            .Some(v) => { state.config.password_required = v }
+            .None => {}
+        }
+        let anon: std.json.Value = match sign_in.get_view("anonymous") {
+            .Some(v) => v.to_owned()
+            .None => .Null
+        }
+        match jbool(anon, "enabled") {
+            .Some(v) => { state.config.anonymous_enabled = v }
+            .None => {}
+        }
+        let phone: std.json.Value = match sign_in.get_view("phoneNumber") {
+            .Some(v) => v.to_owned()
+            .None => .Null
+        }
+        match jbool(phone, "enabled") {
+            .Some(v) => { state.config.phone_enabled = v }
+            .None => {}
+        }
+        match phone.get_view("testPhoneNumbers") {
+            .Some(.Object { keys, values }) => {
+                let map: Map<str, str> = Map.new<str, str>()
+                for i in 0..keys.len() {
+                    let k: str = keys.get(i).clone()
+                    let v: str = match values.get(i) {
+                        .Str { value } => value.clone()
+                        .Number { value } => value.text.clone()
+                        _ => ""
+                    }
+                    map.insert(k, v)
+                }
+                state.config.test_phone_numbers = map
+            }
+            _ => {}
+        }
+        let email_link: std.json.Value = match sign_in.get_view("emailLink") {
+            .Some(v) => v.to_owned()
+            .None => .Null
+        }
+        match jbool(email_link, "enabled") {
+            .Some(v) => { state.config.email_link_enabled = v }
+            .None => {}
+        }
+    }
+}
+
+priv fn auth_emulator_create_account(mut state: AuthState, body: std.json.Value) -> HttpResponse {
+    let email: str = jstr(body, "email") ?? ""
+    let password: str = jstr(body, "password") ?? ""
+    let local_id: str = jstr(body, "localId") ?? ""
+    let display_name: str = jstr(body, "displayName") ?? ""
+    let photo_url: str = jstr(body, "photoUrl") ?? ""
+    let phone: str = jstr(body, "phoneNumber") ?? ""
+    let email_verified: bool = jbool(body, "emailVerified") ?? false
+    let custom_attributes: str = jstr(body, "customAttributes") ?? ""
+    if email.len() > 0 && auth_find_by_email(state, email) is .Some(_) { return auth_error("EMAIL_EXISTS") }
+    if phone.len() > 0 && auth_find_by_phone(state, phone) is .Some(_) { return auth_error("PHONE_NUMBER_EXISTS") }
+    let uid: str = if local_id.len() > 0 { local_id.clone() } else { auth_new_uid(mut state) }
+    if state.accounts.lookup(uid) is .Some(_) { return auth_error("DUPLICATE_LOCAL_ID") }
+    let now: u64 = auth_now_seconds()
+    let acct: AuthAccount = auth_empty_account(uid)
+    acct.email = email.clone()
+    acct.email_verified = email_verified
+    acct.password = password.clone()
+    acct.display_name = display_name.clone()
+    acct.photo_url = photo_url.clone()
+    acct.phone_number = phone.clone()
+    acct.custom_attributes = custom_attributes.clone()
+    acct.created_at = now
+    acct.last_login_at = now
+    acct.sign_in_provider = "password"
+    if email.len() > 0 {
+        acct.providers.push(AuthProvider { provider_id: "password", federated_id: email.clone(), email: email.clone(), display_name: "", photo_url: "", raw_id: email.clone(), phone_number: "" })
+    }
+    if phone.len() > 0 {
+        acct.providers.push(AuthProvider { provider_id: "phone", federated_id: phone.clone(), email: "", display_name: "", photo_url: "", raw_id: phone.clone(), phone_number: phone.clone() })
+    }
+    auth_register_account(mut state, acct)
+    let .Some(stored) = state.accounts.lookup(uid) else { return auth_error("INTERNAL_ERROR") }
+    http_json(200, auth_account_info(stored).encode())
+}
+
+priv fn auth_oob_codes_json(state: AuthState) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    state.oob_codes.for_each { _k, v => {
+        let o = std.json.object()
+        o.push("email", .Str { value: v.email.clone() })
+        o.push("oobCode", .Str { value: v.code.clone() })
+        o.push("requestType", .Str { value: v.request_type.clone() })
+        o.push("oobLink", .Str { value: v.oob_link.clone() })
+        if v.new_email.len() > 0 { o.push("newEmail", .Str { value: v.new_email.clone() }) }
+        list.push(o.finish())
+    } }
+    let out = std.json.object()
+    out.push("oobCodes", .List { items: list })
+    out.finish()
+}
+
+priv fn auth_sms_codes_json(state: AuthState) -> std.json.Value {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    state.sms_codes.for_each { _k, v => {
+        let o = std.json.object()
+        o.push("phoneNumber", .Str { value: v.phone_number.clone() })
+        o.push("sessionInfo", .Str { value: v.session_info.clone() })
+        o.push("code", .Str { value: v.code.clone() })
+        o.push("verificationCode", .Str { value: v.code.clone() })
+        list.push(o.finish())
+    } }
+    let out = std.json.object()
+    out.push("smsCodes", .List { items: list })
+    out.finish()
+}
+
+priv fn auth_handle_emulator(mut state: AuthState, resource: str, req: HttpRequest) -> HttpResponse {
+    if resource == "accounts" {
+        if req.method == "DELETE" {
+            state.accounts = Map.new<str, AuthAccount>()
+            state.email_index = Map.new<str, str>()
+            state.phone_index = Map.new<str, str>()
+            state.refresh_tokens = Map.new<str, str>()
+            state.oob_codes = Map.new<str, AuthOob>()
+            state.sms_codes = Map.new<str, AuthSms>()
+            return http_json(200, "{}")
+        }
+        if req.method == "POST" {
+            let body_opt: Option<std.json.Value> = auth_parse_json_opt(req)
+            let .Some(body) = body_opt else { return auth_error("INVALID_ARGUMENT") }
+            return auth_emulator_create_account(mut state, body)
+        }
+        return auth_error_status(405, "OPERATION_NOT_ALLOWED")
+    }
+    if resource == "config" {
+        if req.method == "GET" { return http_json(200, auth_config_json(state).encode()) }
+        if req.method == "PATCH" || req.method == "PUT" {
+            let body_opt: Option<std.json.Value> = auth_parse_json_opt(req)
+            let .Some(body) = body_opt else { return auth_error("INVALID_ARGUMENT") }
+            auth_apply_config(mut state, body)
+            return http_json(200, auth_config_json(state).encode())
+        }
+        return auth_error_status(405, "OPERATION_NOT_ALLOWED")
+    }
+    if resource == "oobCodes" {
+        if req.method != "GET" { return auth_error_status(405, "OPERATION_NOT_ALLOWED") }
+        return http_json(200, auth_oob_codes_json(state).encode())
+    }
+    if resource == "smsCodes" {
+        if req.method != "GET" { return auth_error_status(405, "OPERATION_NOT_ALLOWED") }
+        return http_json(200, auth_sms_codes_json(state).encode())
+    }
+    auth_error_status(404, "NOT_FOUND")
+}
+
+// --- routing ---
+
+/// Handles Identity Toolkit, Secure Token and Auth emulator control requests.
+/// Returns `.None` when `req.path` is not an Auth endpoint.
+pub fn auth_route(mut state: AuthState, req: HttpRequest) -> Option<HttpResponse> {
+    let it_prefix: str = "/identitytoolkit.googleapis.com/v1/accounts:"
+    if req.path.starts_with(it_prefix) {
+        let action: str = req.path[it_prefix.len()..].clone()
+        if req.method != "POST" { return .Some(auth_error_status(405, "OPERATION_NOT_ALLOWED")) }
+        return .Some(auth_handle_identity(mut state, action, req))
+    }
+    let it_proj_prefix: str = "/identitytoolkit.googleapis.com/v1/projects/"
+    if req.path.starts_with(it_proj_prefix) {
+        let rest: str = req.path[it_proj_prefix.len()..].clone()
+        let slash: u64 = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+        if slash < rest.len() {
+            let project: str = rest[..slash].clone()
+            let tail: str = rest[slash + 1..].clone()
+            if tail.starts_with("accounts:") {
+                if project != state.project { return .Some(auth_error_status(404, "NOT_FOUND")) }
+                let action: str = tail[9..].clone()
+                if req.method != "POST" { return .Some(auth_error_status(405, "OPERATION_NOT_ALLOWED")) }
+                return .Some(auth_handle_identity(mut state, action, req))
+            }
+        }
+    }
+    if req.path == "/securetoken.googleapis.com/v1/token" {
+        if req.method != "POST" { return .Some(auth_error_status(405, "OPERATION_NOT_ALLOWED")) }
+        return .Some(auth_handle_securetoken(mut state, req))
+    }
+    let emu_prefix: str = "/emulator/v1/projects/"
+    if req.path.starts_with(emu_prefix) {
+        let rest: str = req.path[emu_prefix.len()..].clone()
+        let slash: u64 = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+        if slash >= rest.len() { return .None }
+        let project: str = rest[..slash].clone()
+        let resource: str = rest[slash + 1..].clone()
+        if resource != "accounts" && resource != "config" && resource != "oobCodes" && resource != "smsCodes" {
+            return .None
+        }
+        if project != state.project { return .Some(auth_error_status(404, "NOT_FOUND")) }
+        return .Some(auth_handle_emulator(mut state, resource, req))
+    }
+    .None
+}

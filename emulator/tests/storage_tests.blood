@@ -1,0 +1,456 @@
+namespace fireblood;
+
+priv fn st_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+priv fn st_req(method: str, path: str, move body: Vec<u8>) -> HttpRequest {
+    let q: u64 = match std.text.find_sub_in(path, 0, path.len(), "?") {
+        .Some(i) => i
+        .None => path.len()
+    }
+    let p: str = path[..q].clone()
+    let query: str = if q < path.len() { path[q + 1..].clone() } else { "" }
+    HttpRequest { method: method.clone(), target: path.clone(), path: p, query, headers: Map.new<str, str>(), body }
+}
+
+priv fn st_route(mut state: StorageState, req: HttpRequest) -> HttpResponse {
+    match storage_route(mut state, req) {
+        .Some(resp) => resp
+        .None => HttpResponse { status: 0, content_type: "", body: "", raw_body: .None, headers: Map.new<str, str>() }
+    }
+}
+
+priv fn st_json(resp: HttpResponse) -> std.json.Value {
+    if resp.body.len() == 0 { return .Null }
+    std.json.decode<std.json.Value>(resp.body) ?? .Null
+}
+
+priv fn st_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn st_upload(mut state: StorageState, bucket: str, name: str, move content: Vec<u8>, content_type: str) -> HttpResponse {
+    let req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=${name}&uploadType=media", content)
+    req.headers.insert("content-type", content_type.clone())
+    st_route(mut state, req)
+}
+
+test "storage media upload, metadata and download" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0u8)
+    raw.push(128u8)
+    raw.push(255u8)
+    raw.push(65u8)
+    let req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=dir%2Fbin.dat&uploadType=media", raw)
+    req.headers.insert("content-type", "application/octet-stream")
+    let resp: HttpResponse = st_route(mut state, req)
+    assert resp.status == 200
+    let meta: std.json.Value = st_json(resp)
+    assert st_str(meta, "kind") == "storage#object"
+    assert st_str(meta, "name") == "dir/bin.dat"
+    assert st_str(meta, "bucket") == bucket
+    assert st_str(meta, "size") == "4"
+    assert st_str(meta, "contentType") == "application/octet-stream"
+    assert st_str(meta, "generation") == "1"
+    assert st_str(meta, "metageneration") == "1"
+    assert st_str(meta, "storageClass") == "STANDARD"
+    assert st_str(meta, "md5Hash").len() > 0
+    assert st_str(meta, "crc32c").len() > 0
+    assert st_str(meta, "etag").len() > 0
+    assert st_str(meta, "downloadTokens").len() > 0
+    assert st_str(meta, "timeCreated").ends_with("Z")
+    let get_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/dir%2Fbin.dat", Vec.new<u8>())
+    let get_resp: HttpResponse = st_route(mut state, get_req)
+    assert get_resp.status == 200
+    let got: std.json.Value = st_json(get_resp)
+    assert st_str(got, "name") == "dir/bin.dat"
+    assert st_str(got, "size") == "4"
+    let dl_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/dir%2Fbin.dat?alt=media&token=anything", Vec.new<u8>())
+    let dl_resp: HttpResponse = st_route(mut state, dl_req)
+    assert dl_resp.status == 200
+    assert dl_resp.content_type == "application/octet-stream"
+    let .Some(body) = dl_resp.raw_body else { assert false; return }
+    assert body.len() == 4
+    assert body[0] == 0u8 && body[1] == 128u8 && body[2] == 255u8 && body[3] == 65u8
+    let miss_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/nope.txt", Vec.new<u8>())
+    let miss_resp: HttpResponse = st_route(mut state, miss_req)
+    assert miss_resp.status == 404
+    let miss: std.json.Value = st_json(miss_resp)
+    let err: std.json.Value = miss.get("error") ?? .Null
+    assert (err.get("code") ?? .Null).as_u64() == .Some(404)
+    assert st_str(err, "message") == "Not Found"
+    let errs: std.json.Value = err.get("errors") ?? .Null
+    assert errs.len() == 1
+    let miss_media: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/nope.txt?alt=media", Vec.new<u8>())
+    assert st_route(mut state, miss_media).status == 404
+}
+
+test "storage multipart upload stores metadata and binary media" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let body: Vec<u8> = Vec.new<u8>()
+    let head: str = "--BOUND\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"multi/hello.bin\",\"contentType\":\"application/octet-stream\",\"metadata\":{\"author\":\"alice\"},\"cacheControl\":\"no-cache\"}\r\n--BOUND\r\nContent-Type: application/octet-stream\r\n\r\n"
+    for i in 0..head.len() { body.push(head.byte(i)) }
+    body.push(0u8)
+    body.push(200u8)
+    body.push(255u8)
+    let tail: str = "\r\n--BOUND--\r\n"
+    for i in 0..tail.len() { body.push(tail.byte(i)) }
+    let req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?uploadType=multipart", body)
+    req.headers.insert("content-type", "multipart/related; boundary=BOUND")
+    let resp: HttpResponse = st_route(mut state, req)
+    assert resp.status == 200
+    let meta: std.json.Value = st_json(resp)
+    assert st_str(meta, "name") == "multi/hello.bin"
+    assert st_str(meta, "contentType") == "application/octet-stream"
+    assert st_str(meta, "size") == "3"
+    assert st_str(meta, "cacheControl") == "no-cache"
+    let cm: std.json.Value = meta.get("metadata") ?? .Null
+    assert st_str(cm, "author") == "alice"
+    let dl_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/multi%2Fhello.bin?alt=media", Vec.new<u8>())
+    let dl_resp: HttpResponse = st_route(mut state, dl_req)
+    assert dl_resp.status == 200
+    let .Some(raw) = dl_resp.raw_body else { assert false; return }
+    assert raw.len() == 3
+    assert raw[0] == 0u8 && raw[1] == 200u8 && raw[2] == 255u8
+}
+
+test "storage resumable upload start, status query and finalize" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let start_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?uploadType=resumable&name=res.txt", st_bytes("{\"metadata\":{\"k\":\"v\"}}"))
+    start_req.headers.insert("x-upload-content-type", "text/plain")
+    let start_resp: HttpResponse = st_route(mut state, start_req)
+    assert start_resp.status == 200
+    let loc: str = match start_resp.headers.lookup("Location") {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    assert loc.starts_with("http://127.0.0.1/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=")
+    let at: u64 = match std.text.find_sub_in(loc, 0, loc.len(), "upload_id=") {
+        .Some(i) => i
+        .None => 0
+    }
+    let upload_id: str = loc[at + 10..].clone()
+    assert upload_id.len() > 0
+    let status_req: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${upload_id}", Vec.new<u8>())
+    status_req.headers.insert("content-range", "bytes */14")
+    let status_resp: HttpResponse = st_route(mut state, status_req)
+    assert status_resp.status == 308
+    assert status_resp.headers.lookup("Range") == .None
+    let chunk1: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${upload_id}", st_bytes("resumable "))
+    chunk1.headers.insert("content-range", "bytes 0-9/14")
+    let chunk1_resp: HttpResponse = st_route(mut state, chunk1)
+    assert chunk1_resp.status == 308
+    assert chunk1_resp.headers.lookup("Range") == .Some("bytes=0-9")
+    let status2: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${upload_id}", Vec.new<u8>())
+    status2.headers.insert("content-range", "bytes */14")
+    let status2_resp: HttpResponse = st_route(mut state, status2)
+    assert status2_resp.status == 308
+    assert status2_resp.headers.lookup("Range") == .Some("bytes=0-9")
+    let chunk2: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${upload_id}", st_bytes("data"))
+    chunk2.headers.insert("content-range", "bytes 10-13/14")
+    let chunk2_resp: HttpResponse = st_route(mut state, chunk2)
+    assert chunk2_resp.status == 200
+    let meta: std.json.Value = st_json(chunk2_resp)
+    assert st_str(meta, "name") == "res.txt"
+    assert st_str(meta, "contentType") == "text/plain"
+    assert st_str(meta, "size") == "14"
+    let cm: std.json.Value = meta.get("metadata") ?? .Null
+    assert st_str(cm, "k") == "v"
+    let dl_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/res.txt?alt=media", Vec.new<u8>())
+    let dl_resp: HttpResponse = st_route(mut state, dl_req)
+    assert dl_resp.status == 200
+    let .Some(raw) = dl_resp.raw_body else { assert false; return }
+    assert std.text.from_utf8_lossy(raw.view_of()) == "resumable data"
+    let start2: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?uploadType=resumable&name=plain.txt", Vec.new<u8>())
+    let start2_resp: HttpResponse = st_route(mut state, start2)
+    let loc2: str = match start2_resp.headers.lookup("Location") {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    let at2: u64 = match std.text.find_sub_in(loc2, 0, loc2.len(), "upload_id=") {
+        .Some(i) => i
+        .None => 0
+    }
+    let id2: str = loc2[at2 + 10..].clone()
+    let put2: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${id2}", st_bytes("plain"))
+    let put2_resp: HttpResponse = st_route(mut state, put2)
+    assert put2_resp.status == 200
+    assert st_str(st_json(put2_resp), "size") == "5"
+}
+
+test "storage resumable start reads name from metadata and host header" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?uploadType=resumable", st_bytes("{\"name\":\"from-body.txt\",\"contentType\":\"text/csv\"}"))
+    req.headers.insert("host", "localhost:9199")
+    let resp: HttpResponse = st_route(mut state, req)
+    assert resp.status == 200
+    let loc: str = match resp.headers.lookup("Location") {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    assert loc.starts_with("http://localhost:9199/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=")
+    let at: u64 = match std.text.find_sub_in(loc, 0, loc.len(), "upload_id=") {
+        .Some(i) => i
+        .None => 0
+    }
+    let id: str = loc[at + 10..].clone()
+    let put: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${id}", st_bytes("a,b\n1,2\n"))
+    let put_resp: HttpResponse = st_route(mut state, put)
+    assert put_resp.status == 200
+    let meta: std.json.Value = st_json(put_resp)
+    assert st_str(meta, "name") == "from-body.txt"
+    assert st_str(meta, "contentType") == "text/csv"
+    assert st_str(meta, "size") == "8"
+}
+
+test "storage list supports prefix, delimiter, offsets and pagination" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let names: Vec<str> = ["a.txt", "b/one.txt", "b/sub/three.txt", "b/two.txt", "c.txt", "other.txt"]
+    for i in 0..names.len() {
+        let resp: HttpResponse = st_upload(mut state, bucket, names[i].clone(), st_bytes("x"), "text/plain")
+        assert resp.status == 200
+    }
+    let all_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o", Vec.new<u8>())
+    let all_resp: HttpResponse = st_route(mut state, all_req)
+    assert all_resp.status == 200
+    let all: std.json.Value = st_json(all_resp)
+    assert st_str(all, "kind") == "storage#objects"
+    let items: std.json.Value = all.get("items") ?? .Null
+    assert items.len() == 6
+    assert st_str(items.at(0) ?? .Null, "name") == "a.txt"
+    assert st_str(items.at(5) ?? .Null, "name") == "other.txt"
+    let prefixes: std.json.Value = all.get("prefixes") ?? .Null
+    assert prefixes.len() == 0
+    let d_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?delimiter=/", Vec.new<u8>())
+    let d: std.json.Value = st_json(st_route(mut state, d_req))
+    let d_items: std.json.Value = d.get("items") ?? .Null
+    assert d_items.len() == 3
+    assert st_str(d_items.at(0) ?? .Null, "name") == "a.txt"
+    assert st_str(d_items.at(1) ?? .Null, "name") == "c.txt"
+    assert st_str(d_items.at(2) ?? .Null, "name") == "other.txt"
+    let d_prefixes: std.json.Value = d.get("prefixes") ?? .Null
+    assert d_prefixes.len() == 1
+    assert (d_prefixes.at(0) ?? .Null).as_str() == .Some("b/")
+    let pd_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?prefix=b/&delimiter=/", Vec.new<u8>())
+    let pd: std.json.Value = st_json(st_route(mut state, pd_req))
+    let pd_items: std.json.Value = pd.get("items") ?? .Null
+    assert pd_items.len() == 2
+    assert st_str(pd_items.at(0) ?? .Null, "name") == "b/one.txt"
+    assert st_str(pd_items.at(1) ?? .Null, "name") == "b/two.txt"
+    let pd_prefixes: std.json.Value = pd.get("prefixes") ?? .Null
+    assert pd_prefixes.len() == 1
+    assert (pd_prefixes.at(0) ?? .Null).as_str() == .Some("b/sub/")
+    let p_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?prefix=b/", Vec.new<u8>())
+    let p: std.json.Value = st_json(st_route(mut state, p_req))
+    let p_items: std.json.Value = p.get("items") ?? .Null
+    assert p_items.len() == 3
+    assert st_str(p_items.at(0) ?? .Null, "name") == "b/one.txt"
+    assert st_str(p_items.at(1) ?? .Null, "name") == "b/sub/three.txt"
+    assert st_str(p_items.at(2) ?? .Null, "name") == "b/two.txt"
+    let off_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?startOffset=b/&endOffset=c.txt", Vec.new<u8>())
+    let off: std.json.Value = st_json(st_route(mut state, off_req))
+    let off_items: std.json.Value = off.get("items") ?? .Null
+    assert off_items.len() == 3
+    assert st_str(off_items.at(0) ?? .Null, "name") == "b/one.txt"
+    let page1_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?maxResults=2", Vec.new<u8>())
+    let page1: std.json.Value = st_json(st_route(mut state, page1_req))
+    let p1_items: std.json.Value = page1.get("items") ?? .Null
+    assert p1_items.len() == 2
+    let tok1: str = st_str(page1, "nextPageToken")
+    assert tok1.len() > 0
+    let page2_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?maxResults=2&pageToken=${tok1}", Vec.new<u8>())
+    let page2: std.json.Value = st_json(st_route(mut state, page2_req))
+    let p2_items: std.json.Value = page2.get("items") ?? .Null
+    assert p2_items.len() == 2
+    assert st_str(p2_items.at(0) ?? .Null, "name") == "b/sub/three.txt"
+    let tok2: str = st_str(page2, "nextPageToken")
+    let page3_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?maxResults=2&pageToken=${tok2}", Vec.new<u8>())
+    let page3: std.json.Value = st_json(st_route(mut state, page3_req))
+    let p3_items: std.json.Value = page3.get("items") ?? .Null
+    assert p3_items.len() == 2
+    assert st_str(p3_items.at(0) ?? .Null, "name") == "c.txt"
+    assert st_str(p3_items.at(1) ?? .Null, "name") == "other.txt"
+    assert page3.get_view("nextPageToken") is .None
+    let dp1_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?delimiter=/&maxResults=2", Vec.new<u8>())
+    let dp1: std.json.Value = st_json(st_route(mut state, dp1_req))
+    let dp1_items: std.json.Value = dp1.get("items") ?? .Null
+    let dp1_prefixes: std.json.Value = dp1.get("prefixes") ?? .Null
+    assert dp1_items.len() == 1 && dp1_prefixes.len() == 1
+    assert st_str(dp1_items.at(0) ?? .Null, "name") == "a.txt"
+    assert (dp1_prefixes.at(0) ?? .Null).as_str() == .Some("b/")
+    let dtok: str = st_str(dp1, "nextPageToken")
+    let dp2_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o?delimiter=/&maxResults=2&pageToken=${dtok}", Vec.new<u8>())
+    let dp2: std.json.Value = st_json(st_route(mut state, dp2_req))
+    let dp2_items: std.json.Value = dp2.get("items") ?? .Null
+    let dp2_prefixes: std.json.Value = dp2.get("prefixes") ?? .Null
+    assert dp2_items.len() == 2 && dp2_prefixes.len() == 0
+    assert st_str(dp2_items.at(0) ?? .Null, "name") == "c.txt"
+    assert st_str(dp2_items.at(1) ?? .Null, "name") == "other.txt"
+    assert dp2.get_view("nextPageToken") is .None
+}
+
+test "storage patch metadata bumps metageneration" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let up: HttpResponse = st_upload(mut state, bucket, "patch.txt", st_bytes("hello"), "text/plain")
+    assert up.status == 200
+    let patch_req: HttpRequest = st_req("PATCH", "/v0/b/${bucket}/o/patch.txt", st_bytes("{\"contentType\":\"application/json\",\"metadata\":{\"a\":\"1\"},\"cacheControl\":\"max-age=60\",\"contentDisposition\":\"inline\",\"contentEncoding\":\"gzip\",\"contentLanguage\":\"en\"}"))
+    let patch_resp: HttpResponse = st_route(mut state, patch_req)
+    assert patch_resp.status == 200
+    let meta: std.json.Value = st_json(patch_resp)
+    assert st_str(meta, "contentType") == "application/json"
+    assert st_str(meta, "cacheControl") == "max-age=60"
+    assert st_str(meta, "contentDisposition") == "inline"
+    assert st_str(meta, "contentEncoding") == "gzip"
+    assert st_str(meta, "contentLanguage") == "en"
+    assert st_str(meta, "metageneration") == "2"
+    assert st_str(meta, "generation") == "1"
+    let cm: std.json.Value = meta.get("metadata") ?? .Null
+    assert st_str(cm, "a") == "1"
+    let patch2_req: HttpRequest = st_req("PATCH", "/v0/b/${bucket}/o/patch.txt", st_bytes("{\"metadata\":{\"b\":\"2\"}}"))
+    let patch2: std.json.Value = st_json(st_route(mut state, patch2_req))
+    assert st_str(patch2, "metageneration") == "3"
+    assert st_str(patch2, "contentType") == "application/json"
+    let cm2: std.json.Value = patch2.get("metadata") ?? .Null
+    assert st_str(cm2, "b") == "2"
+    assert cm2.get_view("a") is .None
+    let miss_req: HttpRequest = st_req("PATCH", "/v0/b/${bucket}/o/missing.txt", st_bytes("{\"contentType\":\"text/plain\"}"))
+    assert st_route(mut state, miss_req).status == 404
+}
+
+test "storage delete returns 204 and then 404" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let up: HttpResponse = st_upload(mut state, bucket, "del.txt", st_bytes("bye"), "text/plain")
+    assert up.status == 200
+    let del_req: HttpRequest = st_req("DELETE", "/v0/b/${bucket}/o/del.txt", Vec.new<u8>())
+    let del_resp: HttpResponse = st_route(mut state, del_req)
+    assert del_resp.status == 204
+    assert del_resp.body.len() == 0
+    assert del_resp.raw_body is .None
+    assert del_resp.headers.len() == 0
+    let get_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/del.txt", Vec.new<u8>())
+    assert st_route(mut state, get_req).status == 404
+    let del2_req: HttpRequest = st_req("DELETE", "/v0/b/${bucket}/o/del.txt", Vec.new<u8>())
+    assert st_route(mut state, del2_req).status == 404
+}
+
+test "storage rewriteTo and copyTo copy content and metadata" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let up: HttpResponse = st_upload(mut state, bucket, "src.txt", st_bytes("source data"), "text/plain")
+    assert up.status == 200
+    let rw_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o/src.txt/rewriteTo/b/${bucket}/o/dst.txt", st_bytes("{\"contentType\":\"application/octet-stream\",\"metadata\":{\"copied\":\"true\"}}"))
+    let rw_resp: HttpResponse = st_route(mut state, rw_req)
+    assert rw_resp.status == 200
+    let rw: std.json.Value = st_json(rw_resp)
+    assert st_str(rw, "kind") == "storage#rewriteResponse"
+    assert st_str(rw, "totalBytesRewritten") == "11"
+    assert st_str(rw, "objectSize") == "11"
+    assert (rw.get("done") ?? .Null).as_bool() == .Some(true)
+    let res: std.json.Value = rw.get("resource") ?? .Null
+    assert st_str(res, "name") == "dst.txt"
+    assert st_str(res, "contentType") == "application/octet-stream"
+    assert st_str(res, "size") == "11"
+    let rcm: std.json.Value = res.get("metadata") ?? .Null
+    assert st_str(rcm, "copied") == "true"
+    let dl_req: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/dst.txt?alt=media", Vec.new<u8>())
+    let dl_resp: HttpResponse = st_route(mut state, dl_req)
+    assert dl_resp.status == 200
+    let .Some(raw) = dl_resp.raw_body else { assert false; return }
+    assert std.text.from_utf8_lossy(raw.view_of()) == "source data"
+    let cp_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o/src.txt/copyTo/b/${bucket}/o/copy.txt", Vec.new<u8>())
+    let cp_resp: HttpResponse = st_route(mut state, cp_req)
+    assert cp_resp.status == 200
+    let cp: std.json.Value = st_json(cp_resp)
+    assert st_str(cp, "kind") == "storage#object"
+    assert st_str(cp, "name") == "copy.txt"
+    assert st_str(cp, "contentType") == "text/plain"
+    let ccm: std.json.Value = cp.get("metadata") ?? .Null
+    assert ccm.get_view("copied") is .None
+    let xb_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o/src.txt/rewriteTo/b/other-bucket/o/moved.txt", Vec.new<u8>())
+    let xb_resp: HttpResponse = st_route(mut state, xb_req)
+    assert xb_resp.status == 200
+    let xb: std.json.Value = st_json(xb_resp)
+    let xres: std.json.Value = xb.get("resource") ?? .Null
+    assert st_str(xres, "bucket") == "other-bucket"
+    assert st_str(xres, "name") == "moved.txt"
+    let xget_req: HttpRequest = st_req("GET", "/v0/b/other-bucket/o/moved.txt?alt=media", Vec.new<u8>())
+    let xget_resp: HttpResponse = st_route(mut state, xget_req)
+    assert xget_resp.status == 200
+    let miss_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o/nope.txt/rewriteTo/b/${bucket}/o/x.txt", Vec.new<u8>())
+    assert st_route(mut state, miss_req).status == 404
+}
+
+test "storage emulator clear endpoints empty buckets" {
+    let state: StorageState = storage_state_new("demo-project")
+    let b1: str = "demo-project.appspot.com"
+    let b2: str = "demo-project.firebasestorage.appspot.com"
+    assert st_upload(mut state, b1, "one.txt", st_bytes("1"), "text/plain").status == 200
+    assert st_upload(mut state, b2, "two.txt", st_bytes("2"), "text/plain").status == 200
+    let c1_req: HttpRequest = st_req("DELETE", "/emulator/v1/projects/demo-project/buckets/${b1}/objects", Vec.new<u8>())
+    let c1_resp: HttpResponse = st_route(mut state, c1_req)
+    assert c1_resp.status == 200
+    assert c1_resp.body == "{}"
+    let l1_req: HttpRequest = st_req("GET", "/v0/b/${b1}/o", Vec.new<u8>())
+    let l1: std.json.Value = st_json(st_route(mut state, l1_req))
+    assert (l1.get("items") ?? .Null).len() == 0
+    let l2_req: HttpRequest = st_req("GET", "/v0/b/${b2}/o", Vec.new<u8>())
+    let l2: std.json.Value = st_json(st_route(mut state, l2_req))
+    assert (l2.get("items") ?? .Null).len() == 1
+    let c2_req: HttpRequest = st_req("DELETE", "/emulator/v1/projects/demo-project/buckets/${b2}", Vec.new<u8>())
+    assert st_route(mut state, c2_req).status == 200
+    let l2b_req: HttpRequest = st_req("GET", "/v0/b/${b2}/o", Vec.new<u8>())
+    let l2b: std.json.Value = st_json(st_route(mut state, l2b_req))
+    assert (l2b.get("items") ?? .Null).len() == 0
+    assert st_upload(mut state, b1, "three.txt", st_bytes("3"), "text/plain").status == 200
+    assert st_upload(mut state, b2, "four.txt", st_bytes("4"), "text/plain").status == 200
+    let ca_req: HttpRequest = st_req("DELETE", "/emulator/v1/projects/demo-project/buckets", Vec.new<u8>())
+    assert st_route(mut state, ca_req).status == 200
+    let l1c_req: HttpRequest = st_req("GET", "/v0/b/${b1}/o", Vec.new<u8>())
+    let l1c: std.json.Value = st_json(st_route(mut state, l1c_req))
+    assert (l1c.get("items") ?? .Null).len() == 0
+    let l2c_req: HttpRequest = st_req("GET", "/v0/b/${b2}/o", Vec.new<u8>())
+    let l2c: std.json.Value = st_json(st_route(mut state, l2c_req))
+    assert (l2c.get("items") ?? .Null).len() == 0
+}
+
+test "storage route ignores non-storage paths" {
+    let state: StorageState = storage_state_new("demo-project")
+    let paths: Vec<str> = ["/", "/health", "/v1/projects/demo-project/databases/(default)/documents", "/emulator/v1/projects/demo-project/databases/(default)/documents", "/foo/bar"]
+    for i in 0..paths.len() {
+        let req: HttpRequest = st_req("GET", paths[i].clone(), Vec.new<u8>())
+        assert storage_route(mut state, req) is .None
+    }
+    let bad: HttpRequest = st_req("GET", "/v0/b/only-bucket", Vec.new<u8>())
+    let bad_resp: Option<HttpResponse> = storage_route(mut state, bad)
+    assert bad_resp is .Some(_)
+    let .Some(resp) = bad_resp else { assert false; return }
+    assert resp.status == 404
+}
+
+test "storage ifGenerationMatch precondition" {
+    let state: StorageState = storage_state_new("demo-project")
+    let bucket: str = "demo-project.appspot.com"
+    let r1: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=pre.txt&uploadType=media&ifGenerationMatch=0", st_bytes("one"))
+    let resp1: HttpResponse = st_route(mut state, r1)
+    assert resp1.status == 200
+    assert st_str(st_json(resp1), "generation") == "1"
+    let r2: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=pre.txt&uploadType=media&ifGenerationMatch=0", st_bytes("two"))
+    assert st_route(mut state, r2).status == 412
+    let r3: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=pre.txt&uploadType=media&ifGenerationMatch=1", st_bytes("two"))
+    let resp3: HttpResponse = st_route(mut state, r3)
+    assert resp3.status == 200
+    assert st_str(st_json(resp3), "generation") == "2"
+    let r4: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=pre.txt&uploadType=media&ifGenerationMatch=1", st_bytes("three"))
+    assert st_route(mut state, r4).status == 412
+}

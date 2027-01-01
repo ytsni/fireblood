@@ -37,6 +37,7 @@ pub fn http_status_text(status: u16) -> str {
         200 => "OK"
         201 => "Created"
         204 => "No Content"
+        308 => "Resume Incomplete"
         400 => "Bad Request"
         401 => "Unauthorized"
         403 => "Forbidden"
@@ -107,7 +108,7 @@ priv fn http_head(resp: HttpResponse, keep_alive: bool, body_len: u64) -> str {
     out.push(resp.content_type)
     out.push("\r\nContent-Length: ")
     out.push_u64(body_len)
-    out.push("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-goog-api-client, x-goog-request-params, x-goog-api-key, x-firebase-gmpid, google-cloud-resource-prefix, x-firebase-appcheck\r\nAccess-Control-Max-Age: 3600\r\n")
+    out.push("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Content-Range, x-upload-content-type, x-goog-api-client, x-goog-request-params, x-goog-api-key, x-firebase-gmpid, google-cloud-resource-prefix, x-firebase-appcheck\r\nAccess-Control-Expose-Headers: Location, Range, Content-Range\r\nAccess-Control-Max-Age: 3600\r\n")
     resp.headers.for_each { k, v => {
         out.push(k)
         out.push(": ")
@@ -342,8 +343,7 @@ pub fn http_send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u
 /// Reads the first bytes of a connection into `buf` and reports whether they
 /// are the HTTP/2 client connection preface. The bytes stay in `buf` so the
 /// HTTP/1.1 parser can consume them when the connection is not HTTP/2.
-pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let deadline: u64 = std.perf.now_ns() + 10000000000
+pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     let preface: [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     while buf.len() < 24 {
         // Reject as soon as the bytes read so far diverge from the preface so
@@ -362,8 +362,7 @@ pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs 
 
 /// Reads one HTTP request from `fd`, appending to `buf`. Returns `None` on a
 /// clean EOF before any request bytes arrive.
-pub fn http_read_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
-    let deadline: u64 = std.perf.now_ns() + 10000000000
+pub fn http_read_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
     let header_end: u64 = 0
     loop {
         let view: [u8] = buf.view_of()
@@ -436,8 +435,6 @@ pub fn http_read_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<Http
     }
     let q: u64 = try { target.find("?")? } catch { std.NotFound { .. } => target.len() }
     let raw_path: str = target[..q].clone()
-    // Document and collection IDs cannot contain `/`, so an encoded slash is invalid.
-    if raw_path.contains("%2F") || raw_path.contains("%2f") { fail HttpError.Malformed { message: "encoded slash in path" } }
     let path: str = http_percent_decode(raw_path).clone()
     let query: str = if q < target.len() { target[q + 1..].clone() } else { "" }
     .Some(HttpRequest { method, target, path, query, headers, body })

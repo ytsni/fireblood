@@ -1,0 +1,2387 @@
+/// Firebase Security Rules engine for Firestore and Cloud Storage: lexer,
+/// recursive-descent parser, AST and evaluator for the rules language.
+namespace fireblood;
+
+/// Why a rules file could not be parsed.
+pub enum RulesError {
+    Syntax { message: str }
+}
+
+/// A parsed ruleset for Firestore and/or Storage.
+pub struct Ruleset {
+    priv file: RulesFile
+    priv empty: bool
+}
+
+/// What a rules evaluation needs to know about one request.
+pub struct RulesRequest {
+    pub service: str
+    pub method: str
+    pub path: str
+    pub database: str
+    pub bucket: str
+    pub auth: Option<Map<str, Value>>
+    pub resource: Option<Map<str, Value>>
+    pub request_resource: Option<Map<str, Value>>
+    pub pending: Map<str, Option<Map<str, Value>>>
+    pub now: Timestamp
+    pub query_limit: Option<u64>
+    pub query_offset: Option<u64>
+    pub query_order_by: Vec<str>
+}
+
+/// The outcome of evaluating a ruleset for one request.
+@derive(Copy)
+pub enum RulesDecision {
+    Allow
+    Deny
+}
+
+/// A ruleset with no rules configured: every request is allowed.
+pub fn rules_empty() -> Ruleset {
+    Ruleset {
+        file: RulesFile { services: Vec.new<ServiceDef>(), funcs: Vec.new<FuncDef>() }
+        empty: true
+    }
+}
+
+/// Whether `r` is the empty ruleset that allows every request.
+pub fn rules_is_empty(r: Ruleset) -> bool {
+    r.empty
+}
+
+/// Parses a firestore.rules or storage.rules file. Fails with a message on
+/// syntax errors.
+pub fn rules_parse(text: str) -> Ruleset fails { RulesError } {
+    let tokens: Vec<Token> = rules_lex(text)?
+    let p: Parser = Parser { tokens, pos: 0, funcs: Vec.new<FuncDef>() }
+    let services: Vec<ServiceDef> = parse_rules_file(mut p)?
+    let file: RulesFile = RulesFile { services, funcs: p.funcs }
+    Ruleset { file, empty: false }
+}
+
+// --- AST ---
+
+@derive(Copy, Eq)
+priv enum UnaryOp {
+    Not
+    Neg
+}
+
+@derive(Copy, Eq)
+priv enum BinOp {
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    In
+}
+
+priv enum PathSeg {
+    Literal(str)
+    Expr(Box<Expr>)
+}
+
+priv struct MapEntry {
+    key: str
+    value: Expr
+}
+
+priv enum Expr {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    List(Vec<Expr>)
+    Map(Vec<MapEntry>)
+    Ident(str)
+    Member { object: Box<Expr>, name: str }
+    Index { object: Box<Expr>, index: Box<Expr> }
+    Call { callee: Box<Expr>, args: Vec<Expr> }
+    Unary { op: UnaryOp, expr: Box<Expr> }
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> }
+    Ternary { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> }
+    Is { expr: Box<Expr>, type_name: str }
+    Path(Vec<PathSeg>)
+}
+
+priv struct LetDef {
+    name: str
+    value: Expr
+}
+
+priv struct FuncDef {
+    name: str
+    params: Vec<str>
+    lets: Vec<LetDef>
+    result: Expr
+}
+
+priv struct AllowDef {
+    methods: Vec<str>
+    condition: Option<Expr>
+}
+
+priv enum MatchSeg {
+    Literal(str)
+    Wildcard(str)
+    MultiWildcard(str)
+}
+
+priv enum MatchItem {
+    Match(MatchDef)
+    Allow(AllowDef)
+    Function(u64)
+    Let(LetDef)
+}
+
+priv struct MatchDef {
+    path: Vec<MatchSeg>
+    items: Vec<MatchItem>
+}
+
+priv struct ServiceDef {
+    kind: str
+    matches: Vec<MatchDef>
+    functions: Vec<u64>
+    lets: Vec<LetDef>
+}
+
+priv struct RulesFile {
+    services: Vec<ServiceDef>
+    funcs: Vec<FuncDef>
+}
+
+// --- Parser ---
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+    funcs: Vec<FuncDef>
+}
+
+priv fn parser_fail(tok: Token, msg: str) -> () fails { RulesError } {
+    fail RulesError.Syntax { message: "${msg} at line ${tok.line}, column ${tok.col}" }
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    p.tokens[p.pos].clone()
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t: Token = p.tokens[p.pos].clone()
+    if p.pos + 1 < p.tokens.len() { p.pos += 1 }
+    t
+}
+
+priv fn Parser.check_punct(p: Parser, text: str) -> bool {
+    let t: Token = p.tokens[p.pos].clone()
+    t.kind == .Punct && t.text == text
+}
+
+priv fn Parser.check_ident(p: Parser, text: str) -> bool {
+    let t: Token = p.tokens[p.pos].clone()
+    t.kind == .Ident && t.text == text
+}
+
+priv fn Parser.expect_punct(mut p: Parser, text: str) -> () fails { RulesError } {
+    let t: Token = p.peek()
+    if t.kind != .Punct || t.text != text {
+        parser_fail(t, "expected '${text}'")?
+    }
+    let _ = p.advance()
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { RulesError } {
+    let t: Token = p.peek()
+    if t.kind != .Ident {
+        parser_fail(t, "expected identifier")?
+    }
+    let _ = p.advance()
+    t.text
+}
+
+priv fn Parser.expect_keyword(mut p: Parser, word: str) -> () fails { RulesError } {
+    let t: Token = p.peek()
+    if t.kind != .Ident || t.text != word {
+        parser_fail(t, "expected '${word}'")?
+    }
+    let _ = p.advance()
+}
+
+priv fn parse_int_literal(t: Token) -> i64 fails { RulesError } {
+    if t.text.starts_with("0x") || t.text.starts_with("0X") {
+        let hex: str = t.text[2..].clone()
+        let n: u64 = try { std.num.parse_u64_radix(hex, 16)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail RulesError.Syntax { message: "invalid integer literal '${t.text}' at line ${t.line}, column ${t.col}" } }
+        return n.to_i64()
+    }
+    let n: i64 = try { std.num.parse_i64(t.text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail RulesError.Syntax { message: "invalid integer literal '${t.text}' at line ${t.line}, column ${t.col}" } }
+    n
+}
+
+priv fn parse_rules_file(mut p: Parser) -> Vec<ServiceDef> fails { RulesError } {
+    let services: Vec<ServiceDef> = Vec.new<ServiceDef>()
+    if p.check_ident("rules_version") {
+        let _ = p.advance()
+        p.expect_punct("=")?
+        let v: Token = p.peek()
+        if v.kind != .Str {
+            parser_fail(v, "expected rules version string")?
+        }
+        let _ = p.advance()
+        p.expect_punct(";")?
+    }
+    while p.peek().kind != .Eof {
+        if p.check_ident("service") {
+            services.push(parse_service(mut p)?)
+        } else {
+            let t: Token = p.peek()
+            parser_fail(t, "expected 'service'")?
+        }
+    }
+    services
+}
+
+priv fn parse_service(mut p: Parser) -> ServiceDef fails { RulesError } {
+    p.expect_keyword("service")?
+    let name: str = p.expect_ident()?
+    while p.check_punct(".") {
+        let _ = p.advance()
+        let part: str = p.expect_ident()?
+        name.push(".")
+        name.push(part)
+    }
+    let kind: str = if name == "cloud.firestore" {
+        "firestore"
+    } else if name == "firebase.storage" {
+        "storage"
+    } else {
+        let t: Token = p.peek()
+        parser_fail(t, "unsupported service '${name}'")?
+        ""
+    }
+    p.expect_punct("{")?
+    let matches: Vec<MatchDef> = Vec.new<MatchDef>()
+    let functions: Vec<u64> = Vec.new<u64>()
+    let lets: Vec<LetDef> = Vec.new<LetDef>()
+    while !p.check_punct("}") {
+        if p.peek().kind == .Eof {
+            parser_fail(p.peek(), "unterminated service block")?
+        }
+        if p.check_ident("match") {
+            matches.push(parse_match(mut p)?)
+        } else if p.check_ident("function") {
+            functions.push(parse_function(mut p)?)
+        } else if p.check_ident("let") {
+            lets.push(parse_let(mut p)?)
+        } else {
+            parser_fail(p.peek(), "expected 'match', 'function' or 'let'")?
+        }
+    }
+    p.expect_punct("}")?
+    ServiceDef { kind, matches, functions, lets }
+}
+
+priv fn parse_match_path(mut p: Parser) -> Vec<MatchSeg> fails { RulesError } {
+    let segs: Vec<MatchSeg> = Vec.new<MatchSeg>()
+    if !p.check_punct("/") {
+        parser_fail(p.peek(), "expected '/' at start of match path")?
+    }
+    while p.check_punct("/") {
+        let _ = p.advance()
+        if p.check_punct("{") {
+            let _ = p.advance()
+            let name: str = p.expect_ident()?
+            if p.check_punct("=") {
+                let _ = p.advance()
+                if !p.check_punct("**") {
+                    parser_fail(p.peek(), "expected '**' in wildcard")?
+                }
+                let _ = p.advance()
+                p.expect_punct("}")?
+                segs.push(MatchSeg.MultiWildcard(name))
+            } else {
+                p.expect_punct("}")?
+                segs.push(MatchSeg.Wildcard(name))
+            }
+        } else if p.peek().kind == .Ident {
+            let name: str = p.expect_ident()?
+            let seg: str = name
+            while p.check_punct("-") || p.check_punct(".") {
+                let sep: Token = p.advance()
+                seg.push(sep.text)
+                let t: Token = p.peek()
+                if t.kind == .Ident || t.kind == .Int {
+                    let _ = p.advance()
+                    seg.push(t.text)
+                } else {
+                    break
+                }
+            }
+            segs.push(MatchSeg.Literal(seg))
+        } else {
+            parser_fail(p.peek(), "expected match path segment")?
+        }
+    }
+    if segs.len() == 0 {
+        parser_fail(p.peek(), "empty match path")?
+    }
+    segs
+}
+
+priv fn parse_match(mut p: Parser) -> MatchDef fails { RulesError } {
+    p.expect_keyword("match")?
+    let path: Vec<MatchSeg> = parse_match_path(mut p)?
+    p.expect_punct("{")?
+    let items: Vec<MatchItem> = Vec.new<MatchItem>()
+    while !p.check_punct("}") {
+        if p.peek().kind == .Eof {
+            parser_fail(p.peek(), "unterminated match block")?
+        }
+        if p.check_ident("allow") {
+            items.push(MatchItem.Allow(parse_allow(mut p)?))
+        } else if p.check_ident("match") {
+            items.push(MatchItem.Match(parse_match(mut p)?))
+        } else if p.check_ident("function") {
+            let idx: u64 = parse_function(mut p)?
+            items.push(MatchItem.Function(idx))
+        } else if p.check_ident("let") {
+            items.push(MatchItem.Let(parse_let(mut p)?))
+        } else {
+            parser_fail(p.peek(), "expected 'allow', 'match', 'function' or 'let'")?
+        }
+    }
+    p.expect_punct("}")?
+    MatchDef { path, items }
+}
+
+priv fn valid_allow_method(m: str) -> bool {
+    m == "read" || m == "write" || m == "get" || m == "list" || m == "create" || m == "update" || m == "delete"
+}
+
+priv fn parse_allow(mut p: Parser) -> AllowDef fails { RulesError } {
+    p.expect_keyword("allow")?
+    let methods: Vec<str> = Vec.new<str>()
+    let first: Token = p.peek()
+    let m: str = p.expect_ident()?
+    if !valid_allow_method(m) {
+        parser_fail(first, "unknown allow method '${m}'")?
+    }
+    methods.push(m)
+    while p.check_punct(",") {
+        let _ = p.advance()
+        let t: Token = p.peek()
+        let m2: str = p.expect_ident()?
+        if !valid_allow_method(m2) {
+            parser_fail(t, "unknown allow method '${m2}'")?
+        }
+        methods.push(m2)
+    }
+    let cond: Option<Expr> = .None
+    if p.check_punct(":") {
+        let _ = p.advance()
+        p.expect_keyword("if")?
+        cond = .Some(parse_expr(mut p)?)
+    }
+    p.expect_punct(";")?
+    AllowDef { methods, condition: cond }
+}
+
+priv fn parse_let(mut p: Parser) -> LetDef fails { RulesError } {
+    p.expect_keyword("let")?
+    let name: str = p.expect_ident()?
+    p.expect_punct("=")?
+    let value: Expr = parse_expr(mut p)?
+    p.expect_punct(";")?
+    LetDef { name, value }
+}
+
+priv fn parse_function(mut p: Parser) -> u64 fails { RulesError } {
+    p.expect_keyword("function")?
+    let name: str = p.expect_ident()?
+    p.expect_punct("(")?
+    let params: Vec<str> = Vec.new<str>()
+    if !p.check_punct(")") {
+        params.push(p.expect_ident()?)
+        while p.check_punct(",") {
+            let _ = p.advance()
+            params.push(p.expect_ident()?)
+        }
+    }
+    p.expect_punct(")")?
+    p.expect_punct("{")?
+    let lets: Vec<LetDef> = Vec.new<LetDef>()
+    let result: Option<Expr> = .None
+    while !p.check_punct("}") {
+        if p.peek().kind == .Eof {
+            parser_fail(p.peek(), "unterminated function body")?
+        }
+        if p.check_ident("let") {
+            lets.push(parse_let(mut p)?)
+        } else if p.check_ident("return") {
+            let _ = p.advance()
+            let e: Expr = parse_expr(mut p)?
+            p.expect_punct(";")?
+            result = .Some(e)
+            break
+        } else {
+            parser_fail(p.peek(), "expected 'let' or 'return'")?
+        }
+    }
+    p.expect_punct("}")?
+    let .Some(res) = result else {
+        parser_fail(p.peek(), "function must return a value")?
+        return 0
+    }
+    let idx: u64 = p.funcs.len()
+    p.funcs.push(FuncDef { name, params, lets, result: res })
+    idx
+}
+
+priv fn parse_expr(mut p: Parser) -> Expr fails { RulesError } {
+    parse_ternary(mut p)?
+}
+
+priv fn parse_ternary(mut p: Parser) -> Expr fails { RulesError } {
+    let cond: Expr = parse_or(mut p)?
+    if p.check_punct("?") {
+        let _ = p.advance()
+        let then_e: Expr = parse_expr(mut p)?
+        p.expect_punct(":")?
+        let else_e: Expr = parse_ternary(mut p)?
+        return Expr.Ternary { cond: Box.new(cond), then_expr: Box.new(then_e), else_expr: Box.new(else_e) }
+    }
+    cond
+}
+
+priv fn parse_or(mut p: Parser) -> Expr fails { RulesError } {
+    let left: Expr = parse_and(mut p)?
+    while p.check_punct("||") {
+        let _ = p.advance()
+        let right: Expr = parse_and(mut p)?
+        let next: Expr = Expr.Binary { op: BinOp.Or, left: Box.new(left), right: Box.new(right) }
+        left = next
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> Expr fails { RulesError } {
+    let left: Expr = parse_equality(mut p)?
+    while p.check_punct("&&") {
+        let _ = p.advance()
+        let right: Expr = parse_equality(mut p)?
+        let next: Expr = Expr.Binary { op: BinOp.And, left: Box.new(left), right: Box.new(right) }
+        left = next
+    }
+    left
+}
+
+priv fn parse_equality(mut p: Parser) -> Expr fails { RulesError } {
+    let left: Expr = parse_relational(mut p)?
+    loop {
+        let op: BinOp = .Eq
+        if p.check_punct("==") {
+            op = .Eq
+        } else if p.check_punct("!=") {
+            op = .Ne
+        } else {
+            break
+        }
+        let _ = p.advance()
+        let right: Expr = parse_relational(mut p)?
+        let next: Expr = Expr.Binary { op, left: Box.new(left), right: Box.new(right) }
+        left = next
+    }
+    left
+}
+
+priv fn parse_relational(mut p: Parser) -> Expr fails { RulesError } {
+    let left: Expr = parse_additive(mut p)?
+    loop {
+        if p.check_punct("<") {
+            let _ = p.advance()
+            let right: Expr = parse_additive(mut p)?
+            let next: Expr = Expr.Binary { op: BinOp.Lt, left: Box.new(left), right: Box.new(right) }
+            left = next
+        } else if p.check_punct("<=") {
+            let _ = p.advance()
+            let right: Expr = parse_additive(mut p)?
+            let next: Expr = Expr.Binary { op: BinOp.Le, left: Box.new(left), right: Box.new(right) }
+            left = next
+        } else if p.check_punct(">") {
+            let _ = p.advance()
+            let right: Expr = parse_additive(mut p)?
+            let next: Expr = Expr.Binary { op: BinOp.Gt, left: Box.new(left), right: Box.new(right) }
+            left = next
+        } else if p.check_punct(">=") {
+            let _ = p.advance()
+            let right: Expr = parse_additive(mut p)?
+            let next: Expr = Expr.Binary { op: BinOp.Ge, left: Box.new(left), right: Box.new(right) }
+            left = next
+        } else if p.check_ident("in") {
+            let _ = p.advance()
+            let right: Expr = parse_additive(mut p)?
+            let next: Expr = Expr.Binary { op: BinOp.In, left: Box.new(left), right: Box.new(right) }
+            left = next
+        } else if p.check_ident("is") {
+            let _ = p.advance()
+            let t: Token = p.peek()
+            if t.kind != .Ident {
+                parser_fail(t, "expected type name after 'is'")?
+            }
+            let _ = p.advance()
+            let next: Expr = Expr.Is { expr: Box.new(left), type_name: t.text }
+            left = next
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_additive(mut p: Parser) -> Expr fails { RulesError } {
+    let left: Expr = parse_multiplicative(mut p)?
+    loop {
+        let op: BinOp = .Add
+        if p.check_punct("+") {
+            op = .Add
+        } else if p.check_punct("-") {
+            op = .Sub
+        } else {
+            break
+        }
+        let _ = p.advance()
+        let right: Expr = parse_multiplicative(mut p)?
+        let next: Expr = Expr.Binary { op, left: Box.new(left), right: Box.new(right) }
+        left = next
+    }
+    left
+}
+
+priv fn parse_multiplicative(mut p: Parser) -> Expr fails { RulesError } {
+    let left: Expr = parse_unary(mut p)?
+    loop {
+        let op: BinOp = .Mul
+        if p.check_punct("*") {
+            op = .Mul
+        } else if p.check_punct("/") {
+            op = .Div
+        } else if p.check_punct("%") {
+            op = .Mod
+        } else {
+            break
+        }
+        let _ = p.advance()
+        let right: Expr = parse_unary(mut p)?
+        let next: Expr = Expr.Binary { op, left: Box.new(left), right: Box.new(right) }
+        left = next
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr fails { RulesError } {
+    if p.check_punct("!") {
+        let _ = p.advance()
+        let inner: Expr = parse_unary(mut p)?
+        return Expr.Unary { op: UnaryOp.Not, expr: Box.new(inner) }
+    }
+    if p.check_punct("-") {
+        let _ = p.advance()
+        let inner: Expr = parse_unary(mut p)?
+        return Expr.Unary { op: UnaryOp.Neg, expr: Box.new(inner) }
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn parse_postfix(mut p: Parser) -> Expr fails { RulesError } {
+    let e: Expr = parse_primary(mut p)?
+    loop {
+        if p.check_punct(".") {
+            let _ = p.advance()
+            let name: str = p.expect_ident()?
+            let next: Expr = Expr.Member { object: Box.new(e), name }
+            e = next
+        } else if p.check_punct("[") {
+            let _ = p.advance()
+            let idx: Expr = parse_expr(mut p)?
+            p.expect_punct("]")?
+            let next: Expr = Expr.Index { object: Box.new(e), index: Box.new(idx) }
+            e = next
+        } else if p.check_punct("(") {
+            let _ = p.advance()
+            let args: Vec<Expr> = Vec.new<Expr>()
+            while !p.check_punct(")") {
+                if p.peek().kind == .Eof {
+                    parser_fail(p.peek(), "unterminated argument list")?
+                }
+                args.push(parse_expr(mut p)?)
+                if p.check_punct(",") {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            p.expect_punct(")")?
+            let next: Expr = Expr.Call { callee: Box.new(e), args }
+            e = next
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { RulesError } {
+    let t: Token = p.peek()
+    if t.kind == .Int {
+        let _ = p.advance()
+        let n: i64 = parse_int_literal(t)?
+        return Expr.Int(n)
+    }
+    if t.kind == .Float {
+        let _ = p.advance()
+        let d: f64 = std.num.parse_f64(t.text) ?? 0.0
+        return Expr.Float(d)
+    }
+    if t.kind == .Str {
+        let _ = p.advance()
+        return Expr.Str(t.text)
+    }
+    if t.kind == .Ident {
+        let _ = p.advance()
+        if t.text == "true" { return Expr.Bool(true) }
+        if t.text == "false" { return Expr.Bool(false) }
+        if t.text == "null" { return Expr.Null }
+        return Expr.Ident(t.text)
+    }
+    if t.kind == .Punct {
+        if t.text == "(" {
+            let _ = p.advance()
+            let e: Expr = parse_expr(mut p)?
+            p.expect_punct(")")?
+            return e
+        }
+        if t.text == "[" { return parse_list_literal(mut p)? }
+        if t.text == "{" { return parse_map_literal(mut p)? }
+        if t.text == "/" { return parse_path_literal(mut p)? }
+    }
+    fail RulesError.Syntax { message: "unexpected token '${t.text}' at line ${t.line}, column ${t.col}" }
+}
+
+priv fn parse_list_literal(mut p: Parser) -> Expr fails { RulesError } {
+    p.expect_punct("[")?
+    let items: Vec<Expr> = Vec.new<Expr>()
+    while !p.check_punct("]") {
+        if p.peek().kind == .Eof {
+            parser_fail(p.peek(), "unterminated list literal")?
+        }
+        items.push(parse_expr(mut p)?)
+        if p.check_punct(",") {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    p.expect_punct("]")?
+    Expr.List(items)
+}
+
+priv fn parse_map_literal(mut p: Parser) -> Expr fails { RulesError } {
+    p.expect_punct("{")?
+    let entries: Vec<MapEntry> = Vec.new<MapEntry>()
+    while !p.check_punct("}") {
+        let t: Token = p.peek()
+        if t.kind == .Eof {
+            parser_fail(t, "unterminated map literal")?
+        }
+        let key: str = if t.kind == .Str || t.kind == .Ident {
+            let _ = p.advance()
+            t.text
+        } else {
+            parser_fail(t, "expected map key")?
+            ""
+        }
+        p.expect_punct(":")?
+        let value: Expr = parse_expr(mut p)?
+        entries.push(MapEntry { key, value })
+        if p.check_punct(",") {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    p.expect_punct("}")?
+    Expr.Map(entries)
+}
+
+priv fn parse_path_literal(mut p: Parser) -> Expr fails { RulesError } {
+    let segs: Vec<PathSeg> = Vec.new<PathSeg>()
+    while p.check_punct("/") {
+        let _ = p.advance()
+        if p.check_punct("$") {
+            let _ = p.advance()
+            p.expect_punct("(")?
+            let e: Expr = parse_expr(mut p)?
+            p.expect_punct(")")?
+            segs.push(PathSeg.Expr(Box.new(e)))
+        } else if p.peek().kind == .Ident {
+            let name: str = p.expect_ident()?
+            let seg: str = name
+            while p.check_punct("-") || p.check_punct(".") {
+                let sep: Token = p.advance()
+                seg.push(sep.text)
+                let t: Token = p.peek()
+                if t.kind == .Ident || t.kind == .Int {
+                    let _ = p.advance()
+                    seg.push(t.text)
+                } else {
+                    break
+                }
+            }
+            segs.push(PathSeg.Literal(seg))
+        } else {
+            parser_fail(p.peek(), "expected path segment")?
+        }
+    }
+    if segs.len() == 0 {
+        parser_fail(p.peek(), "empty path literal")?
+    }
+    Expr.Path(segs)
+}
+
+// --- Runtime values ---
+
+@derive(Copy)
+priv enum EvalError {
+    Failed
+}
+
+priv enum RVal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    List(Vec<RVal>)
+    Map(Map<str, RVal>)
+    Timestamp(Timestamp)
+    Duration(i64)
+    Path(Vec<str>)
+    Bytes(Vec<u8>)
+    GeoPoint { latitude: f64, longitude: f64 }
+    MapDiff { added: Vec<str>, removed: Vec<str>, changed: Vec<str>, unchanged: Vec<str> }
+}
+
+priv const MAX_FUNC_DEPTH: u64 = 20
+
+// --- Conversions ---
+
+priv fn value_to_rval(v: Value) -> RVal {
+    match v {
+        .Null => RVal.Null
+        .Boolean(b) => RVal.Bool(b)
+        .Integer(n) => RVal.Int(n)
+        .Double(d) => RVal.Float(d)
+        .Timestamp(ts) => RVal.Timestamp(ts)
+        .String(s) => RVal.Str(s.clone())
+        .Bytes(b) => RVal.Bytes(b.clone())
+        .Reference(r) => {
+            let segs: Vec<str> = Vec.new<str>()
+            let parts: Vec<str> = r.split("/")
+            for i in 0..parts.len() {
+                if parts[i].len() > 0 { segs.push(parts[i].clone()) }
+            }
+            RVal.Path(segs)
+        }
+        .GeoPoint { latitude, longitude } => RVal.GeoPoint { latitude, longitude }
+        .Array(items) => {
+            let out: Vec<RVal> = Vec.new<RVal>()
+            for i in 0..items.len() { out.push(value_to_rval(items[i])) }
+            RVal.List(out)
+        }
+        .Vector(items) => {
+            let out: Vec<RVal> = Vec.new<RVal>()
+            for i in 0..items.len() { out.push(RVal.Float(items[i])) }
+            RVal.List(out)
+        }
+        .Map(m) => RVal.Map(fields_to_rval_map(m.view()))
+    }
+}
+
+priv fn fields_to_rval_map(fields: Map<str, Value>) -> Map<str, RVal> {
+    let out: Map<str, RVal> = Map.new<str, RVal>()
+    fields.for_each { k, v => out.insert(k.clone(), value_to_rval(v)) }
+    out
+}
+
+/// Converts plain JSON (e.g. decoded JWT claims) into a fireblood Value.
+pub fn rules_json_to_value(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Boolean(value)
+        .Number { value } => {
+            let text: str = value.text.clone()
+            let is_float: bool = text.contains(".") || text.contains("e") || text.contains("E")
+            if is_float {
+                let d: f64 = std.num.parse_f64(text) ?? 0.0
+                .Double(d)
+            } else {
+                let parsed: Option<i64> = try std.num.parse_i64(text)
+                match parsed {
+                    .Some(n) => .Integer(n),
+                    .None => .Double(std.num.parse_f64(text) ?? 0.0)
+                }
+            }
+        }
+        .Str { value } => .String(value.clone())
+        .List { items } => {
+            let out: Vec<Value> = Vec.new<Value>()
+            for i in 0..items.len() { out.push(rules_json_to_value(items.get(i).clone())) }
+            .Array(out)
+        }
+        .Object { keys, values } => {
+            let m: Map<str, Value> = Map.new<str, Value>()
+            for i in 0..keys.len() { m.insert(keys.get(i).clone(), rules_json_to_value(values.get(i).clone())) }
+            .Map(Box.new(m))
+        }
+    }
+}
+
+/// Decodes a JWT ID token payload (base64url, no signature check) into claims
+/// Values. Returns `.None` when the token is not a three-part JWT with a JSON
+/// object payload.
+pub fn rules_auth_claims(token: str) -> Option<Map<str, Value>> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { return .None }
+    let payload: str = parts[1].clone()
+    let end: u64 = payload.len()
+    while end > 0 && payload.byte(end - 1) == 61 { end -= 1 }
+    if end == 0 { return .None }
+    let trimmed: str = payload[..end].clone()
+    let decoded: std.Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(trimmed, .UrlNoPad)
+    let bytes: Vec<u8> = match decoded {
+        .Ok(b) => b,
+        .Err(_) => return .None
+    }
+    let text_res: std.Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    let text: str = match text_res {
+        .Ok(t) => t,
+        .Err(_) => return .None
+    }
+    let parsed: std.json.Value = std.json.decode<std.json.Value>(text) ?? .Null
+    match parsed {
+        .Object { keys, values } => {
+            let out: Map<str, Value> = Map.new<str, Value>()
+            for i in 0..keys.len() { out.insert(keys.get(i).clone(), rules_json_to_value(values.get(i).clone())) }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+// --- Equality, comparison and arithmetic ---
+
+priv fn path_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn list_strict_equal(a: Vec<RVal>, b: Vec<RVal>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !rval_strict_equal(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn map_strict_equal(a: Map<str, RVal>, b: Map<str, RVal>) -> bool {
+    if a.len() != b.len() { return false }
+    let same: bool = true
+    a.for_each { k, v => {
+        if same {
+            match b.lookup(k) {
+                .Some(other) => { if !rval_strict_equal(v, other) { same = false } }
+                .None => { same = false }
+            }
+        }
+    } }
+    same
+}
+
+priv fn rval_strict_equal(a: RVal, b: RVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => doubles_equal(x, y),
+        (.Str(x), .Str(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.Duration(x), .Duration(y)) => x == y,
+        (.Path(x), .Path(y)) => path_equal(x, y),
+        (.Bytes(x), .Bytes(y)) => x == y,
+        (.GeoPoint { latitude: la, longitude: loa }, .GeoPoint { latitude: lb, longitude: lob }) => doubles_equal(la, lb) && doubles_equal(loa, lob),
+        (.List(x), .List(y)) => list_strict_equal(x, y),
+        (.Map(x), .Map(y)) => map_strict_equal(x, y),
+        _ => false
+    }
+}
+
+priv fn rval_equal(a: RVal, b: RVal) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => doubles_equal(x, y),
+        (.Int(x), .Float(y)) => integer_double_equal(x, y),
+        (.Float(x), .Int(y)) => integer_double_equal(y, x),
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.Duration(x), .Duration(y)) => x == y,
+        (.Path(x), .Path(y)) => path_equal(x, y),
+        (.Bytes(x), .Bytes(y)) => x == y,
+        (.GeoPoint { latitude: la, longitude: loa }, .GeoPoint { latitude: lb, longitude: lob }) => doubles_equal(la, lb) && doubles_equal(loa, lob),
+        (.List(x), .List(y)) => list_strict_equal(x, y),
+        (.Map(x), .Map(y)) => map_strict_equal(x, y),
+        _ => false
+    }
+}
+
+priv fn rval_compare(a: RVal, b: RVal) -> Ordering fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+        (.Float(x), .Float(y)) => compare_doubles(x, y),
+        (.Int(x), .Float(y)) => compare_integer_double(x, y),
+        (.Float(x), .Int(y)) => compare_integer_double(y, x).reverse(),
+        (.Str(x), .Str(y)) => compare_str(x, y),
+        (.Timestamp(x), .Timestamp(y)) => x.cmp(y),
+        (.Duration(x), .Duration(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+        (.Bytes(x), .Bytes(y)) => compare_bytes(x, y),
+        _ => fail .Failed
+    }
+}
+
+priv fn checked_i64_add(a: i64, b: i64) -> i64 fails { EvalError } {
+    try { std.i64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Failed }
+}
+
+priv fn checked_i64_sub(a: i64, b: i64) -> i64 fails { EvalError } {
+    try { std.i64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Failed }
+}
+
+priv fn checked_i64_mul(a: i64, b: i64) -> i64 fails { EvalError } {
+    try { std.i64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Failed }
+}
+
+priv fn checked_i64_div(a: i64, b: i64) -> i64 fails { EvalError } {
+    try { std.i64.checked_div(a, b)? } catch { std.DivByZero { .. } | std.Overflow { .. } => fail .Failed }
+}
+
+priv fn checked_i64_rem(a: i64, b: i64) -> i64 fails { EvalError } {
+    try { std.i64.checked_rem(a, b)? } catch { std.DivByZero { .. } | std.Overflow { .. } => fail .Failed }
+}
+
+priv fn checked_i64_neg(a: i64) -> i64 fails { EvalError } {
+    try { std.i64.checked_neg(a)? } catch { std.Overflow { .. } => fail .Failed }
+}
+
+priv fn float_div(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        if x == 0.0 || x.is_nan() { return std.f64.NAN }
+        if x > 0.0 { return std.f64.INFINITY }
+        return std.f64.NEG_INFINITY
+    }
+    x / y
+}
+
+priv fn add_duration(ts: Timestamp, ns: i64) -> Timestamp fails { EvalError } {
+    let base: i64 = checked_i64_add(checked_i64_mul(ts.seconds, 1000000000)?, ts.nanos.to_i64())?
+    let sum: i64 = checked_i64_add(base, ns)?
+    let secs: i64 = sum / 1000000000
+    let rem: i64 = sum % 1000000000
+    let seconds: i64 = if rem < 0 { checked_i64_sub(secs, 1)? } else { secs }
+    let nanos: i64 = if rem < 0 { rem + 1000000000 } else { rem }
+    Timestamp { seconds, nanos: nanos.to_u32() }
+}
+
+priv fn timestamp_total_ns(ts: Timestamp) -> i64 fails { EvalError } {
+    checked_i64_add(checked_i64_mul(ts.seconds, 1000000000)?, ts.nanos.to_i64())?
+}
+
+priv fn rval_add(a: RVal, b: RVal) -> RVal fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => RVal.Int(checked_i64_add(x, y)?),
+        (.Float(x), .Float(y)) => RVal.Float(x + y),
+        (.Int(x), .Float(y)) => RVal.Float(x.to_f64() + y),
+        (.Float(x), .Int(y)) => RVal.Float(x + y.to_f64()),
+        (.Str(x), .Str(y)) => {
+            let out: str = x.clone()
+            out.push(y)
+            RVal.Str(out)
+        }
+        (.List(x), .List(y)) => {
+            let out: Vec<RVal> = Vec.new<RVal>()
+            for i in 0..x.len() { out.push(x[i].clone()) }
+            for i in 0..y.len() { out.push(y[i].clone()) }
+            RVal.List(out)
+        }
+        (.Map(x), .Map(y)) => {
+            let out: Map<str, RVal> = Map.new<str, RVal>()
+            x.for_each { k, v => out.insert(k.clone(), v.clone()) }
+            y.for_each { k, v => out.insert(k.clone(), v.clone()) }
+            RVal.Map(out)
+        }
+        (.Timestamp(ts), .Duration(ns)) => RVal.Timestamp(add_duration(ts, ns)?),
+        (.Duration(ns), .Timestamp(ts)) => RVal.Timestamp(add_duration(ts, ns)?),
+        (.Duration(x), .Duration(y)) => RVal.Duration(checked_i64_add(x, y)?),
+        (.Bytes(x), .Bytes(y)) => {
+            let out: Vec<u8> = Vec.new<u8>()
+            for i in 0..x.len() { out.push(x[i]) }
+            for i in 0..y.len() { out.push(y[i]) }
+            RVal.Bytes(out)
+        }
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_sub(a: RVal, b: RVal) -> RVal fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => RVal.Int(checked_i64_sub(x, y)?),
+        (.Float(x), .Float(y)) => RVal.Float(x - y),
+        (.Int(x), .Float(y)) => RVal.Float(x.to_f64() - y),
+        (.Float(x), .Int(y)) => RVal.Float(x - y.to_f64()),
+        (.Timestamp(x), .Timestamp(y)) => RVal.Duration(checked_i64_sub(timestamp_total_ns(x)?, timestamp_total_ns(y)?)?),
+        (.Timestamp(ts), .Duration(ns)) => RVal.Timestamp(add_duration(ts, checked_i64_neg(ns)?)?),
+        (.Duration(x), .Duration(y)) => RVal.Duration(checked_i64_sub(x, y)?),
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_mul(a: RVal, b: RVal) -> RVal fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => RVal.Int(checked_i64_mul(x, y)?),
+        (.Float(x), .Float(y)) => RVal.Float(x * y),
+        (.Int(x), .Float(y)) => RVal.Float(x.to_f64() * y),
+        (.Float(x), .Int(y)) => RVal.Float(x * y.to_f64()),
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_div(a: RVal, b: RVal) -> RVal fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => RVal.Int(checked_i64_div(x, y)?),
+        (.Float(x), .Float(y)) => RVal.Float(float_div(x, y)),
+        (.Int(x), .Float(y)) => RVal.Float(float_div(x.to_f64(), y)),
+        (.Float(x), .Int(y)) => RVal.Float(float_div(x, y.to_f64())),
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_mod(a: RVal, b: RVal) -> RVal fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => RVal.Int(checked_i64_rem(x, y)?),
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_in(l: RVal, r: RVal) -> bool fails { EvalError } {
+    match r {
+        .List(items) => {
+            for i in 0..items.len() {
+                if rval_strict_equal(items[i], l) { return true }
+            }
+            false
+        }
+        .Map(m) => match l {
+            .Str(key) => m.contains(key),
+            _ => false
+        },
+        .Str(s) => match l {
+            .Str(sub) => s.contains(sub),
+            _ => false
+        },
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_is_type(v: RVal, type_name: str) -> bool {
+    if type_name == "int" { return v is .Int(_) }
+    if type_name == "float" { return v is .Float(_) }
+    if type_name == "number" { return v is .Int(_) | .Float(_) }
+    if type_name == "string" { return v is .Str(_) }
+    if type_name == "bool" { return v is .Bool(_) }
+    if type_name == "list" { return v is .List(_) }
+    if type_name == "map" { return v is .Map(_) }
+    if type_name == "timestamp" { return v is .Timestamp(_) }
+    if type_name == "duration" { return v is .Duration(_) }
+    if type_name == "path" { return v is .Path(_) }
+    if type_name == "bytes" { return v is .Bytes(_) }
+    if type_name == "latlng" { return v is .GeoPoint { .. } }
+    if type_name == "null" { return v is .Null }
+    false
+}
+
+// --- String conversion ---
+
+priv fn rval_to_string(v: RVal) -> str fails { EvalError } {
+    match v {
+        .Str(s) => s.clone(),
+        .Int(n) => {
+            let s: str = ""
+            s.push_i64(n)
+            s
+        }
+        .Float(d) => std.json.encode(d),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Null => "null",
+        .Timestamp(ts) => format_timestamp(ts),
+        .Path(segs) => {
+            let s: str = ""
+            for i in 0..segs.len() {
+                s.push("/")
+                s.push(segs[i])
+            }
+            s
+        }
+        .Duration(ns) => {
+            let s: str = ""
+            s.push_i64(ns)
+            s.push("ns")
+            s
+        }
+        _ => fail .Failed
+    }
+}
+
+// --- Methods ---
+
+priv fn list_contains(items: Vec<RVal>, v: RVal) -> bool {
+    for i in 0..items.len() {
+        if rval_strict_equal(items[i], v) { return true }
+    }
+    false
+}
+
+priv fn list_dedup(items: Vec<RVal>) -> Vec<RVal> {
+    let out: Vec<RVal> = Vec.new<RVal>()
+    for i in 0..items.len() {
+        if !list_contains(out, items[i]) { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn key_set_of(v: RVal) -> Vec<str> fails { EvalError } {
+    match v {
+        .Map(m) => {
+            let out: Vec<str> = Vec.new<str>()
+            m.for_each { k, _val => out.push(k.clone()) }
+            out
+        }
+        .List(items) => {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str(s) => out.push(s.clone()),
+                    _ => fail .Failed
+                }
+            }
+            out
+        }
+        _ => fail .Failed
+    }
+}
+
+priv fn map_diff(m: Map<str, RVal>, other: Map<str, RVal>) -> RVal {
+    let added: Vec<str> = Vec.new<str>()
+    let removed: Vec<str> = Vec.new<str>()
+    let changed: Vec<str> = Vec.new<str>()
+    let unchanged: Vec<str> = Vec.new<str>()
+    m.for_each { k, v => {
+        match other.lookup(k) {
+            .Some(ov) => {
+                if rval_equal(v, ov) {
+                    unchanged.push(k.clone())
+                } else {
+                    changed.push(k.clone())
+                }
+            }
+            .None => removed.push(k.clone())
+        }
+    } }
+    other.for_each { k, _v => {
+        if !m.contains(k) { added.push(k.clone()) }
+    } }
+    RVal.MapDiff { added, removed, changed, unchanged }
+}
+
+priv fn map_method(m: Map<str, RVal>, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if name == "get" {
+        if args.len() != 2 { fail .Failed }
+        let key: str = match args[0] {
+            .Str(s) => s.clone(),
+            _ => fail .Failed
+        }
+        match m.lookup(key) {
+            .Some(v) => return v,
+            .None => return args[1].clone()
+        }
+    }
+    if name == "keys" {
+        if args.len() != 0 { fail .Failed }
+        let out: Vec<RVal> = Vec.new<RVal>()
+        m.for_each { k, _v => out.push(RVal.Str(k.clone())) }
+        return RVal.List(out)
+    }
+    if name == "values" {
+        if args.len() != 0 { fail .Failed }
+        let out: Vec<RVal> = Vec.new<RVal>()
+        m.for_each { _k, v => out.push(v.clone()) }
+        return RVal.List(out)
+    }
+    if name == "size" {
+        if args.len() != 0 { fail .Failed }
+        return RVal.Int(m.len().to_i64())
+    }
+    if name == "diff" {
+        if args.len() != 1 { fail .Failed }
+        let other: Map<str, RVal> = match args[0] {
+            .Map(o) => o.clone(),
+            _ => fail .Failed
+        }
+        return map_diff(m, other)
+    }
+    if name == "hasAll" || name == "hasAny" || name == "hasOnly" {
+        if args.len() != 1 { fail .Failed }
+        let other_keys: Vec<str> = key_set_of(args[0])?
+        if name == "hasAll" {
+            let ok: bool = for i in 0..other_keys.len() {
+                if !m.contains(other_keys[i]) { break false }
+            } else {
+                true
+            }
+            return RVal.Bool(ok)
+        }
+        if name == "hasAny" {
+            let ok: bool = for i in 0..other_keys.len() {
+                if m.contains(other_keys[i]) { break true }
+            } else {
+                false
+            }
+            return RVal.Bool(ok)
+        }
+        let ok: bool = true
+        m.for_each { k, _v => {
+            let found: bool = for i in 0..other_keys.len() {
+                if other_keys[i] == k { break true }
+            } else {
+                false
+            }
+            if !found { ok = false }
+        } }
+        return RVal.Bool(ok)
+    }
+    fail .Failed
+}
+
+priv fn mapdiff_method(added: Vec<str>, removed: Vec<str>, changed: Vec<str>, unchanged: Vec<str>, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if args.len() != 0 { fail .Failed }
+    let out: Vec<RVal> = Vec.new<RVal>()
+    if name == "addedKeys" {
+        for i in 0..added.len() { out.push(RVal.Str(added[i].clone())) }
+        return RVal.List(out)
+    }
+    if name == "removedKeys" {
+        for i in 0..removed.len() { out.push(RVal.Str(removed[i].clone())) }
+        return RVal.List(out)
+    }
+    if name == "changedKeys" {
+        for i in 0..changed.len() { out.push(RVal.Str(changed[i].clone())) }
+        return RVal.List(out)
+    }
+    if name == "unchangedKeys" {
+        for i in 0..unchanged.len() { out.push(RVal.Str(unchanged[i].clone())) }
+        return RVal.List(out)
+    }
+    if name == "affectedKeys" {
+        for i in 0..added.len() { out.push(RVal.Str(added[i].clone())) }
+        for i in 0..removed.len() { out.push(RVal.Str(removed[i].clone())) }
+        for i in 0..changed.len() { out.push(RVal.Str(changed[i].clone())) }
+        return RVal.List(out)
+    }
+    fail .Failed
+}
+
+priv fn list_method(items: Vec<RVal>, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if name == "size" {
+        if args.len() != 0 { fail .Failed }
+        return RVal.Int(items.len().to_i64())
+    }
+    if name == "hasAll" || name == "hasAny" || name == "hasOnly" {
+        if args.len() != 1 { fail .Failed }
+        let other: Vec<RVal> = match args[0] {
+            .List(o) => o.clone(),
+            _ => fail .Failed
+        }
+        if name == "hasAll" {
+            let ok: bool = for i in 0..other.len() {
+                if !list_contains(items, other[i]) { break false }
+            } else {
+                true
+            }
+            return RVal.Bool(ok)
+        }
+        if name == "hasAny" {
+            let ok: bool = for i in 0..other.len() {
+                if list_contains(items, other[i]) { break true }
+            } else {
+                false
+            }
+            return RVal.Bool(ok)
+        }
+        let ok: bool = for i in 0..items.len() {
+            if !list_contains(other, items[i]) { break false }
+        } else {
+            true
+        }
+        return RVal.Bool(ok)
+    }
+    if name == "join" {
+        if args.len() != 1 { fail .Failed }
+        let sep: str = match args[0] {
+            .Str(s) => s.clone(),
+            _ => fail .Failed
+        }
+        let out: str = ""
+        for i in 0..items.len() {
+            if i > 0 { out.push(sep) }
+            let part: str = rval_to_string(items[i])?
+            out.push(part)
+        }
+        return RVal.Str(out)
+    }
+    if name == "concat" || name == "union" {
+        if args.len() != 1 { fail .Failed }
+        let other: Vec<RVal> = match args[0] {
+            .List(o) => o.clone(),
+            _ => fail .Failed
+        }
+        let out: Vec<RVal> = Vec.new<RVal>()
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        for i in 0..other.len() { out.push(other[i].clone()) }
+        if name == "union" { return RVal.List(list_dedup(out)) }
+        return RVal.List(out)
+    }
+    if name == "toSet" {
+        if args.len() != 0 { fail .Failed }
+        let out: Vec<RVal> = Vec.new<RVal>()
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        return RVal.List(list_dedup(out))
+    }
+    if name == "removeAll" || name == "diff" || name == "difference" || name == "intersect" || name == "intersection" {
+        if args.len() != 1 { fail .Failed }
+        let other: Vec<RVal> = match args[0] {
+            .List(o) => o.clone(),
+            _ => fail .Failed
+        }
+        let out: Vec<RVal> = Vec.new<RVal>()
+        if name == "removeAll" || name == "diff" || name == "difference" {
+            for i in 0..items.len() {
+                if !list_contains(other, items[i]) { out.push(items[i].clone()) }
+            }
+        } else {
+            for i in 0..items.len() {
+                if list_contains(other, items[i]) { out.push(items[i].clone()) }
+            }
+        }
+        return RVal.List(out)
+    }
+    if name == "get" {
+        if args.len() != 2 { fail .Failed }
+        let idx: i64 = match args[0] {
+            .Int(n) => n,
+            _ => fail .Failed
+        }
+        if idx >= 0 && idx.to_u64() < items.len() { return items[idx.to_u64()].clone() }
+        return args[1].clone()
+    }
+    fail .Failed
+}
+
+priv fn str_method(s: str, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if name == "size" {
+        if args.len() != 0 { fail .Failed }
+        let count: u64 = 0
+        for i in 0..s.len() {
+            let b: u8 = s.byte(i)
+            if (b & 192) != 128 { count += 1 }
+        }
+        return RVal.Int(count.to_i64())
+    }
+    if name == "lower" {
+        if args.len() != 0 { fail .Failed }
+        return RVal.Str(std.text.lower(s))
+    }
+    if name == "upper" {
+        if args.len() != 0 { fail .Failed }
+        return RVal.Str(std.text.upper(s))
+    }
+    if name == "trim" {
+        if args.len() != 0 { fail .Failed }
+        return RVal.Str(s.trim())
+    }
+    if name == "matches" {
+        if args.len() != 1 { fail .Failed }
+        let pat: str = match args[0] {
+            .Str(p) => p.clone(),
+            _ => fail .Failed
+        }
+        return RVal.Bool(rules_regex_full(pat, s)?)
+    }
+    if name == "split" {
+        if args.len() != 1 { fail .Failed }
+        let pat: str = match args[0] {
+            .Str(p) => p.clone(),
+            _ => fail .Failed
+        }
+        let parts: Vec<str> = rules_regex_split(pat, s)?
+        let out: Vec<RVal> = Vec.new<RVal>()
+        for i in 0..parts.len() { out.push(RVal.Str(parts[i].clone())) }
+        return RVal.List(out)
+    }
+    if name == "replace" {
+        if args.len() != 2 { fail .Failed }
+        let pat: str = match args[0] {
+            .Str(p) => p.clone(),
+            _ => fail .Failed
+        }
+        let sub: str = match args[1] {
+            .Str(p) => p.clone(),
+            _ => fail .Failed
+        }
+        return RVal.Str(rules_regex_replace(pat, s, sub)?)
+    }
+    if name == "toUtf8" {
+        if args.len() != 0 { fail .Failed }
+        return RVal.Bytes(std.bytes.of_str(s))
+    }
+    fail .Failed
+}
+
+priv fn rules_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn rules_civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z: i64 = z_in + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    let y: i64 = y0 + (if m <= 2 { 1 } else { 0 })
+    (y, m, d)
+}
+
+priv fn rules_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y_in - (if m <= 2 { 1 } else { 0 })
+    let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe: i64 = y - era * 400
+    let doy: i64 = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn timestamp_method(ts: Timestamp, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if args.len() != 0 { fail .Failed }
+    let days: i64 = rules_floor_div(ts.seconds, 86400)
+    let rem: i64 = ts.seconds - days * 86400
+    if name == "year" {
+        let (y, _m, _d) = rules_civil_from_days(days)
+        return RVal.Int(y)
+    }
+    if name == "month" {
+        let (_y, m, _d) = rules_civil_from_days(days)
+        return RVal.Int(m)
+    }
+    if name == "day" {
+        let (_y, _m, d) = rules_civil_from_days(days)
+        return RVal.Int(d)
+    }
+    if name == "hours" { return RVal.Int(rem / 3600) }
+    if name == "minutes" { return RVal.Int((rem % 3600) / 60) }
+    if name == "seconds" { return RVal.Int(rem % 60) }
+    if name == "nanos" { return RVal.Int(ts.nanos.to_i64()) }
+    if name == "date" { return RVal.Timestamp(Timestamp { seconds: days * 86400, nanos: 0 }) }
+    if name == "toMillis" {
+        let ms: i64 = checked_i64_add(checked_i64_mul(ts.seconds, 1000)?, (ts.nanos / 1000000).to_i64())?
+        return RVal.Int(ms)
+    }
+    if name == "dayOfWeek" {
+        let dow: i64 = (days + 4) % 7
+        let norm: i64 = if dow < 0 { dow + 7 } else { dow }
+        return RVal.Int(norm)
+    }
+    fail .Failed
+}
+
+priv fn duration_method(ns: i64, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if args.len() != 0 { fail .Failed }
+    if name == "seconds" { return RVal.Int(ns / 1000000000) }
+    if name == "nanos" { return RVal.Int(ns % 1000000000) }
+    fail .Failed
+}
+
+priv fn int_method(n: i64, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if args.len() != 0 { fail .Failed }
+    if name == "abs" {
+        if n < 0 { return RVal.Int(checked_i64_neg(n)?) }
+        return RVal.Int(n)
+    }
+    if name == "ceil" || name == "floor" || name == "round" { return RVal.Int(n) }
+    if name == "isInfinite" || name == "isNaN" { return RVal.Bool(false) }
+    fail .Failed
+}
+
+priv fn float_method(d: f64, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if args.len() != 0 { fail .Failed }
+    if name == "abs" { return RVal.Float(d.abs()) }
+    if name == "ceil" { return RVal.Float(d.ceil()) }
+    if name == "floor" { return RVal.Float(d.floor()) }
+    if name == "round" { return RVal.Float(d.round()) }
+    if name == "isInfinite" { return RVal.Bool(d.is_infinite()) }
+    if name == "isNaN" { return RVal.Bool(d.is_nan()) }
+    fail .Failed
+}
+
+priv fn bytes_method(b: Vec<u8>, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if args.len() != 0 { fail .Failed }
+    if name == "size" { return RVal.Int(b.len().to_i64()) }
+    if name == "toBase64" { return RVal.Str(std.enc.base64_str(b, .Standard)) }
+    if name == "toHex" { return RVal.Str(std.enc.hex_str(b)) }
+    fail .Failed
+}
+
+priv fn rval_method(recv: RVal, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    match recv {
+        .Map(m) => map_method(m, name, args)?,
+        .List(items) => list_method(items, name, args)?,
+        .Str(s) => str_method(s, name, args)?,
+        .Timestamp(ts) => timestamp_method(ts, name, args)?,
+        .Duration(ns) => duration_method(ns, name, args)?,
+        .Int(n) => int_method(n, name, args)?,
+        .Float(d) => float_method(d, name, args)?,
+        .Bytes(b) => bytes_method(b, name, args)?,
+        .MapDiff { added, removed, changed, unchanged } => mapdiff_method(added, removed, changed, unchanged, name, args)?,
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_member(obj: RVal, name: str) -> RVal fails { EvalError } {
+    match obj {
+        .Map(m) => match m.lookup(name) {
+            .Some(v) => v,
+            .None => fail .Failed
+        },
+        .Timestamp(ts) => {
+            if name == "seconds" { return RVal.Int(ts.seconds) }
+            if name == "nanos" { return RVal.Int(ts.nanos.to_i64()) }
+            fail .Failed
+        }
+        .Duration(ns) => {
+            if name == "seconds" { return RVal.Int(ns / 1000000000) }
+            if name == "nanos" { return RVal.Int(ns % 1000000000) }
+            fail .Failed
+        }
+        .GeoPoint { latitude, longitude } => {
+            if name == "latitude" { return RVal.Float(latitude) }
+            if name == "longitude" { return RVal.Float(longitude) }
+            fail .Failed
+        }
+        _ => fail .Failed
+    }
+}
+
+priv fn rval_index(obj: RVal, idx: RVal) -> RVal fails { EvalError } {
+    match (obj, idx) {
+        (.Map(m), .Str(key)) => match m.lookup(key) {
+            .Some(v) => v,
+            .None => fail .Failed
+        },
+        (.List(items), .Int(n)) => {
+            if n < 0 || n.to_u64() >= items.len() { fail .Failed }
+            items[n.to_u64()].clone()
+        }
+        _ => fail .Failed
+    }
+}
+
+// --- Built-in functions ---
+
+priv fn arg_int(args: Vec<RVal>, i: u64) -> i64 fails { EvalError } {
+    if i >= args.len() { fail .Failed }
+    match args[i] {
+        .Int(n) => n,
+        _ => fail .Failed
+    }
+}
+
+priv fn arg_num(args: Vec<RVal>, i: u64) -> f64 fails { EvalError } {
+    if i >= args.len() { fail .Failed }
+    match args[i] {
+        .Int(n) => n.to_f64(),
+        .Float(d) => d,
+        _ => fail .Failed
+    }
+}
+
+priv fn arg_str(args: Vec<RVal>, i: u64) -> str fails { EvalError } {
+    if i >= args.len() { fail .Failed }
+    match args[i] {
+        .Str(s) => s.clone(),
+        _ => fail .Failed
+    }
+}
+
+priv fn make_timestamp_date(y: i64, m: i64, d: i64) -> Timestamp fails { EvalError } {
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { fail .Failed }
+    let days: i64 = rules_days_from_civil(y, m, d)
+    let (cy, cm, cd) = rules_civil_from_days(days)
+    if cy != y || cm != m || cd != d { fail .Failed }
+    let seconds: i64 = checked_i64_mul(days, 86400)?
+    Timestamp { seconds, nanos: 0 }
+}
+
+priv fn make_timestamp_ms(ms: i64) -> Timestamp fails { EvalError } {
+    let secs: i64 = ms / 1000
+    let rem: i64 = ms % 1000
+    let seconds: i64 = if rem < 0 { checked_i64_sub(secs, 1)? } else { secs }
+    let nanos: i64 = if rem < 0 { rem + 1000 } else { rem }
+    Timestamp { seconds, nanos: (nanos * 1000000).to_u32() }
+}
+
+priv fn duration_unit_nanos(unit: str) -> i64 fails { EvalError } {
+    if unit == "w" { return 604800000000000 }
+    if unit == "d" { return 86400000000000 }
+    if unit == "h" { return 3600000000000 }
+    if unit == "m" { return 60000000000 }
+    if unit == "s" { return 1000000000 }
+    if unit == "ms" { return 1000000 }
+    if unit == "ns" { return 1 }
+    fail .Failed
+}
+
+priv fn call_namespace(ns: str, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
+    if ns == "timestamp" {
+        if name == "date" {
+            if args.len() != 3 { fail .Failed }
+            return RVal.Timestamp(make_timestamp_date(arg_int(args, 0)?, arg_int(args, 1)?, arg_int(args, 2)?)?)
+        }
+        if name == "value" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Timestamp(make_timestamp_ms(arg_int(args, 0)?)?)
+        }
+        fail .Failed
+    }
+    if ns == "duration" {
+        if name == "value" {
+            if args.len() != 2 { fail .Failed }
+            let ms: i64 = arg_int(args, 0)?
+            let unit: str = arg_str(args, 1)?
+            let factor: i64 = duration_unit_nanos(unit)?
+            return RVal.Duration(checked_i64_mul(ms, factor)?)
+        }
+        if name == "time" {
+            if args.len() != 4 { fail .Failed }
+            let h: i64 = checked_i64_mul(arg_int(args, 0)?, 3600000000000)?
+            let m: i64 = checked_i64_mul(arg_int(args, 1)?, 60000000000)?
+            let s: i64 = checked_i64_mul(arg_int(args, 2)?, 1000000000)?
+            let nsec: i64 = arg_int(args, 3)?
+            return RVal.Duration(checked_i64_add(checked_i64_add(h, m)?, checked_i64_add(s, nsec)?)?)
+        }
+        fail .Failed
+    }
+    if ns == "math" {
+        if name == "ceil" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Float(arg_num(args, 0)?.ceil())
+        }
+        if name == "floor" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Float(arg_num(args, 0)?.floor())
+        }
+        if name == "round" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Float(arg_num(args, 0)?.round())
+        }
+        if name == "abs" {
+            if args.len() != 1 { fail .Failed }
+            match args[0] {
+                .Int(n) => {
+                    if n < 0 { return RVal.Int(checked_i64_neg(n)?) }
+                    return RVal.Int(n)
+                }
+                .Float(d) => return RVal.Float(d.abs()),
+                _ => fail .Failed
+            }
+        }
+        if name == "isInfinite" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Bool(arg_num(args, 0)?.is_infinite())
+        }
+        if name == "isNaN" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Bool(arg_num(args, 0)?.is_nan())
+        }
+        if name == "pow" {
+            if args.len() != 2 { fail .Failed }
+            return RVal.Float(std.f64.pow(arg_num(args, 0)?, arg_num(args, 1)?))
+        }
+        if name == "sqrt" {
+            if args.len() != 1 { fail .Failed }
+            return RVal.Float(arg_num(args, 0)?.sqrt())
+        }
+        fail .Failed
+    }
+    if ns == "latlng" {
+        if name == "value" {
+            if args.len() != 2 { fail .Failed }
+            return RVal.GeoPoint { latitude: arg_num(args, 0)?, longitude: arg_num(args, 1)? }
+        }
+        fail .Failed
+    }
+    fail .Failed
+}
+
+priv fn lookup_doc_fields(store: Store, snap: Snapshot, doc_path: str) -> Option<Map<str, Value>> {
+    match Snapshot.get(snap, store, doc_path) {
+        .Some(doc) => .Some(doc.fields.clone()),
+        .None => .None
+    }
+}
+
+priv fn firestore_resource_map(fields: Map<str, Value>, full: Vec<str>) -> Map<str, RVal> {
+    let m: Map<str, RVal> = Map.new<str, RVal>()
+    m.insert("data", RVal.Map(fields_to_rval_map(fields)))
+    let id: str = if full.len() > 0 { full[full.len() - 1].clone() } else { "" }
+    m.insert("id", RVal.Str(id))
+    m.insert("__name__", RVal.Path(full.clone()))
+    m
+}
+
+priv fn eval_get_like(name: str, args: Vec<RVal>, req: RulesRequest, store: Store, after: bool) -> RVal fails { EvalError } {
+    if args.len() != 1 { fail .Failed }
+    let path: Vec<str> = match args[0] {
+        .Path(segs) => segs.clone(),
+        _ => fail .Failed
+    }
+    let want_exists: bool = name == "exists" || name == "existsAfter"
+    if req.service == "storage" {
+        if want_exists { return RVal.Bool(false) }
+        return RVal.Null
+    }
+    if path.len() < 4 || path[0] != "databases" || path[2] != "documents" { fail .Failed }
+    if path[1] != req.database { fail .Failed }
+    let doc_path: str = ""
+    for i in 3..path.len() {
+        if i > 3 { doc_path.push("/") }
+        doc_path.push(path[i])
+    }
+    if !valid_document_path(doc_path) { fail .Failed }
+    let snap: Snapshot = store.snapshot()
+    let fields: Option<Map<str, Value>> = if after {
+        match req.pending.lookup(doc_path) {
+            .Some(p) => p.clone(),
+            .None => lookup_doc_fields(store, snap, doc_path)
+        }
+    } else {
+        lookup_doc_fields(store, snap, doc_path)
+    }
+    if want_exists {
+        return RVal.Bool(fields is .Some(_))
+    }
+    match fields {
+        .Some(f) => {
+            let full: Vec<str> = Vec.new<str>()
+            full.push("databases")
+            full.push(req.database.clone())
+            full.push("documents")
+            for i in 3..path.len() { full.push(path[i].clone()) }
+            RVal.Map(firestore_resource_map(f, full))
+        }
+        .None => RVal.Null
+    }
+}
+
+priv fn call_global(name: str, args: Vec<RVal>, req: RulesRequest, store: Store) -> RVal fails { EvalError } {
+    if name == "get" { return eval_get_like("get", args, req, store, false)? }
+    if name == "exists" { return eval_get_like("exists", args, req, store, false)? }
+    if name == "getAfter" { return eval_get_like("getAfter", args, req, store, true)? }
+    if name == "existsAfter" { return eval_get_like("existsAfter", args, req, store, true)? }
+    if name == "debug" {
+        if args.len() != 1 { fail .Failed }
+        return args[0].clone()
+    }
+    if name == "int" {
+        if args.len() != 1 { fail .Failed }
+        match args[0] {
+            .Int(n) => return RVal.Int(n),
+            .Float(d) => return RVal.Int(d.trunc().to_i64()),
+            .Str(s) => {
+                let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+                match parsed {
+                    .Some(n) => return RVal.Int(n),
+                    .None => fail .Failed
+                }
+            }
+            .Bool(b) => return RVal.Int(if b { 1 } else { 0 }),
+            _ => fail .Failed
+        }
+    }
+    if name == "float" {
+        if args.len() != 1 { fail .Failed }
+        match args[0] {
+            .Float(d) => return RVal.Float(d),
+            .Int(n) => return RVal.Float(n.to_f64()),
+            .Str(s) => {
+                let parsed: Option<f64> = try std.num.parse_f64(s.trim())
+                match parsed {
+                    .Some(d) => return RVal.Float(d),
+                    .None => fail .Failed
+                }
+            }
+            _ => fail .Failed
+        }
+    }
+    if name == "string" {
+        if args.len() != 1 { fail .Failed }
+        return RVal.Str(rval_to_string(args[0])?)
+    }
+    if name == "bool" {
+        if args.len() != 1 { fail .Failed }
+        match args[0] {
+            .Bool(b) => return RVal.Bool(b),
+            .Str(s) => {
+                if s == "true" { return RVal.Bool(true) }
+                if s == "false" { return RVal.Bool(false) }
+                fail .Failed
+            }
+            .Int(n) => return RVal.Bool(n != 0),
+            .Float(d) => return RVal.Bool(d != 0.0),
+            _ => fail .Failed
+        }
+    }
+    if name == "path" {
+        if args.len() != 1 { fail .Failed }
+        match args[0] {
+            .Path(segs) => return RVal.Path(segs.clone()),
+            .Str(s) => {
+                let out: Vec<str> = Vec.new<str>()
+                let parts: Vec<str> = s.split("/")
+                for i in 0..parts.len() {
+                    if parts[i].len() > 0 { out.push(parts[i].clone()) }
+                }
+                return RVal.Path(out)
+            }
+            _ => fail .Failed
+        }
+    }
+    fail .Failed
+}
+
+// --- Expression evaluation ---
+
+priv fn eval_path(segs: Vec<PathSeg>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..segs.len() {
+        match segs[i] {
+            .Literal(s) => out.push(s.clone()),
+            .Expr(inner) => {
+                let v: RVal = eval_expr(inner.view(), req, store, funcs, func_map, mut env, depth)?
+                match v {
+                    .Str(s) => {
+                        let parts: Vec<str> = s.split("/")
+                        for j in 0..parts.len() {
+                            if parts[j].len() > 0 { out.push(parts[j].clone()) }
+                        }
+                    }
+                    .Path(ps) => {
+                        for j in 0..ps.len() { out.push(ps[j].clone()) }
+                    }
+                    _ => fail .Failed
+                }
+            }
+        }
+    }
+    RVal.Path(out)
+}
+
+priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
+    if op == .And {
+        let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
+        match l {
+            .Bool(b) => {
+                if !b { return RVal.Bool(false) }
+                let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                match r {
+                    .Bool(rb) => return RVal.Bool(rb),
+                    _ => fail .Failed
+                }
+            }
+            _ => fail .Failed
+        }
+    }
+    if op == .Or {
+        let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
+        match l {
+            .Bool(b) => {
+                if b { return RVal.Bool(true) }
+                let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                match r {
+                    .Bool(rb) => return RVal.Bool(rb),
+                    _ => fail .Failed
+                }
+            }
+            _ => fail .Failed
+        }
+    }
+    let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
+    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+    match op {
+        .Eq => RVal.Bool(rval_equal(l, r)),
+        .Ne => RVal.Bool(!rval_equal(l, r)),
+        .Lt => RVal.Bool(rval_compare(l, r)? == .Less),
+        .Le => RVal.Bool(rval_compare(l, r)? != .Greater),
+        .Gt => RVal.Bool(rval_compare(l, r)? == .Greater),
+        .Ge => RVal.Bool(rval_compare(l, r)? != .Less),
+        .In => RVal.Bool(rval_in(l, r)?),
+        .Add => rval_add(l, r)?,
+        .Sub => rval_sub(l, r)?,
+        .Mul => rval_mul(l, r)?,
+        .Div => rval_div(l, r)?,
+        .Mod => rval_mod(l, r)?,
+        .And => RVal.Bool(false),
+        .Or => RVal.Bool(false)
+    }
+}
+
+priv fn call_user_function(f: FuncDef, args: Vec<RVal>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
+    if depth >= MAX_FUNC_DEPTH { fail .Failed }
+    if args.len() != f.params.len() { fail .Failed }
+    let saved: Vec<(str, Option<RVal>)> = Vec.new<(str, Option<RVal>)>()
+    for i in 0..f.params.len() {
+        let pname: str = f.params[i].clone()
+        let old: Option<RVal> = env.lookup(pname)
+        saved.push((pname.clone(), old))
+        env.insert(pname, args[i].clone())
+    }
+    for i in 0..f.lets.len() {
+        let v: RVal = eval_expr(f.lets[i].value, req, store, funcs, func_map, mut env, depth + 1)?
+        let lname: str = f.lets[i].name.clone()
+        let old: Option<RVal> = env.lookup(lname)
+        saved.push((lname.clone(), old))
+        env.insert(lname, v)
+    }
+    let result: RVal = eval_expr(f.result, req, store, funcs, func_map, mut env, depth + 1)?
+    let i: u64 = saved.len()
+    while i > 0 {
+        i -= 1
+        let name: str = saved[i].0.clone()
+        let old: Option<RVal> = saved[i].1.clone()
+        match old {
+            .Some(v) => { env.insert(name, v) },
+            .None => { let _ = env.remove(name) }
+        }
+    }
+    result
+}
+
+priv fn eval_call(callee: Expr, args: Vec<Expr>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
+    let argv: Vec<RVal> = Vec.new<RVal>()
+    for i in 0..args.len() {
+        argv.push(eval_expr(args[i], req, store, funcs, func_map, mut env, depth)?)
+    }
+    match callee {
+        .Ident(name) => {
+            match func_map.lookup(name) {
+                .Some(idx) => return call_user_function(funcs[idx], argv, req, store, funcs, func_map, mut env, depth)?,
+                .None => {}
+            }
+            return call_global(name, argv, req, store)?
+        }
+        .Member { object, name } => {
+            match object.view() {
+                .Ident(ns) => {
+                    if ns == "timestamp" || ns == "duration" || ns == "math" || ns == "latlng" {
+                        return call_namespace(ns, name, argv)?
+                    }
+                }
+                _ => {}
+            }
+            let recv: RVal = eval_expr(object.view(), req, store, funcs, func_map, mut env, depth)?
+            return rval_method(recv, name, argv)?
+        }
+        _ => fail .Failed
+    }
+}
+
+priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
+    match e {
+        .Null => RVal.Null,
+        .Bool(b) => RVal.Bool(b),
+        .Int(n) => RVal.Int(n),
+        .Float(d) => RVal.Float(d),
+        .Str(s) => RVal.Str(s.clone()),
+        .List(items) => {
+            let out: Vec<RVal> = Vec.new<RVal>()
+            for i in 0..items.len() {
+                out.push(eval_expr(items[i], req, store, funcs, func_map, mut env, depth)?)
+            }
+            RVal.List(out)
+        }
+        .Map(entries) => {
+            let out: Map<str, RVal> = Map.new<str, RVal>()
+            for i in 0..entries.len() {
+                let v: RVal = eval_expr(entries[i].value, req, store, funcs, func_map, mut env, depth)?
+                out.insert(entries[i].key.clone(), v)
+            }
+            RVal.Map(out)
+        }
+        .Ident(name) => match env.lookup(name) {
+            .Some(v) => v,
+            .None => fail .Failed
+        },
+        .Member { object, name } => {
+            let obj: RVal = eval_expr(object.view(), req, store, funcs, func_map, mut env, depth)?
+            rval_member(obj, name)?
+        }
+        .Index { object, index } => {
+            let obj: RVal = eval_expr(object.view(), req, store, funcs, func_map, mut env, depth)?
+            let idx: RVal = eval_expr(index.view(), req, store, funcs, func_map, mut env, depth)?
+            rval_index(obj, idx)?
+        }
+        .Call { callee, args } => eval_call(callee.view(), args, req, store, funcs, func_map, mut env, depth)?,
+        .Unary { op, expr } => {
+            let v: RVal = eval_expr(expr.view(), req, store, funcs, func_map, mut env, depth)?
+            match op {
+                .Not => match v {
+                    .Bool(b) => RVal.Bool(!b),
+                    _ => fail .Failed
+                },
+                .Neg => match v {
+                    .Int(n) => RVal.Int(checked_i64_neg(n)?),
+                    .Float(d) => RVal.Float(-d),
+                    .Duration(ns) => RVal.Duration(checked_i64_neg(ns)?),
+                    _ => fail .Failed
+                }
+            }
+        }
+        .Binary { op, left, right } => eval_binary(op, left.view(), right.view(), req, store, funcs, func_map, mut env, depth)?,
+        .Ternary { cond, then_expr, else_expr } => {
+            let c: RVal = eval_expr(cond.view(), req, store, funcs, func_map, mut env, depth)?
+            match c {
+                .Bool(b) => if b {
+                    eval_expr(then_expr.view(), req, store, funcs, func_map, mut env, depth)?
+                } else {
+                    eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?
+                },
+                _ => fail .Failed
+            }
+        }
+        .Is { expr, type_name } => {
+            let v: RVal = eval_expr(expr.view(), req, store, funcs, func_map, mut env, depth)?
+            RVal.Bool(rval_is_type(v, type_name))
+        }
+        .Path(segs) => eval_path(segs, req, store, funcs, func_map, mut env, depth)?
+    }
+}
+
+// --- Request environment and match traversal ---
+
+priv fn full_request_segments(req: RulesRequest) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if req.service == "storage" {
+        out.push("b")
+        out.push(req.bucket.clone())
+        out.push("o")
+    } else {
+        out.push("databases")
+        out.push(req.database.clone())
+        out.push("documents")
+    }
+    let parts: Vec<str> = req.path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].len() > 0 { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+priv fn resource_rval(req: RulesRequest, opt_fields: Option<Map<str, Value>>, full_segs: Vec<str>) -> RVal {
+    match opt_fields {
+        .Some(fields) => {
+            if req.service == "storage" {
+                RVal.Map(fields_to_rval_map(fields))
+            } else {
+                RVal.Map(firestore_resource_map(fields, full_segs))
+            }
+        }
+        .None => RVal.Null
+    }
+}
+
+priv fn base_env(req: RulesRequest, snap: Snapshot) -> Map<str, RVal> {
+    let env: Map<str, RVal> = Map.new<str, RVal>()
+    let full_segs: Vec<str> = full_request_segments(req)
+    let request: Map<str, RVal> = Map.new<str, RVal>()
+    let auth: RVal = match req.auth {
+        .Some(claims) => {
+            let token: Map<str, RVal> = Map.new<str, RVal>()
+            claims.for_each { k, v => token.insert(k.clone(), value_to_rval(v)) }
+            let uid: RVal = match claims.lookup("user_id") {
+                .Some(.String(s)) => RVal.Str(s.clone()),
+                .Some(.Integer(n)) => {
+                    let s: str = ""
+                    s.push_i64(n)
+                    RVal.Str(s)
+                }
+                _ => match claims.lookup("sub") {
+                    .Some(.String(s)) => RVal.Str(s.clone()),
+                    _ => RVal.Null
+                }
+            }
+            let m: Map<str, RVal> = Map.new<str, RVal>()
+            m.insert("uid", uid)
+            m.insert("token", RVal.Map(token))
+            RVal.Map(m)
+        }
+        .None => RVal.Null
+    }
+    request.insert("auth", auth)
+    request.insert("method", RVal.Str(req.method.clone()))
+    request.insert("time", RVal.Timestamp(req.now))
+    request.insert("path", RVal.Path(full_segs.clone()))
+    request.insert("resource", resource_rval(req, req.request_resource, full_segs))
+    let query: Map<str, RVal> = Map.new<str, RVal>()
+    query.insert("limit", match req.query_limit {
+        .Some(n) => RVal.Int(n.to_i64()),
+        .None => RVal.Null
+    })
+    query.insert("offset", match req.query_offset {
+        .Some(n) => RVal.Int(n.to_i64()),
+        .None => RVal.Null
+    })
+    let order: Vec<RVal> = Vec.new<RVal>()
+    for i in 0..req.query_order_by.len() { order.push(RVal.Str(req.query_order_by[i].clone())) }
+    query.insert("orderBy", RVal.List(order))
+    request.insert("query", RVal.Map(query))
+    env.insert("request", RVal.Map(request))
+    env.insert("resource", resource_rval(req, req.resource, full_segs))
+    env.insert("database", RVal.Str(req.database.clone()))
+    env.insert("bucket", RVal.Str(req.bucket.clone()))
+    env
+}
+
+priv fn allow_matches_method(methods: Vec<str>, method: str) -> bool {
+    for i in 0..methods.len() {
+        let m: str = methods[i]
+        if m == method { return true }
+        if m == "read" && (method == "get" || method == "list") { return true }
+        if m == "write" && (method == "create" || method == "update" || method == "delete") { return true }
+    }
+    false
+}
+
+priv fn match_prefix(segs: Vec<MatchSeg>, at: u64, req_segs: Vec<str>, rat: u64, list_mode: bool, mut binds: Vec<(str, RVal)>) -> Option<u64> {
+    if at >= segs.len() { return .Some(rat) }
+    match segs[at] {
+        .Literal(s) => {
+            if rat < req_segs.len() && req_segs[rat] == s {
+                return match_prefix(segs, at + 1, req_segs, rat + 1, list_mode, mut binds)
+            }
+            .None
+        }
+        .Wildcard(name) => {
+            // A list request names a collection, so a trailing wildcard in the
+            // match pattern is left unbound (referencing it is an error).
+            if rat >= req_segs.len() {
+                if list_mode { return match_prefix(segs, at + 1, req_segs, rat, list_mode, mut binds) }
+                return .None
+            }
+            binds.push((name.clone(), RVal.Str(req_segs[rat].clone())))
+            match match_prefix(segs, at + 1, req_segs, rat + 1, list_mode, mut binds) {
+                .Some(r) => .Some(r),
+                .None => {
+                    let _ = binds.try_pop()
+                    .None
+                }
+            }
+        }
+        .MultiWildcard(name) => {
+            let take: u64 = req_segs.len() - rat
+            loop {
+                let tail: Vec<str> = Vec.new<str>()
+                for i in rat..rat + take { tail.push(req_segs[i].clone()) }
+                binds.push((name.clone(), RVal.Path(tail)))
+                match match_prefix(segs, at + 1, req_segs, rat + take, list_mode, mut binds) {
+                    .Some(r) => return .Some(r),
+                    .None => { let _ = binds.try_pop() }
+                }
+                if take == 0 { break }
+                take -= 1
+            }
+            .None
+        }
+    }
+}
+
+priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> bool {
+    let req_segs: Vec<str> = full_request_segments(req)
+    let full_path: Vec<MatchSeg> = Vec.new<MatchSeg>()
+    for i in 0..prefix.len() { full_path.push(prefix[i].clone()) }
+    for i in 0..m.path.len() { full_path.push(m.path[i].clone()) }
+    let binds: Vec<(str, RVal)> = Vec.new<(str, RVal)>()
+    let matched: Option<u64> = match_prefix(full_path, 0, req_segs, 0, req.method == "list", mut binds)
+    let end_at: u64 = match matched {
+        .Some(r) => r,
+        .None => return false
+    }
+    let exact: bool = end_at == req_segs.len()
+    let saved: Vec<(str, Option<RVal>)> = Vec.new<(str, Option<RVal>)>()
+    for i in 0..binds.len() {
+        let name: str = binds[i].0.clone()
+        let old: Option<RVal> = env.lookup(name)
+        saved.push((name.clone(), old))
+        env.insert(name, binds[i].1.clone())
+    }
+    let local_funcs: Map<str, u64> = func_map.clone()
+    for i in 0..m.items.len() {
+        match m.items[i] {
+            .Function(idx) => {
+                let fname: str = funcs[idx].name.clone()
+                local_funcs.insert(fname, idx)
+            }
+            _ => {}
+        }
+    }
+    let let_failed: bool = false
+    for i in 0..m.items.len() {
+        match m.items[i] {
+            .Let(l) => {
+                let v: RVal = try { eval_expr(l.value, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => { let_failed = true; RVal.Null } }
+                if let_failed { break }
+                let lname: str = l.name.clone()
+                let old: Option<RVal> = env.lookup(lname)
+                saved.push((lname.clone(), old))
+                env.insert(lname, v)
+            }
+            _ => {}
+        }
+    }
+    let result: bool = false
+    if !let_failed {
+        if exact {
+        for i in 0..m.items.len() {
+            match m.items[i] {
+                .Allow(a) => {
+                    if allow_matches_method(a.methods, req.method) {
+                        let ok: bool = match a.condition {
+                            .None => true,
+                            .Some(cond) => {
+                                let v: RVal = try { eval_expr(cond, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => RVal.Null }
+                                match v {
+                                    .Bool(b) => b,
+                                    _ => false
+                                }
+                            }
+                        }
+                        if ok {
+                            result = true
+                            break
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        }
+        if !result {
+            for i in 0..m.items.len() {
+                match m.items[i] {
+                    .Match(child) => {
+                        if eval_match(child, full_path, req, store, funcs, local_funcs, mut env, depth) {
+                            result = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let i: u64 = saved.len()
+    while i > 0 {
+        i -= 1
+        let name: str = saved[i].0.clone()
+        let old: Option<RVal> = saved[i].1.clone()
+        match old {
+            .Some(v) => { env.insert(name, v) },
+            .None => { let _ = env.remove(name) }
+        }
+    }
+    result
+}
+
+priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store) -> bool {
+    let allowed: bool = false
+    for s in 0..file.services.len() {
+        let svc: view ServiceDef = file.services[s]
+        if svc.kind != req.service { continue }
+        let snap: Snapshot = store.snapshot()
+        let env: Map<str, RVal> = base_env(req, snap)
+        let func_map: Map<str, u64> = Map.new<str, u64>()
+        for i in 0..svc.functions.len() {
+            let idx: u64 = svc.functions[i]
+            let fname: str = file.funcs[idx].name.clone()
+            func_map.insert(fname, idx)
+        }
+        let let_failed: bool = false
+        for i in 0..svc.lets.len() {
+            let v: RVal = try { eval_expr(svc.lets[i].value, req, store, file.funcs, func_map, mut env, 0)? } catch { EvalError.Failed => { let_failed = true; RVal.Null } }
+            if let_failed { break }
+            env.insert(svc.lets[i].name.clone(), v)
+        }
+        if let_failed { continue }
+        let root_prefix: Vec<MatchSeg> = Vec.new<MatchSeg>()
+        for i in 0..svc.matches.len() {
+            if eval_match(svc.matches[i], root_prefix, req, store, file.funcs, func_map, mut env, 0) {
+                allowed = true
+                break
+            }
+        }
+        if allowed { break }
+    }
+    allowed
+}
+
+/// Evaluates the ruleset for one request. `store` is used for
+/// get()/exists()/getAfter(). Never fails: evaluation errors deny.
+pub fn rules_evaluate(r: Ruleset, req: RulesRequest, store: Store) -> RulesDecision {
+    if r.empty { return .Allow }
+    let ok: bool = eval_ruleset(r.file, req, store)
+    if ok { .Allow } else { .Deny }
+}
