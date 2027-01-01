@@ -903,3 +903,54 @@ service cloud.firestore {
     }
 }
 
+
+test "storage rules can query firestore with default database paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /fixtures/{id} {
+      allow read, write: if false;
+    }
+  }
+}
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /example {
+      allow get: if firestore.exists(/databases/(default)/documents/fixtures/marker);
+    }
+    match /active {
+      allow get: if firestore.get(/databases/(default)/documents/fixtures/marker).data.active == true;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        let root: str = emu_root()
+        // Owner creates the objects.
+        let (st0, _) = emu_call_auth(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=example&uploadType=media", "hi", "owner")
+        assert st0 == 200
+        let (st1, _) = emu_call_auth(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=active&uploadType=media", "hi", "owner")
+        assert st1 == 200
+        // Marker absent -> 403.
+        let (st2, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/example?alt=media", "")
+        assert st2 == 403
+        let (st3, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/active?alt=media", "")
+        assert st3 == 403
+        // Owner sets the marker -> 200.
+        let (st4, _) = emu_call_auth(mut state, "POST", "${root}/documents/fixtures?documentId=marker", "{\"fields\":{\"active\":{\"booleanValue\":true}}}", "owner")
+        assert st4 == 200
+        let (st5, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/example?alt=media", "")
+        assert st5 == 200
+        let (st6, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/active?alt=media", "")
+        assert st6 == 200
+        // Owner deletes the marker -> 403 again.
+        let (st7, _) = emu_call_auth(mut state, "DELETE", "${root}/documents/fixtures/marker", "", "owner")
+        assert st7 == 200
+        let (st8, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/example?alt=media", "")
+        assert st8 == 403
+        let (st9, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o/active?alt=media", "")
+        assert st9 == 403
+    }
+}

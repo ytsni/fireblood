@@ -316,6 +316,11 @@ priv fn parse_match_path(mut p: Parser) -> Vec<MatchSeg> fails { RulesError } {
                 p.expect_punct("}")?
                 segs.push(MatchSeg.Wildcard(name))
             }
+        } else if p.check_punct("(") {
+            let _ = p.advance()
+            let name: str = p.expect_ident()?
+            p.expect_punct(")")?
+            segs.push(MatchSeg.Literal("(${name})"))
         } else if p.peek().kind == .Ident {
             let name: str = p.expect_ident()?
             let seg: str = name
@@ -736,6 +741,13 @@ priv fn parse_path_literal(mut p: Parser) -> Expr fails { RulesError } {
             let e: Expr = parse_expr(mut p)?
             p.expect_punct(")")?
             segs.push(PathSeg.Expr(Box.new(e)))
+        } else if p.check_punct("(") {
+            // A parenthesized literal segment such as the default database
+            // name in `/databases/(default)/documents/...`.
+            let _ = p.advance()
+            let name: str = p.expect_ident()?
+            p.expect_punct(")")?
+            segs.push(PathSeg.Literal("(${name})"))
         } else if p.peek().kind == .Ident {
             let name: str = p.expect_ident()?
             let seg: str = name
@@ -1787,16 +1799,23 @@ priv fn firestore_resource_map(fields: Map<str, Value>, full: Vec<str>) -> Map<s
 }
 
 priv fn eval_get_like(name: str, args: Vec<RVal>, req: RulesRequest, store: Store, after: bool) -> RVal fails { EvalError } {
+    if req.service == "storage" {
+        // Unqualified get()/exists() in Storage rules refer to Storage
+        // objects; Firestore lookups use the firestore.* namespace.
+        let want_exists: bool = name == "exists" || name == "existsAfter"
+        if want_exists { return RVal.Bool(false) }
+        return RVal.Null
+    }
+    eval_firestore_get(name, args, req, store, after)?
+}
+
+priv fn eval_firestore_get(name: str, args: Vec<RVal>, req: RulesRequest, store: Store, after: bool) -> RVal fails { EvalError } {
     if args.len() != 1 { fail .Failed }
     let path: Vec<str> = match args[0] {
         .Path(segs) => segs.clone(),
         _ => fail .Failed
     }
     let want_exists: bool = name == "exists" || name == "existsAfter"
-    if req.service == "storage" {
-        if want_exists { return RVal.Bool(false) }
-        return RVal.Null
-    }
     if path.len() < 4 || path[0] != "databases" || path[2] != "documents" { fail .Failed }
     if path[1] != req.database { fail .Failed }
     let doc_path: str = ""
@@ -2001,6 +2020,14 @@ priv fn call_user_function(f: FuncDef, args: Vec<RVal>, req: RulesRequest, store
     eval_expr(f.result, req, store, funcs, func_map, mut local, depth + 1)?
 }
 
+priv fn call_firestore(name: str, args: Vec<RVal>, req: RulesRequest, store: Store) -> RVal fails { EvalError } {
+    if name == "get" { return eval_firestore_get("get", args, req, store, false)? }
+    if name == "exists" { return eval_firestore_get("exists", args, req, store, false)? }
+    if name == "getAfter" { return eval_firestore_get("getAfter", args, req, store, true)? }
+    if name == "existsAfter" { return eval_firestore_get("existsAfter", args, req, store, true)? }
+    fail .Failed
+}
+
 priv fn eval_call(callee: Expr, args: Vec<Expr>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
     let argv: Vec<RVal> = Vec.new<RVal>()
     for i in 0..args.len() {
@@ -2019,6 +2046,9 @@ priv fn eval_call(callee: Expr, args: Vec<Expr>, req: RulesRequest, store: Store
                 .Ident(ns) => {
                     if ns == "timestamp" || ns == "duration" || ns == "math" || ns == "latlng" {
                         return call_namespace(ns, name, argv)?
+                    }
+                    if ns == "firestore" {
+                        return call_firestore(name, argv, req, store)?
                     }
                 }
                 _ => {}
