@@ -207,7 +207,8 @@ library. This page lists what is covered and what is not yet implemented.
   resume a stream; later requests must keep the stream ID and database and
   may not acknowledge an earlier token after a newer one. A `Listen` stream
   is bound to the database it started with, enforces target ID assignment
-  rules (automatic IDs once used, positive IDs) and includes `readTime` on
+  rules (automatic IDs once used, explicit zero treated as automatic, negative
+  IDs rejected), elides duplicate document targets and includes `readTime` on
   document deletions and removals. Verified with the browser build of
   `firebase` 13.5.1 (`setDoc`, `getDocs` including a 4,200-document initial
   snapshot, `onSnapshot` on documents and queries, concurrent listeners).
