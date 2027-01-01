@@ -965,8 +965,10 @@ pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult fails
 /// Applies a batch of writes atomically and returns per-write result metadata.
 ///
 /// `update_time` is the document's update time after the write (the previous
-/// one for a no-op set, `None` for deletes and verifies). `transform_results`
-/// holds one value per transform in write order; array transforms report null.
+/// one for a no-op set, `None` for deletes; a verify reports the document's
+/// update time, or the commit time when the document is absent).
+/// `transform_results` holds one value per transform in write order; array
+/// transforms report null.
 pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
     s.validate_writes(writes)?
     let new_rev: u64 = s.revision + 1
@@ -1016,8 +1018,13 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
                 if apply_delete(mut s, key.path, new_rev) { changed += 1 }
                 outcomes.push(WriteOutcome { update_time: .None, transform_results: Vec.new<Value>() })
             }
-            .Verify { .. } => {
-                outcomes.push(WriteOutcome { update_time: .None, transform_results: Vec.new<Value>() })
+            .Verify { key, .. } => {
+                let doc: Option<Document> = s.current_doc(key.path)
+                let update_time: Option<Timestamp> = match doc {
+                    .Some(d) => .Some(d.update_time)
+                    .None => .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 })
+                }
+                outcomes.push(WriteOutcome { update_time, transform_results: Vec.new<Value>() })
             }
         }
     }

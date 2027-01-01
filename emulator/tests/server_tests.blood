@@ -456,6 +456,46 @@ test "emulator document ids, masks and atomic validation" {
     }
 }
 
+test "emulator verify writes report update times and require preconditions" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let name: str = "projects/demo-project/databases/(default)/documents/users/a"
+        let (st, created) = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st == 200
+        let t1: str = emu_str(created, "updateTime")
+        // Verify on an existing document reports its update time.
+        let v_ok: str = "{\"writes\":[{\"verify\":\"${name}\",\"currentDocument\":{\"exists\":true}}]}"
+        let (st2, ok) = emu_call(mut state, "POST", "${root}/documents:commit", v_ok)
+        assert st2 == 200
+        let wr: std.json.Value = ((ok.get("writeResults") ?? .Null).at(0) ?? .Null)
+        assert emu_str(wr, "updateTime") == t1
+        // Verify on a missing document reports the commit time.
+        let v_missing: str = "{\"writes\":[{\"verify\":\"projects/demo-project/databases/(default)/documents/users/zz\",\"currentDocument\":{\"exists\":false}}]}"
+        let (st3, miss) = emu_call(mut state, "POST", "${root}/documents:commit", v_missing)
+        assert st3 == 200
+        let mwr: std.json.Value = ((miss.get("writeResults") ?? .Null).at(0) ?? .Null)
+        assert emu_str(mwr, "updateTime") == emu_str(miss, "commitTime")
+        // Precondition failures map to the same codes as other writes.
+        let v_ghost: str = "{\"writes\":[{\"verify\":\"projects/demo-project/databases/(default)/documents/users/zz\",\"currentDocument\":{\"exists\":true}}]}"
+        let (st4, ghost) = emu_call(mut state, "POST", "${root}/documents:commit", v_ghost)
+        assert st4 == 404 && emu_str(ghost.get("error") ?? .Null, "status") == "NOT_FOUND"
+        let v_exists: str = "{\"writes\":[{\"verify\":\"${name}\",\"currentDocument\":{\"exists\":false}}]}"
+        let (st5, exists) = emu_call(mut state, "POST", "${root}/documents:commit", v_exists)
+        assert st5 == 409 && emu_str(exists.get("error") ?? .Null, "status") == "ALREADY_EXISTS"
+        let v_time: str = "{\"writes\":[{\"verify\":\"${name}\",\"currentDocument\":{\"updateTime\":\"2000-01-01T00:00:00Z\"}}]}"
+        let (st6, time) = emu_call(mut state, "POST", "${root}/documents:commit", v_time)
+        assert st6 == 400 && emu_str(time.get("error") ?? .Null, "status") == "FAILED_PRECONDITION"
+        // A verify without a precondition is rejected.
+        let v_none: str = "{\"writes\":[{\"verify\":\"${name}\"}]}"
+        let (st7, none) = emu_call(mut state, "POST", "${root}/documents:commit", v_none)
+        assert st7 == 400 && emu_str(none.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        let v_empty: str = "{\"writes\":[{\"verify\":\"${name}\",\"currentDocument\":{}}]}"
+        let (st8, empty) = emu_call(mut state, "POST", "${root}/documents:commit", v_empty)
+        assert st8 == 400 && emu_str(empty.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+    }
+}
+
 test "emulator handles options and unknown routes" {
     provide { std.sys.MemFs } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?

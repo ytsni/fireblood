@@ -120,7 +120,9 @@ pub fn rest_decode_write(w: std.json.Value, database: str) -> Write fails { ApiE
         .Some(v) => {
             let name: str = v.as_str() ?? ""
             let path: str = decode_document_name(database, name)?
-            return Write.Verify { key: DocumentKey { path }, precondition: decode_precondition(w)? }
+            let pre: Precondition = decode_precondition(w)?
+            if pre is .None { fail ApiError.InvalidArgument { message: "a verify must contain a precondition" } }
+            return Write.Verify { key: DocumentKey { path }, precondition: pre }
         }
         .None => {}
     }

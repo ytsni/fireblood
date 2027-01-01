@@ -200,6 +200,10 @@ test "write decoding covers update, delete, transform and verify" {
     }
     let bad: bool = try { let _ = rest_decode_write(json_of("{}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
     assert bad
+    let no_pre: bool = try { let _ = rest_decode_write(json_of("{\"verify\":\"projects/demo/databases/(default)/documents/users/e\"}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert no_pre
+    let empty_pre: bool = try { let _ = rest_decode_write(json_of("{\"verify\":\"projects/demo/databases/(default)/documents/users/e\",\"currentDocument\":{}}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert empty_pre
     let writes: Vec<Write> = decode_writes(json_of("[{\"delete\":\"projects/demo/databases/(default)/documents/users/c\"}]"), db)?
     assert writes.len() == 1
 }
