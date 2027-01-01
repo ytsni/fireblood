@@ -15,3 +15,19 @@ firebase emulators:exec --config bench/emulator/firebase.json --only firestore -
 
 The emulator needs Java 17+ and `firebase-tools`. `run.mjs` accepts `--docs N`,
 `--queries Q`, `--impl LABEL` and `--batch B` (ingest batch size, default 500).
+
+## Smoke scripts
+
+The same directory holds smoke tests for the Fireblood emulator front, run by
+CI against a local `fireblood-emulator`:
+
+```sh
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_smoke.mjs
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_raw_smoke.mjs
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/rest_stream_smoke.mjs
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/web_sdk_smoke.mjs
+```
+
+`web_sdk_smoke.mjs` drives the browser Firestore SDK build over WebChannel,
+including a dropped back channel that reconnects with `AID` and replays missed
+frames.

@@ -6,6 +6,7 @@
   "description": "Runs the Fireblood benchmark workload against the official Firestore emulator",
   "license": "Apache-2.0",
   "dependencies": {
-    "@google-cloud/firestore": "^9.4.1"
+    "@google-cloud/firestore": "^9.4.1",
+    "firebase": "^13.5.1"
   }
 }
