@@ -1941,26 +1941,37 @@ priv fn call_global(name: str, args: Vec<RVal>, req: RulesRequest, store: Store)
 
 priv fn eval_path(segs: Vec<PathSeg>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
     let out: Vec<str> = Vec.new<str>()
+    let missing: bool = false
     for i in 0..segs.len() {
         match segs[i] {
             .Literal(s) => out.push(s.clone()),
             .Expr(inner) => {
-                let v: RVal = eval_expr(inner.view(), req, store, funcs, func_map, mut env, depth)?
-                match v {
-                    .Str(s) => {
-                        let parts: Vec<str> = s.split("/")
-                        for j in 0..parts.len() {
-                            if parts[j].len() > 0 { out.push(parts[j].clone()) }
+                let v_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(inner.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
+                match v_res {
+                    .Err(err) => match err {
+                        EvalError.Failed => fail .Failed,
+                        // Unknown segment: keep evaluating the remaining
+                        // segments so an independent failure still denies.
+                        EvalError.MissingResource => { missing = true }
+                    },
+                    .Ok(v) => match v {
+                        .Str(s) => {
+                            let parts: Vec<str> = s.split("/")
+                            for j in 0..parts.len() {
+                                if parts[j].len() > 0 { out.push(parts[j].clone()) }
+                            }
                         }
+                        .Path(ps) => {
+                            for j in 0..ps.len() { out.push(ps[j].clone()) }
+                        }
+                        .Missing => { missing = true }
+                        _ => fail .Failed
                     }
-                    .Path(ps) => {
-                        for j in 0..ps.len() { out.push(ps[j].clone()) }
-                    }
-                    _ => fail .Failed
                 }
             }
         }
     }
+    if missing { fail .MissingResource }
     RVal.Path(out)
 }
 
@@ -2168,7 +2179,9 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
             RVal.Map(out)
         }
         .Ident(name) => match env.lookup(name) {
-            .Some(v) => v,
+            // An unresolved probe binding raises here so every consumer
+            // (paths, index keys, comparisons, conditions) treats it alike.
+            .Some(v) => rval_known(v)?,
             .None => fail .Failed
         },
         .Member { object, name } => {
@@ -2217,33 +2230,35 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
                     // Unknown condition: the result is unknown only if some
                     // branch could allow; two definite denials still deny.
                     let unknown: bool = false
+                    let failed: bool = false
                     let t_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(then_expr.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
                     match t_res {
                         .Err(err) => match err {
-                            EvalError.Failed => fail .Failed,
+                            EvalError.Failed => { failed = true },
                             EvalError.MissingResource => { unknown = true }
                         },
                         .Ok(tv) => match tv {
                             .Bool(true) => { unknown = true },
                             .Bool(false) => {}
                             .Missing => { unknown = true }
-                            _ => fail .Failed
+                            _ => { unknown = true }
                         }
                     }
                     let e_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
                     match e_res {
                         .Err(err) => match err {
-                            EvalError.Failed => fail .Failed,
+                            EvalError.Failed => { failed = true },
                             EvalError.MissingResource => { unknown = true }
                         },
                         .Ok(ev) => match ev {
                             .Bool(true) => { unknown = true },
                             .Bool(false) => {}
                             .Missing => { unknown = true }
-                            _ => fail .Failed
+                            _ => { unknown = true }
                         }
                     }
                     if unknown { fail .MissingResource }
+                    if failed { fail .Failed }
                     RVal.Bool(false)
                 },
                 _ => fail .Failed

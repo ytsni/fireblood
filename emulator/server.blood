@@ -1994,7 +1994,7 @@ priv fn rules_writes_decision(state: EmulatorState, headers: Map<str, str>, writ
     .Allow
 }
 
-priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: Option<Query>) -> RulesDecision {
+priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: Option<Query>, show_missing: bool) -> RulesDecision {
     match rules_evaluate(state.rules, r, state.store) {
         .Allow => return .Allow,
         .Deny => {}
@@ -2017,11 +2017,20 @@ priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: 
         // A collection listing with showMissing can still return placeholders
         // for documents that only exist as ancestors of subcollection
         // documents, so the empty-result exemption does not apply then.
-        if r.path.len() > 0 {
-            let prefix: str = "${r.path}/"
-            let paths: Vec<str> = Store.all_paths(state.store)
-            for i in 0..paths.len() {
-                if std.text.starts_with(paths[i], prefix) { return .Deny }
+        if show_missing && r.path.len() > 0 {
+            let segs: Vec<str> = r.path.split("/")
+            let cid: str = segs[segs.len() - 1].clone()
+            let parent: Option<str> = if segs.len() > 1 {
+                let p: str = ""
+                for i in 0..segs.len() - 1 {
+                    if i > 0 { p.push("/") }
+                    p.push(segs[i])
+                }
+                .Some(p)
+            } else { .None }
+            let children: Vec<ChildEntry> = state.store.direct_children_at(snap, parent, .Some(cid))
+            for i in 0..children.len() {
+                if !children[i].present { return .Deny }
             }
         }
         let (allowed, missing_resource) = rules_evaluate_probe(state.rules, r, state.store)
@@ -2165,7 +2174,7 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
             _ => {}
         }
         let query_opt: Option<Query> = try { .Some(decode_structured_query(parent, sq)?) } catch { e => { let _ = e; .None } }
-        return rules_list_with_resources(state, r, query_opt)
+        return rules_list_with_resources(state, r, query_opt, false)
     }
     // beginTransaction, rollback, listCollectionIds and unknown actions do not
     // read or write documents.
@@ -2207,7 +2216,7 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "list"
             r.snapshot = .Some(rules_snapshot_for(state, http_query_first(params, "transaction"), http_query_first(params, "readTime")))
-            return rules_list_with_resources(state, r, .Some(Query.kindless()))
+            return rules_list_with_resources(state, r, .Some(Query.kindless()), false)
         }
         return .Allow
     }
@@ -2253,7 +2262,11 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
                 .None => {}
             }
             let query_opt: Option<Query> = try { .Some(Query.collection(path.clone())?) } catch { e => { let _ = e; .None } }
-            return rules_list_with_resources(state, r, query_opt)
+            let show_missing: bool = match http_query_first(params, "showMissing") {
+                .Some(v) => v == "true",
+                .None => false
+            }
+            return rules_list_with_resources(state, r, query_opt, show_missing)
         }
         if req.method == "POST" {
             let doc_id: str = match http_query_first(params, "documentId") {

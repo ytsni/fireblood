@@ -1508,3 +1508,76 @@ service cloud.firestore {
         assert st9 == 403
     }
 }
+
+test "emulator empty list probes keep filtered queries, path interpolation and ternary branches" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let alice: str = emu_test_token("alice")
+        let owner_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if resource.data.owner == request.auth.uid;
+      allow write: if true;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(owner_rules)?
+        let (st0, _) = emu_call(mut state, "POST", "${root}/documents/notes?documentId=n1", "{\"fields\":{\"owner\":{\"stringValue\":\"bob\"}}}")
+        assert st0 == 200
+        // Alice's filtered query returns no documents even though bob has one;
+        // the empty-result exemption still applies (no showMissing).
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"notes\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"owner\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"alice\"}}}}}"
+        let (st1, _) = emu_call_auth(mut state, "POST", "${root}/documents:runQuery", q, alice)
+        assert st1 == 200
+        // An unfiltered list still fails because bob's document is returned.
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st2 == 403
+        // Path interpolation with an unknown binding stays unknown.
+        let path_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      function isMember(team) {
+        return exists(/databases/$(database)/documents/teams/$(team)/members/$(request.auth.uid));
+      }
+      allow list: if isMember(resource.data.team);
+    }
+  }
+}
+"#
+        state.rules = rules_parse(path_rules)?
+        let (st3, _) = emu_call_auth(mut state, "GET", "${root}/documents/items", "", alice)
+        assert st3 == 200
+        let (st4, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st4 == 403
+        // A failing ternary branch does not deny when the other branch could
+        // allow, and non-boolean branches stay unknown.
+        let ternary_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if resource.data.public ? true : request.auth.uid == resource.data.owner;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(ternary_rules)?
+        let (st5, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st5 == 200
+        let value_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if (resource.data.public ? 'a' : 'b') == 'a';
+    }
+  }
+}
+"#
+        state.rules = rules_parse(value_rules)?
+        let (st6, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st6 == 200
+    }
+}

@@ -1174,3 +1174,24 @@ service cloud.firestore {
     let (allowed, missing) = rules_evaluate_probe(r, req, store)
     assert allowed || missing
 }
+
+test "rules probe keeps path interpolation with unknown bindings unknown" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      function isMember(team) {
+        return exists(/databases/$(database)/documents/teams/$(team)/members/$(request.auth.uid));
+      }
+      allow list: if isMember(resource.data.team);
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "list", "notes")
+    req.auth = rules_test_auth("alice")
+    let store: Store = Store.new("demo-project/(default)")
+    let (allowed, missing) = rules_evaluate_probe(r, req, store)
+    assert allowed || missing
+}
