@@ -1757,8 +1757,11 @@ priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerSt
             match d.get_view("documents") {
                 .Some(.List { items }) => {
                     let prefix: str = "${database}/documents/"
+                    let seen: Map<str, bool> = Map.new<str, bool>()
                     for i in 0..items.len() {
                         let name: str = items.get(i).as_str() ?? ""
+                        if seen.lookup(name.clone()) is .Some(_) { continue }
+                        seen.insert(name.clone(), true)
                         if !std.text.starts_with(name, prefix) || !valid_document_path(name[prefix.len()..].clone()) {
                             return (paths, docs, revision, .Some((3, "invalid document name for requested database")))
                         }
@@ -1814,8 +1817,8 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
             return
         }
     } else {
-        if stream_id_in.len() > 0 && stream_id_in != call_state.write_stream_id {
-            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "streamId does not match the stream"))
+        if stream_id_in.len() > 0 {
+            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "streamId is only allowed on the first WriteRequest"))
             return
         }
         if database_in.len() > 0 && database_in != call_state.database {
@@ -1829,7 +1832,7 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
                         grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.FailedPrecondition, "streamToken acknowledges an earlier write"))
                         return
                     }
-                    if n + 1 > call_state.write_token {
+                    if n >= call_state.write_token {
                         grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "streamToken is not a token issued by this stream"))
                         return
                     }
@@ -1920,49 +1923,60 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
     let target_json: std.json.Value = target.to_owned()
     let target_id: u32 = 0
     let .Some(cs) = calls.lookup(stream) else { return }
-    match target_json.get_view("targetId") {
-        .Some(tv) => {
-            let n: i64 = tv.as_i64() ?? 0
-            if n <= 0 {
-                let rm_resp = std.json.object()
-                let rm_tc = std.json.object()
-                rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
-                let rm_ids = std.buf.new<std.json.Value>()
-                rm_ids.push(std.json.Value.from_u64(0))
-                rm_tc.push("targetIds", .List { items: rm_ids })
-                let cause = std.json.object()
-                cause.push("code", std.json.Value.from_i64(3))
-                cause.push("message", .Str { value: "target ID must be positive" })
-                rm_tc.push("cause", cause.finish())
-                rm_resp.push("targetChange", rm_tc.finish())
-                let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
-                grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
-                return
-            }
-            if cs.listen_auto {
-                let rm_resp = std.json.object()
-                let rm_tc = std.json.object()
-                rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
-                let rm_ids = std.buf.new<std.json.Value>()
-                rm_ids.push(std.json.Value.from_u64(n.to_u32().to_u64()))
-                rm_tc.push("targetIds", .List { items: rm_ids })
-                let cause = std.json.object()
-                cause.push("code", std.json.Value.from_i64(3))
-                cause.push("message", .Str { value: "target IDs must be assigned automatically once automatic assignment is used" })
-                rm_tc.push("cause", cause.finish())
-                rm_resp.push("targetChange", rm_tc.finish())
-                let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
-                grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
-                return
-            }
-            target_id = n.to_u32()
+    let explicit_id: Option<i64> = match target_json.get_view("targetId") {
+        .Some(tv) => .Some(tv.as_i64() ?? 0),
+        .None => .None
+    }
+    let auto_id: bool = match explicit_id {
+        .Some(n) => n == 0,
+        .None => true
+    }
+    if auto_id {
+        let _ = calls.modify(stream, { mut c => { c.listen_auto = true } })
+        let max_id: u32 = 0
+        for i in 0..cs.listen_targets.len() { if cs.listen_targets[i].target_id > max_id { max_id = cs.listen_targets[i].target_id } }
+        target_id = max_id + 1
+    } else {
+        let n: i64 = explicit_id ?? 0
+        if n < 0 {
+            let rm_resp = std.json.object()
+            let rm_tc = std.json.object()
+            rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
+            let rm_ids = std.buf.new<std.json.Value>()
+            rm_ids.push(std.json.Value.from_u64(0))
+            rm_tc.push("targetIds", .List { items: rm_ids })
+            let cause = std.json.object()
+            cause.push("code", std.json.Value.from_i64(3))
+            cause.push("message", .Str { value: "target ID must be positive" })
+            rm_tc.push("cause", cause.finish())
+            rm_resp.push("targetChange", rm_tc.finish())
+            let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
+            grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
+            return
         }
-        .None => {
-            let _ = calls.modify(stream, { mut c => { c.listen_auto = true } })
-            let max_id: u32 = 0
-            for i in 0..cs.listen_targets.len() { if cs.listen_targets[i].target_id > max_id { max_id = cs.listen_targets[i].target_id } }
-            target_id = max_id + 1
+        if cs.listen_auto {
+            // Remove an active target with this ID before reporting the error.
+            let _ = calls.modify(stream, { mut c => {
+                let kept: Vec<GrpcListenTarget> = Vec.new<GrpcListenTarget>()
+                for i in 0..c.listen_targets.len() { if c.listen_targets[i].target_id != n.to_u32() { kept.push(c.listen_targets[i].clone()) } }
+                c.listen_targets = kept
+            } })
+            let rm_resp = std.json.object()
+            let rm_tc = std.json.object()
+            rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
+            let rm_ids = std.buf.new<std.json.Value>()
+            rm_ids.push(std.json.Value.from_u64(n.to_u32().to_u64()))
+            rm_tc.push("targetIds", .List { items: rm_ids })
+            let cause = std.json.object()
+            cause.push("code", std.json.Value.from_i64(3))
+            cause.push("message", .Str { value: "target IDs must be assigned automatically once automatic assignment is used" })
+            rm_tc.push("cause", cause.finish())
+            rm_resp.push("targetChange", rm_tc.finish())
+            let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
+            grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
+            return
         }
+        target_id = n.to_u32()
     }
     let duplicate: bool = for i in 0..cs.listen_targets.len() {
         if cs.listen_targets[i].target_id == target_id { break true }
@@ -2143,12 +2157,13 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
             }
             let old_paths: Vec<str> = target.paths.clone()
             let old_docs: Vec<std.json.Value> = target.docs.clone()
+            let old_index: Map<str, u64> = Map.new<str, u64>()
+            for j in 0..old_paths.len() { old_index.insert(old_paths[j].clone(), j) }
+            let new_index: Map<str, bool> = Map.new<str, bool>()
+            for i in 0..paths.len() { new_index.insert(paths[i].clone(), true) }
             for i in 0..paths.len() {
                 let path: str = paths[i].clone()
-                let old_idx: Option<u64> = for j in 0..old_paths.len() {
-                    if old_paths[j] == path { break .Some(j) }
-                } else { .None }
-                let emit: bool = match old_idx {
+                let emit: bool = match old_index.lookup(path) {
                     .Some(j) => old_docs[j].encode() != docs[i].encode(),
                     .None => true
                 }
@@ -2167,9 +2182,7 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
             }
             for j in 0..old_paths.len() {
                 let path: str = old_paths[j].clone()
-                let still: bool = for i in 0..paths.len() {
-                    if paths[i] == path { break true }
-                } else { false }
+                let still: bool = new_index.lookup(path.clone()) is .Some(_)
                 if !still {
                     changed = true
                     // Internal existence check: admin bypass so a deleted document

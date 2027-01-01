@@ -436,3 +436,28 @@ test "webchannel write rejects stale tokens and listen enforces target ID assign
         assert std.text.contains(lframes2[0], "\"cause\":{\"code\":3")
     }
 }
+
+test "webchannel listen dedupes document targets and treats zero target IDs as automatic" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let (st0, _) = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}")
+        assert st0 == 200
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let docs_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"documents\":{\"documents\":[\"projects/demo-project/databases/(default)/documents/users/alice\",\"projects/demo-project/databases/(default)/documents/users/alice\"]},\"targetId\":0}}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${docs_json}")
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        // ADD, one documentChange (duplicate elided), CURRENT, heartbeat, noop.
+        assert frames.len() == 5
+        assert std.text.contains(frames[0], "\"targetIds\":[1]")
+        assert std.text.contains(frames[1], "\"documentChange\"")
+        assert std.text.contains(frames[2], "\"targetChangeType\":\"CURRENT\"")
+        // A malformed offset is rejected instead of replaying the batch.
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        let (st2, _) = wc_call(mut server, "POST", path, fwd_query, "count=1&ofs=bad&req0___data__={\"removeTarget\":1}")
+        assert st2 == 400
+    }
+}

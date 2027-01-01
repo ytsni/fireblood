@@ -1352,3 +1352,40 @@ service cloud.firestore {
         assert st3 == 403
     }
 }
+
+test "emulator empty list probes only authorize through allow conditions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // A match-level let that reads resource.data stays unknown and only
+        // authorizes an empty list when an allow condition uses it.
+        let let_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      let owner = resource.data.owner;
+      allow list: if owner == request.auth.uid;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(let_rules)?
+        let alice: str = emu_test_token("alice")
+        let (st, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st == 200
+        // A let in a match that only allows writes must not authorize a list.
+        let write_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      let owner = resource.data.owner;
+      allow write: if owner == request.auth.uid;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(write_rules)?
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st2 == 403
+    }
+}

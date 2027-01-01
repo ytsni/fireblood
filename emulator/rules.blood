@@ -2031,6 +2031,14 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
         }
     }
     let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+    match l {
+        .Missing => fail .MissingResource,
+        _ => {}
+    }
+    match r {
+        .Missing => fail .MissingResource,
+        _ => {}
+    }
     match op {
         .Eq => RVal.Bool(rval_equal(l, r)),
         .Ne => RVal.Bool(!rval_equal(l, r)),
@@ -2146,6 +2154,7 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
             match op {
                 .Not => match v {
                     .Bool(b) => RVal.Bool(!b),
+                    .Missing => fail .MissingResource,
                     _ => fail .Failed
                 },
                 .Neg => match v {
@@ -2362,7 +2371,10 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
             .Let(l) => {
                 let v: RVal = try { eval_expr(l.value, req, store, funcs, local_funcs, mut env, depth)? } catch {
                     EvalError.Failed => { let_failed = true; RVal.Null }
-                    EvalError.MissingResource => { let_failed = true; errored = true; RVal.Null }
+                    // A binding that reads a missing resource stays unknown;
+                    // only an allow condition that uses it authorizes an empty
+                    // result.
+                    EvalError.MissingResource => RVal.Missing
                 }
                 if let_failed { break }
                 let lname: str = l.name.clone()
@@ -2450,7 +2462,7 @@ priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store, mut error
         for i in 0..svc.lets.len() {
             let v: RVal = try { eval_expr(svc.lets[i].value, req, store, file.funcs, func_map, mut env, 0)? } catch {
                 EvalError.Failed => { let_failed = true; RVal.Null }
-                EvalError.MissingResource => { let_failed = true; errored = true; RVal.Null }
+                EvalError.MissingResource => RVal.Missing
             }
             if let_failed { break }
             env.insert(svc.lets[i].name.clone(), v)

@@ -158,7 +158,10 @@ priv fn webchannel_queue_to(mut server: ServerState, sid: str, payload: str) {
 pub fn write_token_number(token: str) -> Option<u64> {
     let bytes: Vec<u8> = try { std.enc.base64_decode_vec(token, .Standard)? } catch { e => { let _ = e; return .None } }
     let text: str = try { std.bytes.to_str(bytes.view_of())? } catch { e => { let _ = e; return .None } }
-    try { .Some(std.num.parse_u64(text.trim())?) } catch { e => { let _ = e; .None } }
+    let n: u64 = try { std.num.parse_u64(text)? } catch { e => { let _ = e; return .None } }
+    let canonical: str = ""
+    canonical.push_u64(n)
+    if canonical == text { .Some(n) } else { .None }
 }
 
 priv fn webchannel_error_json(code: u64, status: str, message: str) -> str {
@@ -297,8 +300,11 @@ priv fn webchannel_listen_snapshot(mut tenant: EmulatorState, database: str, tar
             match d.get_view("documents") {
                 .Some(.List { items }) => {
                     let prefix: str = "${database}/documents/"
+                    let seen: Map<str, bool> = Map.new<str, bool>()
                     for i in 0..items.len() {
                         let name: str = items.get(i).as_str() ?? ""
+                        if seen.lookup(name.clone()) is .Some(_) { continue }
+                        seen.insert(name.clone(), true)
                         if !std.text.starts_with(name, prefix) || !valid_document_path(name[prefix.len()..].clone()) {
                             return (paths, docs, revision, .Some((3, "invalid document name for requested database")))
                         }
@@ -354,9 +360,9 @@ priv fn webchannel_write_request(mut tenant: EmulatorState, mut server: ServerSt
             return
         }
     } else {
-        if stream_id_in.len() > 0 && stream_id_in != ch.write_stream_id {
+        if stream_id_in.len() > 0 {
             let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
-            webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "streamId does not match the stream"))
+            webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "streamId is only allowed on the first WriteRequest"))
             return
         }
         if database_in.len() > 0 && database_in != ch.database {
@@ -372,7 +378,7 @@ priv fn webchannel_write_request(mut tenant: EmulatorState, mut server: ServerSt
                         webchannel_queue_to(mut server, sid, webchannel_error_json(400, "FAILED_PRECONDITION", "streamToken acknowledges an earlier write"))
                         return
                     }
-                    if n + 1 > ch.write_token {
+                    if n >= ch.write_token {
                         let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
                         webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "streamToken is not a token issued by this stream"))
                         return
@@ -464,27 +470,40 @@ priv fn webchannel_listen_request(mut tenant: EmulatorState, mut server: ServerS
     webchannel_poll_listen(mut tenant, mut server, sid, auth)
     let target_json: std.json.Value = target.to_owned()
     let target_id: u32 = 0
-    match target_json.get_view("targetId") {
-        .Some(tv) => {
-            let n: i64 = tv.as_i64() ?? 0
-            if n <= 0 {
-                webchannel_queue_to(mut server, sid, webchannel_remove_payload(0, .Some(webchannel_error_cause(3, "target ID must be positive"))))
-                return
-            }
-            if ch.listen_auto {
-                webchannel_queue_to(mut server, sid, webchannel_remove_payload(n.to_u32(), .Some(webchannel_error_cause(3, "target IDs must be assigned automatically once automatic assignment is used"))))
-                return
-            }
-            target_id = n.to_u32()
+    let explicit_id: Option<i64> = match target_json.get_view("targetId") {
+        .Some(tv) => .Some(tv.as_i64() ?? 0),
+        .None => .None
+    }
+    let auto_id: bool = match explicit_id {
+        .Some(n) => n == 0,
+        .None => true
+    }
+    if auto_id {
+        let _ = server.channels.modify(sid.clone(), { mut c => { c.listen_auto = true } })
+        let max_id: u32 = 0
+        for i in 0..ch.listen_targets.len() {
+            if ch.listen_targets[i].target_id > max_id { max_id = ch.listen_targets[i].target_id }
         }
-        .None => {
-            let _ = server.channels.modify(sid.clone(), { mut c => { c.listen_auto = true } })
-            let max_id: u32 = 0
-            for i in 0..ch.listen_targets.len() {
-                if ch.listen_targets[i].target_id > max_id { max_id = ch.listen_targets[i].target_id }
-            }
-            target_id = max_id + 1
+        target_id = max_id + 1
+    } else {
+        let n: i64 = explicit_id ?? 0
+        if n < 0 {
+            webchannel_queue_to(mut server, sid, webchannel_remove_payload(0, .Some(webchannel_error_cause(3, "target ID must be positive"))))
+            return
         }
+        if ch.listen_auto {
+            // Remove an active target with this ID before reporting the error.
+            let _ = server.channels.modify(sid.clone(), { mut c =>
+                let kept: Vec<GrpcListenTarget> = Vec.new<GrpcListenTarget>()
+                for i in 0..c.listen_targets.len() {
+                    if c.listen_targets[i].target_id != n.to_u32() { kept.push(c.listen_targets[i].clone()) }
+                }
+                c.listen_targets = kept
+            })
+            webchannel_queue_to(mut server, sid, webchannel_remove_payload(n.to_u32(), .Some(webchannel_error_cause(3, "target IDs must be assigned automatically once automatic assignment is used"))))
+            return
+        }
+        target_id = n.to_u32()
     }
     // Target IDs must be unique on a stream.
     let duplicate: bool = for i in 0..ch.listen_targets.len() {
@@ -594,12 +613,13 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
         }
         let old_paths: Vec<str> = target.paths.clone()
         let old_docs: Vec<std.json.Value> = target.docs.clone()
+        let old_index: Map<str, u64> = Map.new<str, u64>()
+        for j in 0..old_paths.len() { old_index.insert(old_paths[j].clone(), j) }
+        let new_index: Map<str, bool> = Map.new<str, bool>()
+        for i in 0..paths.len() { new_index.insert(paths[i].clone(), true) }
         for i in 0..paths.len() {
             let path: str = paths[i].clone()
-            let old_idx: Option<u64> = for j in 0..old_paths.len() {
-                if old_paths[j] == path { break .Some(j) }
-            } else { .None }
-            let emit: bool = match old_idx {
+            let emit: bool = match old_index.lookup(path) {
                 .Some(j) => old_docs[j].encode() != docs[i].encode(),
                 .None => true
             }
@@ -617,9 +637,7 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
         }
         for j in 0..old_paths.len() {
             let path: str = old_paths[j].clone()
-            let still: bool = for i in 0..paths.len() {
-                if paths[i] == path { break true }
-            } else { false }
+            let still: bool = new_index.lookup(path.clone()) is .Some(_)
             if !still {
                 changed = true
                 // Internal existence check: admin bypass so a deleted document
@@ -713,10 +731,10 @@ priv fn webchannel_parse_count(form: Map<str, Vec<str>>) -> Option<u64> {
     .Some(count)
 }
 
-priv fn webchannel_parse_ofs(form: Map<str, Vec<str>>, default_ofs: u64) -> u64 {
+priv fn webchannel_parse_ofs(form: Map<str, Vec<str>>, default_ofs: u64) -> Option<u64> {
     match http_query_first(form, "ofs") {
-        .Some(v) => try { std.num.parse_u64(v.trim())? } catch { e => { let _ = e; default_ofs } }
-        .None => default_ofs
+        .Some(v) => try { .Some(std.num.parse_u64(v.trim())?) } catch { e => { let _ = e; .None } }
+        .None => .Some(default_ofs)
     }
 }
 
@@ -798,7 +816,7 @@ priv fn webchannel_forward(mut server: ServerState, sid: str, form: Map<str, Vec
         .None => return webchannel_text(400, "invalid count", origin)
     }
     let last_msg_id: u64 = ch.last_msg_id
-    let ofs: u64 = webchannel_parse_ofs(form, ch.next_ofs)
+    let .Some(ofs) = webchannel_parse_ofs(form, ch.next_ofs) else { return webchannel_text(400, "invalid offset", origin) }
     if ofs > ch.next_ofs { return webchannel_text(400, "unexpected offset", origin) }
     // A retried batch may mix already-processed messages with new ones: skip
     // only the messages whose offset was already processed.
@@ -921,10 +939,10 @@ priv fn webchannel_requeue(state: view std.sync.Shared<std.sync.Mutex<ServerStat
 pub fn webchannel_attach_back_channel(mut server: ServerState, sid: str, aid: Option<u64>) -> (u64, Vec<str>) {
     webchannel_sweep_abandoned(mut server, std.perf.now_ns())
     let lost: bool = match server.channels.lookup(sid.clone()) {
-        .Some(c) => match aid {
+        .Some(c) => if c.closed { true } else { match aid {
             .Some(a) => a < c.history_base,
             .None => false
-        },
+        } },
         .None => false
     }
     if lost {
@@ -1156,7 +1174,11 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
     let origin: str = webchannel_origin(req)
     let valid_body: bool = if body_text.len() == 0 { true } else { payload is .Object { .. } }
     let valid_target: bool = match payload.get_view("addTarget") {
-        .Some(t) => t.get_view("query") is .Some(_) || t.get_view("documents") is .Some(_),
+        .Some(t) => match (t.get_view("query"), t.get_view("documents")) {
+            (.Some(q), .None) => q.get_view("structuredQuery") is .Some(.Object { .. }),
+            (.None, .Some(d)) => d.get_view("documents") is .Some(.List { .. }),
+            _ => false
+        },
         .None => true
     }
     if !valid_body || !valid_target {
@@ -1338,12 +1360,13 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                     .None => {}
                 }
                 let changed: bool = false
+                let old_index: Map<str, u64> = Map.new<str, u64>()
+                for j in 0..paths.len() { old_index.insert(paths[j].clone(), j) }
+                let new_index: Map<str, bool> = Map.new<str, bool>()
+                for i in 0..p.len() { new_index.insert(p[i].clone(), true) }
                 for i in 0..p.len() {
                     let path: str = p[i].clone()
-                    let old_idx: Option<u64> = for j in 0..paths.len() {
-                        if paths[j] == path { break .Some(j) }
-                    } else { .None }
-                    let emit: bool = match old_idx {
+                    let emit: bool = match old_index.lookup(path) {
                         .Some(j) => docs[j].encode() != d[i].encode(),
                         .None => true
                     }
@@ -1361,9 +1384,7 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                 }
                 for j in 0..paths.len() {
                     let path: str = paths[j].clone()
-                    let still: bool = for i in 0..p.len() {
-                        if p[i] == path { break true }
-                    } else { false }
+                    let still: bool = new_index.lookup(path.clone()) is .Some(_)
                     if !still {
                         changed = true
                         let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
