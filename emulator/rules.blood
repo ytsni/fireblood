@@ -2214,7 +2214,12 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
             rval_member(obj, name)?
         }
         .Index { object, index } => {
-            let obj: RVal = eval_expr(object.view(), req, store, funcs, func_map, mut env, depth)?
+            // Unknown object: still evaluate the index so an independent
+            // failure denies; rval_index then reports the missing resource.
+            let obj: RVal = try { eval_expr(object.view(), req, store, funcs, func_map, mut env, depth)? } catch {
+                EvalError.Failed => fail .Failed
+                EvalError.MissingResource => RVal.Missing
+            }
             let idx: RVal = eval_expr(index.view(), req, store, funcs, func_map, mut env, depth)?
             rval_index(obj, idx)?
         }

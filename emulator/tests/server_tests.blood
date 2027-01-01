@@ -1654,3 +1654,25 @@ service cloud.firestore {
         assert st4 == 200
     }
 }
+
+test "emulator empty list probes evaluate index expressions on unknown objects" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let alice: str = emu_test_token("alice")
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if resource.data.roles[request.auth.uid] == 'admin';
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st == 403
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/items", "", alice)
+        assert st2 == 200
+    }
+}
