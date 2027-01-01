@@ -200,17 +200,24 @@ library. This page lists what is covered and what is not yet implemented.
   JSON frames, long-lived back-channel GET, forward POSTs, `noop` heartbeats
   and `TYPE=terminate`. The `Authorization` header encoded in the `headers`
   form field is used for security rules. A replacement back channel replays
-  every frame the client has not acknowledged (`AID`) from a bounded history,
-  so a dropped connection does not lose responses or re-run writes. The
-  opening `WriteRequest` must name the database, carry no writes and not try
-  to resume a stream; a `Listen` stream is bound to the database it started
-  with. Verified with the browser build of `firebase` 13.5.1 (`setDoc`,
-  `getDocs`, `onSnapshot` on documents and queries, concurrent listeners).
+  every frame the client has not acknowledged (`AID`) from a bounded history
+  (keepalive noops included; frames still pending are never evicted), so a
+  dropped connection does not lose responses or re-run writes. The opening
+  `WriteRequest` must name the database, carry no writes and not try to
+  resume a stream; later requests must keep the stream ID and database and
+  may not acknowledge an earlier token after a newer one. A `Listen` stream
+  is bound to the database it started with, enforces target ID assignment
+  rules (automatic IDs once used, positive IDs) and includes `readTime` on
+  document deletions and removals. Verified with the browser build of
+  `firebase` 13.5.1 (`setDoc`, `getDocs` including a 4,200-document initial
+  snapshot, `onSnapshot` on documents and queries, concurrent listeners).
 - REST `documents:write` accepts `{streamId, writes, streamToken}` and returns
   a `WriteResponse` JSON object (`streamId`, `streamToken`, `writeResults`,
   `commitTime`); REST `documents:listen` streams newline-delimited
-  `ListenResponse` JSON objects over chunked transfer encoding. Both are
-  Fireblood extensions (the official emulator returns 404 for them).
+  `ListenResponse` JSON objects over chunked transfer encoding; malformed
+  requests and targets without a query or document list are rejected with
+  400 before a stream opens. Both are Fireblood extensions (the official
+  emulator returns 404 for them).
 
 ### Composite indexes
 

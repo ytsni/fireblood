@@ -104,7 +104,7 @@ test "webchannel listen handshake streams initial snapshot and changes" {
         let (frames3, alive3) = webchannel_take_pending(mut server, sid.clone(), 0)
         assert alive3
         assert frames3.len() == 2
-        assert std.text.starts_with(frames3[0], "[[8,[{\"documentDelete\":{\"document\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"removedTargetIds\":[1002]}}]]]")
+        assert std.text.starts_with(frames3[0], "[[8,[{\"documentDelete\":{\"document\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"removedTargetIds\":[1002],\"readTime\":\"1970-01-01T00:00:03.000001Z\"}}]]]")
         // removeTarget queues a REMOVE target change.
         let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
         let rm_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"removeTarget\":1002}"
@@ -381,5 +381,58 @@ test "webchannel validates write handshakes, listen databases and request fields
         // A forward batch missing a declared request field is rejected.
         let (st5, _) = wc_call(mut server, "POST", lpath, fwd_query, "count=1&ofs=1")
         assert st5 == 400
+    }
+}
+
+test "webchannel write rejects stale tokens and listen enforces target ID assignment" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let wpath: str = "/google.firestore.v1.Firestore/Write/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let open_json: str = "{\"database\":\"projects/demo-project/databases/(default)\"}"
+        let (st, body) = wc_call(mut server, "POST", wpath, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${open_json}")
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (_, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        // Acknowledge token 0 (MA==) with a write; the response issues token 1.
+        let w1: str = "{\"streamToken\":\"MA==\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/a\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}}]}"
+        let (st1, _) = wc_call(mut server, "POST", wpath, fwd_query, "count=1&ofs=1&req0___data__=${w1}")
+        assert st1 == 200
+        let (frames1, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames1.len() == 1
+        assert std.text.contains(frames1[0], "\"streamToken\":\"MQ==\"")
+        // Acknowledge token 1 (MQ==); the response issues token 2.
+        let w2: str = "{\"streamToken\":\"MQ==\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/c\",\"fields\":{\"n\":{\"integerValue\":\"3\"}}}}]}"
+        let (st2, _) = wc_call(mut server, "POST", wpath, fwd_query, "count=1&ofs=2&req0___data__=${w2}")
+        assert st2 == 200
+        let (frames2, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames2.len() == 1
+        assert std.text.contains(frames2[0], "\"streamToken\":\"Mg==\"")
+        // Sending the earlier token 0 (MA==) after acknowledging token 1 is rejected.
+        let w3: str = "{\"streamToken\":\"MA==\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/b\",\"fields\":{\"n\":{\"integerValue\":\"2\"}}}}]}"
+        let (st3, _) = wc_call(mut server, "POST", wpath, fwd_query, "count=1&ofs=3&req0___data__=${w3}")
+        assert st3 == 200
+        let (frames3, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames3.len() == 1
+        assert std.text.contains(frames3[0], "\"status\":\"FAILED_PRECONDITION\"")
+        let (st4, _) = emu_server_call(mut server, "GET", "/v1/projects/demo-project/databases/(default)/documents/users/b", "")
+        assert st4 == 404
+        // Listen: an automatic target ID forbids later explicit IDs.
+        let lpath: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let auto_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}}}}"
+        let (st5, body4) = wc_call(mut server, "POST", lpath, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${auto_json}")
+        assert st5 == 200
+        let lsid: str = wc_sid(body4)
+        let (lframes, _) = webchannel_take_pending(mut server, lsid.clone(), 0)
+        assert std.text.contains(lframes[0], "\"targetIds\":[1]")
+        let lfwd: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${lsid}&RID=2&AID=1&zx=def&t=1"
+        let explicit_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":5}}"
+        let (st6, _) = wc_call(mut server, "POST", lpath, lfwd, "count=1&ofs=1&req0___data__=${explicit_json}")
+        assert st6 == 200
+        let (lframes2, _) = webchannel_take_pending(mut server, lsid.clone(), 0)
+        assert lframes2.len() == 1
+        assert std.text.contains(lframes2[0], "\"targetChangeType\":\"REMOVE\"")
+        assert std.text.contains(lframes2[0], "\"cause\":{\"code\":3")
     }
 }

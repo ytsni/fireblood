@@ -42,6 +42,8 @@ pub struct GrpcCallState {
     pub write_token: u64
     pub write_started: bool
     pub polled_revision: u64
+    pub listen_auto: bool
+    pub write_acked: u64
 }
 
 /// Per-call context forwarded from the HTTP/2 request headers to the REST
@@ -217,6 +219,8 @@ priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<ServerState
                 write_token: 0
                 write_started: false
                 polled_revision: 0
+                listen_auto: false
+                write_acked: 0
             }
             calls.insert(stream, call)
             if method != "POST" || !std.text.starts_with(content_type, "application/grpc") {
@@ -1809,6 +1813,34 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
             grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "the first WriteRequest must name the database and carry no writes"))
             return
         }
+    } else {
+        if stream_id_in.len() > 0 && stream_id_in != call_state.write_stream_id {
+            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "streamId does not match the stream"))
+            return
+        }
+        if database_in.len() > 0 && database_in != call_state.database {
+            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "database does not match the stream"))
+            return
+        }
+        if token_in.len() > 0 {
+            match write_token_number(token_in) {
+                .Some(n) => {
+                    if n < call_state.write_acked {
+                        grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.FailedPrecondition, "streamToken acknowledges an earlier write"))
+                        return
+                    }
+                    if n + 1 > call_state.write_token {
+                        grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "streamToken is not a token issued by this stream"))
+                        return
+                    }
+                    let _ = calls.modify(stream, { mut c => { c.write_acked = n } })
+                }
+                .None => {
+                    grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "invalid streamToken"))
+                    return
+                }
+            }
+        }
     }
     let database: str = if database_in.len() > 0 { database_in } else { call_state.database.clone() }
     let first: bool = !call_state.write_started
@@ -1887,15 +1919,50 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
     grpc_poll_streams(state, mut conn, mut output, mut calls)
     let target_json: std.json.Value = target.to_owned()
     let target_id: u32 = 0
-    match target_json.get_view("targetId") {
-        .Some(tv) => { let n: i64 = tv.as_i64() ?? 0; if n > 0 { target_id = n.to_u32() } }
-        .None => {}
-    }
     let .Some(cs) = calls.lookup(stream) else { return }
-    if target_id == 0 {
-        let max_id: u32 = 0
-        for i in 0..cs.listen_targets.len() { if cs.listen_targets[i].target_id > max_id { max_id = cs.listen_targets[i].target_id } }
-        target_id = max_id + 1
+    match target_json.get_view("targetId") {
+        .Some(tv) => {
+            let n: i64 = tv.as_i64() ?? 0
+            if n <= 0 {
+                let rm_resp = std.json.object()
+                let rm_tc = std.json.object()
+                rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
+                let rm_ids = std.buf.new<std.json.Value>()
+                rm_ids.push(std.json.Value.from_u64(0))
+                rm_tc.push("targetIds", .List { items: rm_ids })
+                let cause = std.json.object()
+                cause.push("code", std.json.Value.from_i64(3))
+                cause.push("message", .Str { value: "target ID must be positive" })
+                rm_tc.push("cause", cause.finish())
+                rm_resp.push("targetChange", rm_tc.finish())
+                let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
+                grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
+                return
+            }
+            if cs.listen_auto {
+                let rm_resp = std.json.object()
+                let rm_tc = std.json.object()
+                rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
+                let rm_ids = std.buf.new<std.json.Value>()
+                rm_ids.push(std.json.Value.from_u64(n.to_u32().to_u64()))
+                rm_tc.push("targetIds", .List { items: rm_ids })
+                let cause = std.json.object()
+                cause.push("code", std.json.Value.from_i64(3))
+                cause.push("message", .Str { value: "target IDs must be assigned automatically once automatic assignment is used" })
+                rm_tc.push("cause", cause.finish())
+                rm_resp.push("targetChange", rm_tc.finish())
+                let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
+                grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
+                return
+            }
+            target_id = n.to_u32()
+        }
+        .None => {
+            let _ = calls.modify(stream, { mut c => { c.listen_auto = true } })
+            let max_id: u32 = 0
+            for i in 0..cs.listen_targets.len() { if cs.listen_targets[i].target_id > max_id { max_id = cs.listen_targets[i].target_id } }
+            target_id = max_id + 1
+        }
     }
     let duplicate: bool = for i in 0..cs.listen_targets.len() {
         if cs.listen_targets[i].target_id == target_id { break true }
@@ -1942,7 +2009,12 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
         let rs_bytes: Vec<u8> = try { pb_encode_listen_response(rs_resp.finish())? } catch { e => { let _ = e; return } }
         grpc_stream_send(mut conn, stream, mut output, mut calls, rs_bytes)
     }
-    let .Some(revision) = grpc_current_revision(state, database, call.deadline) else {
+    let snapshot_revision: Option<u64> = if cs.listen_targets.len() > 0 {
+        .Some(cs.polled_revision)
+    } else {
+        grpc_current_revision(state, database, call.deadline)
+    }
+    let .Some(revision) = snapshot_revision else {
         let rm_resp = std.json.object()
         let rm_tc = std.json.object()
         rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
@@ -2106,12 +2178,14 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
                     let read_time: str = format_timestamp(Timestamp { seconds: current_rev.to_i64(), nanos: 0 })
                     let (st, _) = grpc_rest_call(state, "GET", "/v1/${path}", "readTime=${read_time}", Vec.new<u8>(), admin_ctx)
                     let resp = std.json.object()
+                    let obs_time: str = format_timestamp(webchannel_read_time(revision))
                     if st == 404 {
                         let dd = std.json.object()
                         dd.push("document", .Str { value: path.clone() })
                         let rids = std.buf.new<std.json.Value>()
                         rids.push(std.json.Value.from_u64(target.target_id.to_u64()))
                         dd.push("removedTargetIds", .List { items: rids })
+                        dd.push("readTime", .Str { value: obs_time.clone() })
                         resp.push("documentDelete", dd.finish())
                     } else {
                         let dr = std.json.object()
@@ -2119,6 +2193,7 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
                         let rids = std.buf.new<std.json.Value>()
                         rids.push(std.json.Value.from_u64(target.target_id.to_u64()))
                         dr.push("removedTargetIds", .List { items: rids })
+                        dr.push("readTime", .Str { value: obs_time.clone() })
                         resp.push("documentRemove", dr.finish())
                     }
                     let b: Vec<u8> = try { pb_encode_listen_response(resp.finish())? } catch { e => { let _ = e; Vec.new<u8>() } }

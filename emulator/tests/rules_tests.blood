@@ -17,6 +17,7 @@ priv fn rules_test_req(service: str, method: str, path: str) -> RulesRequest {
         query_order_by: Vec.new<str>()
         collection_group: false
         snapshot: .None
+        probe_resource: false
     }
 }
 

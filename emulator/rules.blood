@@ -30,6 +30,9 @@ pub struct RulesRequest {
     pub query_order_by: Vec<str>
     pub collection_group: bool
     pub snapshot: Option<Snapshot>
+    /// Probe evaluation: a missing resource is represented by `RVal.Missing`
+    /// so reading its fields reports a missing-resource error.
+    pub probe_resource: bool
 }
 
 /// The outcome of evaluating a ruleset for one request.
@@ -795,6 +798,8 @@ priv enum RVal {
     Bytes(Vec<u8>)
     GeoPoint { latitude: f64, longitude: f64 }
     MapDiff { added: Vec<str>, removed: Vec<str>, changed: Vec<str>, unchanged: Vec<str> }
+    /// Probe-only value standing for a missing resource document.
+    Missing
 }
 
 priv const MAX_FUNC_DEPTH: u64 = 20
@@ -1594,6 +1599,7 @@ priv fn bytes_method(b: Vec<u8>, name: str, args: Vec<RVal>) -> RVal fails { Eva
 
 priv fn rval_method(recv: RVal, name: str, args: Vec<RVal>) -> RVal fails { EvalError } {
     match recv {
+        .Missing => fail .MissingResource,
         .Map(m) => map_method(m, name, args)?,
         .List(items) => list_method(items, name, args)?,
         .Str(s) => str_method(s, name, args)?,
@@ -1609,15 +1615,10 @@ priv fn rval_method(recv: RVal, name: str, args: Vec<RVal>) -> RVal fails { Eval
 
 priv fn rval_member(obj: RVal, name: str) -> RVal fails { EvalError } {
     match obj {
+        .Missing => fail .MissingResource,
         .Map(m) => match m.lookup(name) {
             .Some(v) => v,
-            .None => {
-                // A probe resource carries this marker so a missing field is
-                // reported as a missing-resource error rather than a generic
-                // evaluation failure.
-                if m.lookup("__missing__") is .Some(_) { fail .MissingResource }
-                fail .Failed
-            }
+            .None => fail .Failed
         },
         .Timestamp(ts) => {
             if name == "seconds" { return RVal.Int(ts.seconds) }
@@ -1640,12 +1641,10 @@ priv fn rval_member(obj: RVal, name: str) -> RVal fails { EvalError } {
 
 priv fn rval_index(obj: RVal, idx: RVal) -> RVal fails { EvalError } {
     match (obj, idx) {
+        (.Missing, _) => fail .MissingResource,
         (.Map(m), .Str(key)) => match m.lookup(key) {
             .Some(v) => v,
-            .None => {
-                if m.lookup("__missing__") is .Some(_) { fail .MissingResource }
-                fail .Failed
-            }
+            .None => fail .Failed
         },
         (.List(items), .Int(n)) => {
             if n < 0 || n.to_u64() >= items.len() { fail .Failed }
@@ -1967,31 +1966,59 @@ priv fn eval_path(segs: Vec<PathSeg>, req: RulesRequest, store: Store, funcs: Ve
 
 priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
     if op == .And {
-        let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
-        match l {
-            .Bool(b) => {
-                if !b { return RVal.Bool(false) }
-                let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
-                match r {
-                    .Bool(rb) => return RVal.Bool(rb),
-                    _ => fail .Failed
+        let l_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(left, req, store, funcs, func_map, mut env, depth)?) } catch { e => .Err(e) }
+        match l_res {
+            .Ok(l) => match l {
+                .Bool(b) => {
+                    if !b { return RVal.Bool(false) }
+                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    match r {
+                        .Bool(rb) => return RVal.Bool(rb),
+                        _ => fail .Failed
+                    }
                 }
+                _ => fail .Failed
+            },
+            .Err(e) => match e {
+                EvalError.MissingResource => {
+                    // Unknown left: a false right side still denies outright.
+                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    match r {
+                        .Bool(rb) => if !rb { return RVal.Bool(false) }
+                        _ => fail .Failed
+                    }
+                    fail .MissingResource
+                }
+                EvalError.Failed => fail .Failed
             }
-            _ => fail .Failed
         }
     }
     if op == .Or {
-        let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
-        match l {
-            .Bool(b) => {
-                if b { return RVal.Bool(true) }
-                let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
-                match r {
-                    .Bool(rb) => return RVal.Bool(rb),
-                    _ => fail .Failed
+        let l_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(left, req, store, funcs, func_map, mut env, depth)?) } catch { e => .Err(e) }
+        match l_res {
+            .Ok(l) => match l {
+                .Bool(b) => {
+                    if b { return RVal.Bool(true) }
+                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    match r {
+                        .Bool(rb) => return RVal.Bool(rb),
+                        _ => fail .Failed
+                    }
                 }
+                _ => fail .Failed
+            },
+            .Err(e) => match e {
+                EvalError.MissingResource => {
+                    // Unknown left: a true right side still allows.
+                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    match r {
+                        .Bool(rb) => if rb { return RVal.Bool(true) }
+                        _ => fail .Failed
+                    }
+                    fail .MissingResource
+                }
+                EvalError.Failed => fail .Failed
             }
-            _ => fail .Failed
         }
     }
     let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
@@ -2162,6 +2189,7 @@ priv fn full_request_segments(req: RulesRequest) -> Vec<str> {
 }
 
 priv fn resource_rval(req: RulesRequest, opt_fields: Option<Map<str, Value>>, full_segs: Vec<str>) -> RVal {
+    if req.probe_resource && opt_fields is .None { return RVal.Missing }
     match opt_fields {
         .Some(fields) => {
             if req.service == "storage" {
@@ -2450,14 +2478,7 @@ pub fn rules_evaluate_probe(r: Ruleset, req: RulesRequest, store: Store) -> (boo
         database: req.database.clone()
         bucket: req.bucket.clone()
         auth: req.auth.clone()
-        resource: match req.resource.clone() {
-            .Some(fields) => .Some(fields),
-            .None => {
-                let fields: Map<str, Value> = Map.new<str, Value>()
-                fields.insert("__missing__", Value.Boolean(true))
-                .Some(fields)
-            }
-        }
+        resource: req.resource.clone()
         request_resource: req.request_resource.clone()
         pending: req.pending.clone()
         now: req.now
@@ -2466,6 +2487,7 @@ pub fn rules_evaluate_probe(r: Ruleset, req: RulesRequest, store: Store) -> (boo
         query_order_by: req.query_order_by.clone()
         collection_group: req.collection_group
         snapshot: req.snapshot
+        probe_resource: true
     }
     let errored: bool = false
     let ok: bool = eval_ruleset(r.file, probe_req, store, mut errored)

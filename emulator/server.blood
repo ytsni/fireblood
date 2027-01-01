@@ -1852,6 +1852,7 @@ priv fn rules_base(state: EmulatorState, req: HttpRequest, service: str) -> Rule
         query_order_by: Vec.new<str>()
         collection_group: false
         snapshot: .None
+        probe_resource: false
     }
 }
 
@@ -2034,6 +2035,7 @@ priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: 
             query_order_by: r.query_order_by.clone()
             collection_group: r.collection_group
             snapshot: r.snapshot
+            probe_resource: false
         }
         match rules_evaluate(state.rules, r2, state.store) {
             .Allow => {}
@@ -2842,13 +2844,53 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>
     }
 }
 
-/// Sends a minimal 503 response for a streaming connection rejected by
-/// admission control and closes it.
+/// Refuses a streaming connection rejected by admission control using its
+/// own protocol and closes it.
 pub fn reject_stream_job(move fd: std.os.Fd, move request: StreamRequest) needs { std.sys.Net, std.sys.Clock } {
-    let _ = request
-    let resp: str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     let deadline: u64 = std.perf.now_ns() + 1_000_000_000
-    let _ = try { http_send_all(fd, resp, deadline)?; true } catch { e => { let _ = e; false } }
+    match request {
+        .Grpc { buf } => {
+            let _ = buf
+            // HTTP/2 server preface (empty SETTINGS) followed by GOAWAY with
+            // ENHANCE_YOUR_CALM so the client sees a protocol-valid refusal.
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(4u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(8u8)
+            out.push_byte(7u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(11u8)
+            let _ = try { http_send_bytes_all(fd, out, deadline)?; true } catch { e => { let _ = e; false } }
+        }
+        .Http { req } => {
+            let origin: str = webchannel_origin(req)
+            let resp: HttpResponse = http_error(503, "too many streaming connections")
+            resp.headers.insert("Access-Control-Allow-Origin", origin.clone())
+            resp.headers.insert("Access-Control-Allow-Credentials", "true")
+            resp.headers.insert("Vary", "Origin")
+            let _ = try { http_send_all(fd, http_render(resp, false), deadline)?; true } catch { e => { let _ = e; false } }
+        }
+    }
     std.sys.Net.close_quiet(move fd)
 }
 

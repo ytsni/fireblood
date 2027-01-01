@@ -150,9 +150,10 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     // workers. Keep a floor so a small BLOOD_THREADS still allows several
     // concurrent streams (a browser SDK opens Write and Listen).
     let stream_workers: u64 = if workers < 16 { 16 } else { workers }
-    // Bound how many streaming connections may be active or queued; excess
-    // connections are rejected with 503 instead of waiting without a deadline.
-    let stream_limit: u64 = stream_workers * 4 + 16
+    // Do not queue connections behind potentially permanent streams: a
+    // connection is admitted only when a streaming worker is free, and excess
+    // connections are refused immediately.
+    let stream_limit: u64 = stream_workers
     let stream_count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
     std.sync.Channel.with_receiver(ch, { rx =>
         std.sync.Channel.with_receiver(stream_ch, { srx =>

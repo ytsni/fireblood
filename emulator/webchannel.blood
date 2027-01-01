@@ -25,6 +25,8 @@ pub struct WebChannel {
     pub polled_revision: u64
     pub history: Vec<str>
     pub history_base: u64
+    pub listen_auto: bool
+    pub write_acked: u64
 }
 
 /// Whether `path` is a Firestore WebChannel endpoint.
@@ -136,13 +138,22 @@ priv fn webchannel_queue_to(mut server: ServerState, sid: str, payload: str) {
         // Keep a bounded history so a replacement back channel can replay
         // frames the client never received.
         c.history.push(frame)
-        if c.history.len() > 4096 {
+        // Evict only frames that are no longer pending: a large initial
+        // snapshot must stay deliverable on the first back-channel GET.
+        while c.history.len() > 4096 && c.history.len() > c.pending.len() {
             let kept: Vec<str> = Vec.new<str>()
             for i in 1..c.history.len() { kept.push(c.history[i].clone()) }
             c.history = kept
             c.history_base = c.history_base + 1
         }
     })
+}
+
+/// Decodes a Write stream token (base64 of the decimal token number).
+pub fn write_token_number(token: str) -> Option<u64> {
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(token, .Standard)? } catch { e => { let _ = e; return .None } }
+    let text: str = try { std.bytes.to_str(bytes.view_of())? } catch { e => { let _ = e; return .None } }
+    try { .Some(std.num.parse_u64(text.trim())?) } catch { e => { let _ = e; .None } }
 }
 
 priv fn webchannel_error_json(code: u64, status: str, message: str) -> str {
@@ -337,6 +348,39 @@ priv fn webchannel_write_request(mut tenant: EmulatorState, mut server: ServerSt
             webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "the first WriteRequest must name the database and carry no writes"))
             return
         }
+    } else {
+        if stream_id_in.len() > 0 && stream_id_in != ch.write_stream_id {
+            let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
+            webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "streamId does not match the stream"))
+            return
+        }
+        if database_in.len() > 0 && database_in != ch.database {
+            let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
+            webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "database does not match the stream"))
+            return
+        }
+        if token_in.len() > 0 {
+            match write_token_number(token_in) {
+                .Some(n) => {
+                    if n < ch.write_acked {
+                        let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
+                        webchannel_queue_to(mut server, sid, webchannel_error_json(400, "FAILED_PRECONDITION", "streamToken acknowledges an earlier write"))
+                        return
+                    }
+                    if n + 1 > ch.write_token {
+                        let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
+                        webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "streamToken is not a token issued by this stream"))
+                        return
+                    }
+                    let _ = server.channels.modify(sid.clone(), { mut c => { c.write_acked = n } })
+                }
+                .None => {
+                    let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
+                    webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "invalid streamToken"))
+                    return
+                }
+            }
+        }
     }
     let database: str = if database_in.len() > 0 { database_in } else { ch.database.clone() }
     let stream_id: str = if stream_id_in.len() > 0 { stream_id_in } else if ch.write_stream_id.len() > 0 { ch.write_stream_id.clone() } else { "0" }
@@ -418,16 +462,24 @@ priv fn webchannel_listen_request(mut tenant: EmulatorState, mut server: ServerS
     match target_json.get_view("targetId") {
         .Some(tv) => {
             let n: i64 = tv.as_i64() ?? 0
-            if n > 0 { target_id = n.to_u32() }
+            if n <= 0 {
+                webchannel_queue_to(mut server, sid, webchannel_remove_payload(0, .Some(webchannel_error_cause(3, "target ID must be positive"))))
+                return
+            }
+            if ch.listen_auto {
+                webchannel_queue_to(mut server, sid, webchannel_remove_payload(n.to_u32(), .Some(webchannel_error_cause(3, "target IDs must be assigned automatically once automatic assignment is used"))))
+                return
+            }
+            target_id = n.to_u32()
         }
-        .None => {}
-    }
-    if target_id == 0 {
-        let max_id: u32 = 0
-        for i in 0..ch.listen_targets.len() {
-            if ch.listen_targets[i].target_id > max_id { max_id = ch.listen_targets[i].target_id }
+        .None => {
+            let _ = server.channels.modify(sid.clone(), { mut c => { c.listen_auto = true } })
+            let max_id: u32 = 0
+            for i in 0..ch.listen_targets.len() {
+                if ch.listen_targets[i].target_id > max_id { max_id = ch.listen_targets[i].target_id }
+            }
+            target_id = max_id + 1
         }
-        target_id = max_id + 1
     }
     // Target IDs must be unique on a stream.
     let duplicate: bool = for i in 0..ch.listen_targets.len() {
@@ -572,12 +624,14 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
                 let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
                 let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "readTime=${read_time}", body: "", auth: "Bearer owner" })
                 let resp = std.json.object()
+                let obs_time: str = format_timestamp(webchannel_read_time(revision))
                 if st == 404 {
                     let dd = std.json.object()
                     dd.push("document", .Str { value: path.clone() })
                     let rids = std.buf.new<std.json.Value>()
                     rids.push(std.json.Value.from_u64(target.target_id.to_u64()))
                     dd.push("removedTargetIds", .List { items: rids })
+                    dd.push("readTime", .Str { value: obs_time.clone() })
                     resp.push("documentDelete", dd.finish())
                 } else {
                     let dr = std.json.object()
@@ -585,6 +639,7 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
                     let rids = std.buf.new<std.json.Value>()
                     rids.push(std.json.Value.from_u64(target.target_id.to_u64()))
                     dr.push("removedTargetIds", .List { items: rids })
+                    dr.push("readTime", .Str { value: obs_time.clone() })
                     resp.push("documentRemove", dr.finish())
                 }
                 webchannel_queue_to(mut server, sid, resp.finish().encode())
@@ -705,6 +760,8 @@ priv fn webchannel_handshake(mut server: ServerState, kind: str, params: Map<str
         polled_revision: 0
         history: Vec.new<str>()
         history_base: 0
+        listen_auto: false
+        write_acked: 0
     }
     server.channels.insert(sid.clone(), channel)
     for i in 0..count {
@@ -819,14 +876,10 @@ pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) 
         }
     }
     let now: u64 = std.perf.now_ns()
-    let _ = server.channels.modify(sid.clone(), { mut c =>
-        if now.saturating_sub(c.last_noop) > 10_000_000_000 {
-            c.last_noop = now
-            let id: u64 = c.last_msg_id + 1
-            c.last_msg_id = id
-            c.pending.push("[[${id},[\"noop\"]]]")
-        }
-    })
+    if now.saturating_sub(ch.last_noop) > 10_000_000_000 {
+        let _ = server.channels.modify(sid.clone(), { mut c => { c.last_noop = now } })
+        webchannel_queue_to(mut server, sid, "\"noop\"")
+    }
     let frames: Vec<str> = Vec.new<str>()
     let _ = server.channels.modify(sid, { mut c =>
         for i in 0..c.pending.len() { frames.push(c.pending[i].clone()) }
@@ -835,11 +888,14 @@ pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) 
     (frames, true)
 }
 
-priv fn webchannel_requeue(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, sid: str, frames: Vec<str>) needs { std.sys.Clock } {
+priv fn webchannel_requeue(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, sid: str, back_id: u64, frames: Vec<str>) needs { std.sys.Clock } {
     let deadline: u64 = std.perf.now_ns() + 10_000_000_000
     while std.perf.now_ns() < deadline {
         let attempt: Option<bool> = std.sync.Shared.try_with_mutex(state, { mut server =>
             server.channels.modify(sid.clone(), { mut c =>
+                // A replacement back channel owns delivery now; it replays
+                // from history, so the old worker must not requeue.
+                if c.back_channel_id != back_id { return }
                 let restored: Vec<str> = Vec.new<str>()
                 for i in 0..frames.len() { restored.push(frames[i].clone()) }
                 for i in 0..c.pending.len() { restored.push(c.pending[i].clone()) }
@@ -916,6 +972,7 @@ pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<
     let back_id: u64 = 0
     let replay: Vec<str> = Vec.new<str>()
     let found: bool = false
+    let checked: bool = false
     let setup_deadline: u64 = std.perf.now_ns() + 10_000_000_000
     while !found && std.perf.now_ns() < setup_deadline {
         let attempt: Option<(u64, Vec<str>)> = std.sync.Shared.try_with_mutex(state, { mut server =>
@@ -923,6 +980,7 @@ pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<
         })
         match attempt {
             .Some(result) => {
+                checked = true
                 let (seq, frames) = result
                 if seq > 0 {
                     back_id = seq
@@ -935,7 +993,7 @@ pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<
     }
     if !found {
         let deadline: u64 = std.perf.now_ns() + 10_000_000_000
-        let err_resp: HttpResponse = http_error(400, "Unknown SID")
+        let err_resp: HttpResponse = if checked { http_error(400, "Unknown SID") } else { http_error(503, "emulator busy") }
         err_resp.headers.insert("Access-Control-Allow-Origin", origin.clone())
         err_resp.headers.insert("Access-Control-Allow-Credentials", "true")
         let _ = try { http_send_all(fd, http_render(err_resp, false), deadline)?; true } catch { e => { let _ = e; false } }
@@ -999,7 +1057,7 @@ pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<
             if mut_sent < frames.len() {
                 let unsent: Vec<str> = Vec.new<str>()
                 for i in mut_sent..frames.len() { unsent.push(frames[i].clone()) }
-                webchannel_requeue(state, sid, unsent)
+                webchannel_requeue(state, sid, back_id, unsent)
             }
             break
         }
@@ -1091,6 +1149,19 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
     let payload: std.json.Value = if body_text.len() == 0 { .Null } else { std.json.decode<std.json.Value>(body_text) ?? .Null }
     let database: str = rest_listen_database(req.path)
     let origin: str = webchannel_origin(req)
+    let valid_body: bool = if body_text.len() == 0 { true } else { payload is .Object { .. } }
+    let valid_target: bool = match payload.get_view("addTarget") {
+        .Some(t) => t.get_view("query") is .Some(_) || t.get_view("documents") is .Some(_),
+        .None => true
+    }
+    if !valid_body || !valid_target {
+        let deadline: u64 = std.perf.now_ns() + 10_000_000_000
+        let err_resp: HttpResponse = http_error(400, "invalid listen request")
+        err_resp.headers.insert("Access-Control-Allow-Origin", origin.clone())
+        err_resp.headers.insert("Access-Control-Allow-Credentials", "true")
+        let _ = try { http_send_all(fd, http_render(err_resp, false), deadline)?; true } catch { e => { let _ = e; false } }
+        return
+    }
     match payload.get_view("database") {
         .Some(.Str { value }) => {
             if value.len() > 0 && value != database {
@@ -1290,14 +1361,17 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                     } else { false }
                     if !still {
                         changed = true
-                        let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "", body: "", auth: auth.clone() })
+                        let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
+                        let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "readTime=${read_time}", body: "", auth: "Bearer owner" })
                         let resp = std.json.object()
+                        let obs_time: str = format_timestamp(webchannel_read_time(revision))
                         if st == 404 {
                             let dd = std.json.object()
                             dd.push("document", .Str { value: path.clone() })
                             let rids = std.buf.new<std.json.Value>()
                             rids.push(std.json.Value.from_u64(target_id.to_u64()))
                             dd.push("removedTargetIds", .List { items: rids })
+                            dd.push("readTime", .Str { value: obs_time.clone() })
                             resp.push("documentDelete", dd.finish())
                         } else {
                             let dr = std.json.object()
@@ -1305,6 +1379,7 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                             let rids = std.buf.new<std.json.Value>()
                             rids.push(std.json.Value.from_u64(target_id.to_u64()))
                             dr.push("removedTargetIds", .List { items: rids })
+                            dr.push("readTime", .Str { value: obs_time.clone() })
                             resp.push("documentRemove", dr.finish())
                         }
                         lines.push("${resp.finish().encode()}\n")
