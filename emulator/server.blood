@@ -104,6 +104,8 @@ pub struct ServerState {
     pub default_project: str
     pub default_database: str
     pub disk_dir: Option<str>
+    pub channels: Map<str, WebChannel>
+    pub channel_seq: u64
 }
 
 /// Creates server state with the default tenant.
@@ -119,6 +121,8 @@ pub fn server_state_new(project: str, database_id: str, disk_dir: Option<str>) -
         default_project: project.clone()
         default_database: database_id.clone()
         disk_dir: disk_dir.clone()
+        channels: Map.new<str, WebChannel>()
+        channel_seq: 0
     }
 }
 
@@ -241,6 +245,10 @@ pub fn route_server(mut server: ServerState, req: HttpRequest) -> HttpResponse n
 pub fn handle_request_server(mut server: ServerState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     if req.method == "OPTIONS" {
         return HttpResponse { status: 204, content_type: "text/plain", body: "", raw_body: .None, headers: Map.new<str, str>() }
+    }
+    match webchannel_handle_request(mut server, req) {
+        .Some(resp) => return resp,
+        .None => {}
     }
     try { route_server(mut server, req)? } catch { e => api_error_response(e) }
 }
@@ -1108,6 +1116,41 @@ priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse n
     http_json(200, o.finish().encode())
 }
 
+priv fn handle_write_stream(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let stream_id: str = optional_str(json, "streamId")? ?? ""
+    let writes_val: std.json.Value = json.get("writes") ?? .Null
+    let has_writes: bool = writes_val.len() > 0
+    let token_in: str = optional_str(json, "streamToken")? ?? ""
+    let token_num: u64 = if token_in.len() == 0 { 0 } else {
+        let decoded: Vec<u8> = try { std.enc.base64_decode_vec(token_in, .Standard)? } catch { e => { let _ = e; Vec.new<u8>() } }
+        let text: str = std.text.from_utf8_lossy(decoded.view_of())
+        try { std.num.parse_u64(text.trim())? } catch { e => { let _ = e; 0 } }
+    }
+    let next_token: str = ""
+    next_token.push_u64(token_num + 1)
+    let token_b64: str = std.enc.base64_str(std.bytes.of_str(next_token).view_of(), .Standard)
+    let o = std.json.object()
+    if stream_id.len() > 0 { o.push("streamId", .Str { value: stream_id }) }
+    o.push("streamToken", .Str { value: token_b64 })
+    if has_writes {
+        let commit_body = std.json.object()
+        commit_body.push("writes", writes_val)
+        let resp: HttpResponse = handle_commit(mut state, std.bytes.of_str(commit_body.finish().encode()))?
+        if resp.status != 200 { return resp }
+        let parsed: std.json.Value = std.json.decode<std.json.Value>(resp.body) ?? .Null
+        match parsed.get_view("writeResults") {
+            .Some(wr) => o.push("writeResults", wr.to_owned()),
+            .None => {}
+        }
+        match parsed.get_view("commitTime") {
+            .Some(ct) => o.push("commitTime", ct.to_owned()),
+            .None => {}
+        }
+    }
+    http_json(200, o.finish().encode())
+}
+
 priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let names: Vec<str> = Vec.new<str>()
@@ -1671,10 +1714,11 @@ priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req:
         return handle_batch_write(mut state, req.body, req.headers)?
     }
     if action == "listen" {
-        fail ApiError.Unimplemented { message: "Listen streaming is not implemented; poll with runQuery" }
+        fail ApiError.Unimplemented { message: "Listen streaming requires the streaming endpoint" }
     }
     if action == "write" {
-        fail ApiError.Unimplemented { message: "Write streaming is not implemented; use commit" }
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "write requires POST" } }
+        return handle_write_stream(mut state, req.body)?
     }
     let _ = params
     fail ApiError.NotFound { message: "unknown action: ${action}" }
@@ -2762,6 +2806,14 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>
         std.sys.IoError { .. } => return,
     }
     let .Some(req) = req_opt else { return }
+    if webchannel_is_back_channel(req) {
+        serve_webchannel_back_channel(state, fd, req)
+        return
+    }
+    if rest_listen_is_request(req) {
+        serve_rest_listen(state, fd, req)
+        return
+    }
     // Bound the wait for the shared state mutex so a long-running request
     // cannot leave other connections waiting forever.
     let wait_deadline: u64 = std.perf.now_ns() + 60000000000

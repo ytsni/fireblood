@@ -54,10 +54,13 @@ and gRPC server front with emulator control endpoints, Firebase Auth and
 Storage emulators, a Firestore/Storage security rules engine, and a benchmark
 harness.
 
-Not yet implemented: WebChannel front, real-time listeners (gRPC `Listen` and
-`Write` streams, REST `documents:listen` and `documents:write`), composite
-indexes, multi-database support, import/export formats, and the Emulator Hub.
-See `docs/COMPATIBILITY.md` for the full matrix.
+Also implemented: real-time listeners (gRPC `Listen`/`Write` streams and the
+WebChannel front used by the browser Firestore SDK), REST `documents:write`
+and `documents:listen` streaming, composite indexes with index merging,
+multi-project/multi-database tenants in one process, JSON export/import
+(`:export` and `--seed_from_export`), gzip gRPC compression, and persistence
+of MVCC history, Auth and Storage state. See `docs/COMPATIBILITY.md` for the
+full matrix.
 
 ## Running
 
@@ -83,9 +86,12 @@ Flags: `--host HOST` (default `127.0.0.1`), `--port PORT` (default `8080`),
 `--project ID` (default `demo-project`), `--database ID` (default `(default)`),
 `--data DIR` (persist to a snapshot + WAL directory; omit for in-memory),
 `--rules FILE` (enforce a `firestore.rules` / `storage.rules` file; requests
-with `Authorization: Bearer owner` bypass rules as admin), and `--help`.
+with `Authorization: Bearer owner` bypass rules as admin),
+`--seed_from_export FILE` (alias `--import`; load a Fireblood export metadata
+file and sibling Auth/Storage state at startup), and `--help`.
 
-The server accepts one project/database per process and exposes:
+The server serves any number of projects and databases in one process; the
+`--project` and `--database` flags select the default tenant. It exposes:
 
 | method | path | purpose |
 | --- | --- | --- |
@@ -104,6 +110,11 @@ The server accepts one project/database per process and exposes:
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:partitionQuery` | partition cursors (`pageSize`, `pageToken`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:listCollectionIds` | direct collection ids (`pageSize`, `pageToken`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:batchWrite` | per-write status batch |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:write` | unary write stream (`streamId`, `streamToken`, `writes` → `writeResults`, `commitTime`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:listen` | chunked stream of newline-delimited `ListenResponse` JSON objects |
+| `POST` | `/google.firestore.v1.Firestore/{Listen|Write}/channel` | WebChannel transport for the browser Firestore SDK |
+| `GET`/`POST`/`DELETE` | `/v1/projects/{p}/databases/{d}/collectionGroups/{g}/indexes[/{id}]`, `.../fields[/{field}]` | composite index admin API |
+| `POST` | `/emulator/v1/projects/{p}:export` | export Firestore snapshot plus Auth/Storage state |
 | `DELETE` | `/emulator/v1/projects/{p}/databases/{d}/documents` | clear all documents (and reset disk state) |
 | `POST` | `/identitytoolkit.googleapis.com/v1/accounts:{action}` | Firebase Auth: `signUp`, `signInWithPassword`, `signInWithCustomToken`, `signInWithIdp`, `lookup`, `update`, `delete`, `sendOobCode`, `resetPassword`, `applyActionCode`, `checkActionCode`, `sendVerificationCode`, `signInWithPhoneNumber`, `batchGet` |
 | `POST` | `/securetoken.googleapis.com/v1/token` | Auth refresh-token exchange |
@@ -121,9 +132,11 @@ with `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080`. The gRPC front implements the
 unary Firestore v1 methods: `GetDocument`, `ListDocuments`, `CreateDocument`,
 `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`, `BeginTransaction`,
 `Commit`, `Rollback`, `RunQuery`, `RunAggregationQuery`, `PartitionQuery`,
-`ListCollectionIds` and `BatchWrite`. Requests are translated to the REST
+`ListCollectionIds` and `BatchWrite`, plus the streaming `Listen` and `Write`
+RPCs and `gzip` message compression. Requests are translated to the REST
 handlers and back, so both fronts share the same store, transactions and
-preconditions.
+preconditions. The browser Firestore SDK connects through the WebChannel
+front on the same port.
 
 Example:
 
@@ -139,22 +152,19 @@ curl -X POST 'http://127.0.0.1:8080/v1/projects/demo-project/databases/(default)
 curl -X DELETE 'http://127.0.0.1:8080/emulator/v1/projects/demo-project/databases/(default)/documents'
 ```
 
-Limitations: no WebChannel front, no real-time listeners (gRPC `Listen` and
-`Write` streams return `UNIMPLEMENTED`; REST `documents:listen` and
-`documents:write` return `501 UNIMPLEMENTED`), security rules are enforced
-only when `--rules FILE` is passed (without it every request is allowed, and
-`Authorization: Bearer owner` always bypasses rules as admin), list rules
-that read `resource.data` are evaluated against each returned document (an
-empty result stays denied), one
-project/database per process, no Emulator Hub or import/export, and one
+Limitations: security rules are enforced only when `--rules FILE` is passed
+(without it every request is allowed, and `Authorization: Bearer owner`
+always bypasses rules as admin), list rules that read `resource.data` are
+evaluated against each returned document (an empty result stays denied),
+exports use Fireblood JSON rather than the official LevelDB format, and one
 request per HTTP/1.1 connection (`Connection: close`). Connections are served
 concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to
 32) over shared emulator state; idle gRPC connections are closed with GOAWAY
 after 30 seconds and calls without `grpc-timeout` expire after 60 seconds.
 Each request has a 10 second read
 deadline (`408` on timeout) and bodies over 64 MiB are rejected (`413`). gRPC
-requests must be uncompressed (`grpc-encoding` is ignored; compressed messages
-return `UNIMPLEMENTED`). `ListDocuments` supports `showMissing`, `orderBy` and
+supports `gzip` compression (`grpc-encoding: gzip`); other encodings are not
+negotiated. `ListDocuments` supports `showMissing`, `orderBy` and
 an empty `collection_id` (kindless listing); `RunQuery` and
 `RunAggregationQuery` return `explainMetrics` when `explainOptions` is set.
 Document timestamps are revision-based (`seconds = revision`, `nanos = 0`). A

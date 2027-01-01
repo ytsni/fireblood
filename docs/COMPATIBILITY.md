@@ -114,8 +114,13 @@ library. This page lists what is covered and what is not yet implemented.
   `FAILED_PRECONDITION`) and an empty `collection_id` (kindless listing).
   Explicitly empty request and response field masks are preserved.
   `grpc-timeout` is honoured, unary requests must contain exactly one complete
-  message frame, compressed request messages return `UNIMPLEMENTED`, and
-  unknown methods return `UNIMPLEMENTED`. Verified against
+  message frame, and unknown methods return `UNIMPLEMENTED`. Request and
+  response messages support `grpc-encoding: gzip` (negotiated per call; a
+  compressed frame without a matching `grpc-encoding` header is rejected with
+  status 12). `Listen` (bidirectional streaming) and `Write` (client
+  streaming) are implemented with target add/remove, initial snapshots,
+  document changes/deletes/removes, resume tokens, `once` targets, stream
+  tokens and per-request write results. Verified against
   `@google-cloud/firestore` 9.4.1: the 20,000-document benchmark workload
   produces the same ingest, store and 26 query-shape digests as the in-memory
   library and the official emulator.
@@ -135,7 +140,8 @@ library. This page lists what is covered and what is not yet implemented.
   (`iss`, `aud`, `auth_time`, `iat`, `exp`, `user_id`, `sub`, `email`,
   `firebase.identities`, `firebase.sign_in_provider`) and merged custom
   claims. Password or email changes bump `validSince` and revoke old tokens.
-- In-memory only; no persistence across restarts.
+- State (accounts, refresh sessions, OOB/SMS codes, config) is persisted to
+  `auth.json` under `--data DIR` and reloaded on restart.
 
 ### Storage emulator
 
@@ -149,8 +155,9 @@ library. This page lists what is covered and what is not yet implemented.
   `downloadTokens` and optional custom metadata and cache headers.
 - Emulator control: `DELETE /emulator/v1/projects/{p}/buckets`,
   `.../buckets/{bucket}` and `.../buckets/{bucket}/objects` clear objects.
-- In-memory only; `md5Hash` is a deterministic placeholder (SHA-256 prefix)
-  and timestamps use the monotonic clock.
+- `md5Hash` is a real MD5 digest of the object bytes and timestamps use the
+  wall clock. State is persisted to `storage.json` under `--data DIR` and
+  reloaded on restart.
 
 ### Security rules
 
@@ -182,15 +189,66 @@ library. This page lists what is covered and what is not yet implemented.
 - Denied requests return `403 PERMISSION_DENIED` with the Google API error
   envelope.
 
+### Real-time listeners and WebChannel
+
+- gRPC `Listen` and `Write` streaming RPCs (see above).
+- WebChannel front for the browser Firestore SDK at
+  `/google.firestore.v1.Firestore/{Listen|Write}/channel`: handshake POST
+  with `headers`/`count`/`ofs`/`reqN___data__` form fields, length-prefixed
+  JSON frames, long-lived back-channel GET, forward POSTs, `noop` heartbeats
+  and `TYPE=terminate`. The `Authorization` header encoded in the `headers`
+  form field is used for security rules. Verified with the browser build of
+  `firebase` 13.5.1 (`setDoc`, `getDocs`, `onSnapshot` on documents and
+  queries, concurrent listeners).
+- REST `documents:write` accepts `{streamId, writes, streamToken}` and returns
+  a `WriteResponse` JSON object (`streamId`, `streamToken`, `writeResults`,
+  `commitTime`); REST `documents:listen` streams newline-delimited
+  `ListenResponse` JSON objects over chunked transfer encoding. Both are
+  Fireblood extensions (the official emulator returns 404 for them).
+
+### Composite indexes
+
+- Per-collection-group composite index definitions with ordered fields
+  (ascending/descending), query scopes and index entries maintained on every
+  write. The query planner uses a matching composite index for multi-field
+  ordered queries (forward and reverse scans, equality prefixes) and falls
+  back to the field index when a field is unindexed.
+- Admin API superset: `GET`/`POST .../collectionGroups/{g}/indexes`,
+  `GET`/`DELETE .../indexes/{id}`, `GET .../fields`, `GET`/`PATCH
+  .../fields/{field}` (the official emulator returns 404 for these).
+
+### Multi-project and multi-database
+
+- One process serves any number of projects and databases: Firestore REST and
+  gRPC paths, Auth project paths, Storage buckets (including
+  `.appspot.com`/`.firebasestorage.app` project mapping) and emulator control
+  paths select the tenant. Each tenant has its own store, WAL and snapshot;
+  Auth, Storage and rules state are shared per project. Non-default tenants
+  persist under `--data DIR/tenants/{project}/{database}`.
+
+### Export and import
+
+- `POST /emulator/v1/projects/{p}:export` with `{database, export_directory,
+  export_name}` writes `firestore_export/firestore_export.overall_export_metadata`
+  (a Fireblood JSON snapshot) plus sibling `auth.json` and `storage.json`.
+- `--seed_from_export FILE` (alias `--import`) loads that metadata file (and
+  sibling Auth/Storage state) at startup. The official emulator's LevelDB
+  export format is not read; exports are Fireblood JSON.
+
+### Persistence
+
+- MVCC history is stored in snapshots (`current_revision`, per-revision
+  document states and tombstones), so history survives compaction and
+  restarts. Snapshots written by older versions fall back to
+  `update_time.seconds`.
+- Auth and Storage emulator state persist across restarts under `--data DIR`.
+
 ## Not yet implemented
 
-- WebChannel protocol front.
-- Real-time listeners and watch streams (gRPC `Listen` and `Write` streams
-  return `UNIMPLEMENTED`; REST `documents:listen` and `documents:write` return
-  `501 UNIMPLEMENTED`).
-- Composite indexes and index merging.
-- Multi-database and multi-tenant stores (one project/database per process).
-- Official import/export formats and the Emulator Hub.
-- Persistence of Auth and Storage state across restarts.
-- Persistence of MVCC history across compaction (a snapshot stores current
-  documents; history is rebuilt only from WAL replay).
+- Official emulator LevelDB export format (Fireblood exports are JSON) and
+  Emulator Hub registration (the Hub is CLI-side; the export endpoint and
+  `--seed_from_export` are implemented).
+- Document timestamps are revision-based (`seconds = revision`, `nanos = 0`).
+- One request per HTTP/1.1 connection (`Connection: close`); HTTP/2 is used
+  for gRPC only.
+- gRPC compression supports `gzip` only (deflate/zstd are not negotiated).

@@ -1,0 +1,60 @@
+namespace fireblood;
+
+test "proto codecs round-trip Listen and Write streaming messages" {
+    // WriteRequest decode: database, streamId, one update write.
+    let doc = proto.Writer.new()
+    doc.string(1, "projects/demo-project/databases/(default)/documents/users/alice")
+    let wr = proto.Writer.new()
+    wr.message(1, doc.view_of())
+    let w = proto.Writer.new()
+    w.string(1, "projects/demo-project/databases/(default)")
+    w.string(2, "stream-1")
+    w.message(3, wr.view_of())
+    let wbytes: Vec<u8> = w.finish()
+    let decoded: std.json.Value = try { pb_decode_write_request(wbytes.view_of())? } catch { e => { assert e.at == 999999; .Null } }
+    assert (decoded.get("database") ?? .Null).as_str() == .Some("projects/demo-project/databases/(default)")
+    assert (decoded.get("streamId") ?? .Null).as_str() == .Some("stream-1")
+    assert (decoded.get("writes") ?? .Null).len() == 1
+    let first_write: std.json.Value = match decoded.get_view("writes") {
+        .Some(.List { items }) => items.get(0).clone(),
+        _ => .Null
+    }
+    let upd: std.json.Value = first_write.get("update") ?? .Null
+    assert (upd.get("name") ?? .Null).as_str() == .Some("projects/demo-project/databases/(default)/documents/users/alice")
+    // WriteResponse encode.
+    let resp = std.json.object()
+    resp.push("streamId", .Str { value: "stream-1" })
+    resp.push("streamToken", .Str { value: "MA==" })
+    let bytes: Vec<u8> = try { pb_encode_write_response(resp.finish())? } catch { e => { let _ = e; assert false; Vec.new<u8>() } }
+    assert bytes.len() > 0
+    // ListenRequest decode: add_target with query target.
+    let lw = proto.Writer.new()
+    lw.string(1, "projects/demo-project/databases/(default)")
+    let target = proto.Writer.new()
+    target.int32(5, 1002)
+    let qt = proto.Writer.new()
+    qt.string(1, "projects/demo-project/databases/(default)/documents")
+    let sq = proto.Writer.new()
+    let cs = proto.Writer.new()
+    cs.string(2, "users")
+    sq.message(2, cs.view_of())
+    qt.message(2, sq.view_of())
+    target.message(2, qt.view_of())
+    lw.message(2, target.view_of())
+    let lbytes_in: Vec<u8> = lw.finish()
+    let ldec: std.json.Value = try { pb_decode_listen_request(lbytes_in.view_of())? } catch { e => { assert e.at == 999999; .Null } }
+    let add: std.json.Value = ldec.get("addTarget") ?? .Null
+    assert (add.get("targetId") ?? .Null).as_i64() == .Some(1002)
+    let q: std.json.Value = add.get("query") ?? .Null
+    assert (q.get("parent") ?? .Null).as_str() == .Some("projects/demo-project/databases/(default)/documents")
+    // ListenResponse encode: target change ADD.
+    let lr = std.json.object()
+    let tc = std.json.object()
+    tc.push("targetChangeType", .Str { value: "ADD" })
+    let ids = std.buf.new<std.json.Value>()
+    ids.push(std.json.Value.from_u64(1002))
+    tc.push("targetIds", .List { items: ids })
+    lr.push("targetChange", tc.finish())
+    let lbytes: Vec<u8> = try { pb_encode_listen_response(lr.finish())? } catch { e => { let _ = e; assert false; Vec.new<u8>() } }
+    assert lbytes.len() > 0
+}

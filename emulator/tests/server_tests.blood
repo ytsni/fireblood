@@ -506,7 +506,7 @@ test "emulator handles options and unknown routes" {
         let (st2, listen) = emu_call(mut state, "POST", "${emu_root()}/documents:listen", "{}")
         assert st2 == 501 && emu_str(listen.get("error") ?? .Null, "status") == "UNIMPLEMENTED"
         let (st3, write) = emu_call(mut state, "POST", "${emu_root()}/documents:write", "{}")
-        assert st3 == 501
+        assert st3 == 200 && emu_str(write, "streamToken") == "MQ=="
         let (st4, health) = emu_call(mut state, "GET", "/health", "")
         assert st4 == 200 && emu_str(health, "status") == "ok"
         let (st5, wrong_db) = emu_call(mut state, "GET", "/v1/projects/other/databases/(default)/documents/users", "")

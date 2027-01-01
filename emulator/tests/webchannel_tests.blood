@@ -1,0 +1,146 @@
+namespace fireblood;
+
+priv fn wc_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    let headers: Map<str, str> = Map.new<str, str>()
+    headers.insert("content-type", "application/x-www-form-urlencoded")
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    HttpRequest { method: method.clone(), target: "", path: path.clone(), query: query.clone(), headers, body: bytes }
+}
+
+priv fn wc_call(mut server: ServerState, method: str, path: str, query: str, body: str) -> (u16, str) needs { std.sys.Fs, std.sys.Clock } {
+    let resp: HttpResponse = handle_request_server(mut server, wc_req(method, path, query, body))
+    (resp.status, resp.body.clone())
+}
+
+priv fn wc_sid(body: str) -> str {
+    let marker: str = "\"c\",\""
+    let at: u64 = try { body.find(marker)? } catch { std.NotFound { .. } => return "" }
+    let rest: str = body[at + marker.len()..].clone()
+    let end: u64 = try { rest.find("\"")? } catch { std.NotFound { .. } => return "" }
+    rest[..end].clone()
+}
+
+test "webchannel write handshake, forward write and terminate" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let db: str = "projects/demo-project/databases/(default)"
+        let path: str = "/google.firestore.v1.Firestore/Write/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let hs_body: str = "headers=Authorization%3ABearer%20owner%0D%0AContent-Type%3Atext%2Fplain%0D%0A&count=1&ofs=0&req0___data__=%7B%22database%22%3A%22projects%2Fdemo-project%2Fdatabases%2F(default)%22%7D"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        assert std.text.starts_with(body, "52\n[[0,[\"c\",\"")
+        let sid: str = wc_sid(body)
+        assert sid.len() == 24
+        let .Some(ch) = server.channels.lookup(sid.clone()) else { assert false; return }
+        assert ch.kind == "Write"
+        assert ch.auth == "Bearer owner"
+        assert ch.database == db
+        // The initial WriteRequest response and the noop are queued.
+        let (frames, alive) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive
+        assert frames.len() == 2
+        assert frames[0] == "[[1,[{\"streamId\":\"0\",\"streamToken\":\"MA==\"}]]]"
+        assert frames[1] == "[[2,[\"noop\"]]]"
+        // Forward POST with a write.
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        let write_json: str = "{\"streamToken\":\"MA==\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}}]}"
+        let fwd_body: str = "count=1&ofs=1&req0___data__=${write_json}"
+        let (st2, body2) = wc_call(mut server, "POST", path, fwd_query, fwd_body)
+        assert st2 == 200
+        assert body2 == "7\n[1,2,7]"
+        let (frames2, alive2) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive2
+        assert frames2.len() == 1
+        assert std.text.starts_with(frames2[0], "[[3,[{\"streamToken\":\"MQ==\",\"writeResults\":[{\"updateTime\":")
+        // The document is stored.
+        let (st3, doc) = emu_server_call(mut server, "GET", "/v1/projects/demo-project/databases/(default)/documents/users/alice", "")
+        assert st3 == 200
+        assert emu_field_str(doc, "name") == "Alice"
+        // Terminate closes the channel.
+        let term_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=3&TYPE=terminate&zx=ghi&t=1"
+        let (st4, body4) = wc_call(mut server, "POST", path, term_query, "count=0")
+        assert st4 == 200
+        assert body4 == "7\n[0,3,7]"
+        let (_, alive3) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert !alive3
+    }
+}
+
+test "webchannel listen handshake streams initial snapshot and changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let (st0, _) = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}")
+        assert st0 == 200
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let hs_body: str = "headers=X-Goog-Api-Client%3Agl-js%2F%20fire%2F13.5.0%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        assert sid.len() == 24
+        let (frames, alive) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive
+        // ADD, documentChange, CURRENT, heartbeat, noop.
+        assert frames.len() == 5
+        assert std.text.starts_with(frames[0], "[[1,[{\"targetChange\":{\"targetChangeType\":\"ADD\",\"targetIds\":[1002]}}]]]")
+        assert std.text.starts_with(frames[1], "[[2,[{\"documentChange\":{\"document\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/alice\"")
+        assert std.text.starts_with(frames[2], "[[3,[{\"targetChange\":{\"targetChangeType\":\"CURRENT\",\"targetIds\":[1002],\"resumeToken\":")
+        assert std.text.starts_with(frames[3], "[[4,[{\"targetChange\":{\"resumeToken\":")
+        assert frames[4] == "[[5,[\"noop\"]]]"
+        // A new document produces a documentChange and a targetChange.
+        let (st1, _) = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=bob", "{\"fields\":{\"name\":{\"stringValue\":\"Bob\"}}}")
+        assert st1 == 200
+        let (frames2, alive2) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive2
+        assert frames2.len() == 2
+        assert std.text.starts_with(frames2[0], "[[6,[{\"documentChange\":{\"document\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/bob\"")
+        assert std.text.starts_with(frames2[1], "[[7,[{\"targetChange\":{\"resumeToken\":")
+        // Deleting a document produces a documentDelete.
+        let (st2, _) = emu_server_call(mut server, "DELETE", "${root}/documents/users/alice", "")
+        assert st2 == 200
+        let (frames3, alive3) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive3
+        assert frames3.len() == 2
+        assert std.text.starts_with(frames3[0], "[[8,[{\"documentDelete\":{\"document\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"removedTargetIds\":[1002]}}]]]")
+        // removeTarget queues a REMOVE target change.
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        let rm_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"removeTarget\":1002}"
+        let (st3, body3) = wc_call(mut server, "POST", path, fwd_query, "count=1&ofs=1&req0___data__=${rm_json}")
+        assert st3 == 200
+        assert body3 == "7\n[1,9,7]"
+        let (frames4, alive4) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive4
+        assert frames4.len() == 1
+        assert frames4[0] == "[[10,[{\"targetChange\":{\"targetChangeType\":\"REMOVE\",\"targetIds\":[1002]}}]]]"
+    }
+}
+
+test "rest documents write and listen request detection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let (st, resp) = emu_server_call(mut server, "POST", "${root}/documents:write", "{\"streamId\":\"s1\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}}]}")
+        assert st == 200
+        assert emu_str(resp, "streamId") == "s1"
+        assert emu_str(resp, "streamToken") == "MQ=="
+        assert (resp.get("writeResults") ?? .Null).len() == 1
+        assert emu_str(resp, "commitTime").len() > 0
+        // A second write continues the stream token.
+        let (st2, resp2) = emu_server_call(mut server, "POST", "${root}/documents:write", "{\"streamToken\":\"MQ==\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/bob\",\"fields\":{\"name\":{\"stringValue\":\"Bob\"}}}}]}")
+        assert st2 == 200
+        assert emu_str(resp2, "streamToken") == "Mg=="
+        // An empty write request only advances the token.
+        let (st3, resp3) = emu_server_call(mut server, "POST", "${root}/documents:write", "{\"streamToken\":\"Mg==\"}")
+        assert st3 == 200
+        assert emu_str(resp3, "streamToken") == "Mw=="
+        assert (resp3.get("writeResults") ?? .Null) is .Null
+        // REST listen detection.
+        let listen_req: HttpRequest = wc_req("POST", "${root}/documents:listen", "", "{}")
+        assert rest_listen_is_request(listen_req)
+        let other_req: HttpRequest = wc_req("POST", "${root}/documents:commit", "", "{}")
+        assert !rest_listen_is_request(other_req)
+    }
+}

@@ -250,7 +250,10 @@ pub fn pb_decode_write(data: [u8]) -> std.json.Value fails { proto.Error } {
     let r = proto.Reader.new(data, proto.Options.standard())?
     while r.next(data)? is .Some(f) {
         match f.number() {
-            1 if f.wire() is .LengthDelimited => o.push("update", pb_decode_document(f.payload(data))?)
+            1 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                o.push("update", pb_decode_document(sub)?)
+            }
             2 if f.wire() is .LengthDelimited => o.push("delete", .Str { value: r.string(data, f)? })
             6 if f.wire() is .LengthDelimited => {
                 let sub: [u8] = f.payload(data)
@@ -881,6 +884,256 @@ pub fn pb_encode_explain_metrics(v: std.json.Value) -> Vec<u8> {
             w.message(2, ew.view_of())
         }
         .None => {}
+    }
+    w.finish()
+}
+
+// --- Listen and Write streaming codecs ---
+
+priv fn pb_decode_query_target(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => o.push("parent", .Str { value: r.string(data, f)? })
+            2 if f.wire() is .LengthDelimited => o.push("structuredQuery", pb_decode_structured_query(f.payload(data))?)
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+priv fn pb_decode_documents_target(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let docs = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 if f.wire() is .LengthDelimited => docs.push(.Str { value: r.string(data, f)? })
+            _ => {}
+        }
+    }
+    let o = std.json.object()
+    o.push("documents", .List { items: docs })
+    o.finish()
+}
+
+priv fn pb_decode_target(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 if f.wire() is .LengthDelimited => o.push("query", pb_decode_query_target(f.payload(data))?)
+            3 if f.wire() is .LengthDelimited => o.push("documents", pb_decode_documents_target(f.payload(data))?)
+            5 if f.wire() is .Varint => o.push("targetId", std.json.Value.from_i64(r.int32(data, f)?.to_i64()))
+            6 if f.wire() is .Varint => o.push("once", .Bool { value: r.int32(data, f)? != 0 })
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a ListenRequest into JSON.
+pub fn pb_decode_listen_request(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => o.push("database", .Str { value: r.string(data, f)? })
+            2 if f.wire() is .LengthDelimited => o.push("addTarget", pb_decode_target(f.payload(data))?)
+            3 if f.wire() is .Varint => o.push("removeTarget", std.json.Value.from_i64(r.int32(data, f)?.to_i64()))
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a WriteRequest into JSON.
+pub fn pb_decode_write_request(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let writes = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    loop {
+        let f_opt: Option<proto.Field> = r.next(data)?
+        let .Some(f) = f_opt else { break }
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let s: str = r.string(data, f)?
+                o.push("database", .Str { value: s })
+            }
+            2 if f.wire() is .LengthDelimited => {
+                let s: str = r.string(data, f)?
+                o.push("streamId", .Str { value: s })
+            }
+            3 if f.wire() is .LengthDelimited => writes.push(pb_decode_write(f.payload(data))?)
+            4 if f.wire() is .LengthDelimited => {
+                let b: Vec<u8> = r.bytes(data, f)?
+                o.push("streamToken", .Str { value: std.enc.base64_str(b.view_of(), .Standard) })
+            }
+            _ => {}
+        }
+    }
+    o.push("writes", .List { items: writes })
+    o.finish()
+}
+
+priv fn pb_encode_target_change(v: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    let kind: str = (v.get("targetChangeType") ?? .Null).as_str() ?? "NO_CHANGE"
+    let code: i32 = if kind == "ADD" { 1 } else if kind == "REMOVE" { 2 } else if kind == "CURRENT" { 3 } else if kind == "RESET" { 4 } else { 0 }
+    if code != 0 { w.int32(1, code) }
+    match v.get_view("targetIds") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let n: i64 = items.get(i).as_i64() ?? 0
+                w.int32(2, n.to_i32())
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("resumeToken") {
+        .Some(.Str { value }) => {
+            let b: Vec<u8> = try { std.enc.base64_decode_vec(value, .Standard)? } catch { e => { let _ = e; Vec.new<u8>() } }
+            if b.len() > 0 { w.bytes(4, b.view_of()) }
+        }
+        _ => {}
+    }
+    match v.get_view("readTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 6, value)?,
+        _ => {}
+    }
+    w.finish()
+}
+
+priv fn pb_encode_document_change(v: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    match v.get_view("document") {
+        .Some(doc) => {
+            let dw = proto.Writer.new()
+            pb_encode_document(doc.to_owned(), mut dw)?
+            w.message(1, dw.view_of())
+        }
+        _ => {}
+    }
+    match v.get_view("targetIds") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let n: i64 = items.get(i).as_i64() ?? 0
+                w.int32(5, n.to_i32())
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("removedTargetIds") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let n: i64 = items.get(i).as_i64() ?? 0
+                w.int32(6, n.to_i32())
+            }
+        }
+        _ => {}
+    }
+    w.finish()
+}
+
+priv fn pb_encode_document_delete(v: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    let name: str = (v.get("document") ?? .Null).as_str() ?? ""
+    if name.len() > 0 { w.string(1, name) }
+    match v.get_view("removedTargetIds") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let n: i64 = items.get(i).as_i64() ?? 0
+                w.int32(6, n.to_i32())
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("readTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 4, value)?,
+        _ => {}
+    }
+    w.finish()
+}
+
+priv fn pb_encode_document_remove(v: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    let name: str = (v.get("document") ?? .Null).as_str() ?? ""
+    if name.len() > 0 { w.string(1, name) }
+    match v.get_view("removedTargetIds") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let n: i64 = items.get(i).as_i64() ?? 0
+                w.int32(2, n.to_i32())
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("readTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 4, value)?,
+        _ => {}
+    }
+    w.finish()
+}
+
+/// Encodes a ListenResponse JSON object as protobuf.
+pub fn pb_encode_listen_response(v: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    match v.get_view("targetChange") {
+        .Some(tc) => {
+            let b: Vec<u8> = pb_encode_target_change(tc.to_owned())?
+            w.message(2, b.view_of())
+        }
+        _ => {}
+    }
+    match v.get_view("documentChange") {
+        .Some(dc) => {
+            let b: Vec<u8> = pb_encode_document_change(dc.to_owned())?
+            w.message(3, b.view_of())
+        }
+        _ => {}
+    }
+    match v.get_view("documentDelete") {
+        .Some(dd) => {
+            let b: Vec<u8> = pb_encode_document_delete(dd.to_owned())?
+            w.message(4, b.view_of())
+        }
+        _ => {}
+    }
+    match v.get_view("documentRemove") {
+        .Some(dr) => {
+            let b: Vec<u8> = pb_encode_document_remove(dr.to_owned())?
+            w.message(6, b.view_of())
+        }
+        _ => {}
+    }
+    w.finish()
+}
+
+/// Encodes a WriteResponse JSON object as protobuf.
+pub fn pb_encode_write_response(v: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    let sid: str = (v.get("streamId") ?? .Null).as_str() ?? ""
+    if sid.len() > 0 { w.string(1, sid) }
+    match v.get_view("streamToken") {
+        .Some(.Str { value }) => {
+            let b: Vec<u8> = try { std.enc.base64_decode_vec(value, .Standard)? } catch { e => { let _ = e; Vec.new<u8>() } }
+            if b.len() > 0 { w.bytes(2, b.view_of()) }
+        }
+        _ => {}
+    }
+    match v.get_view("writeResults") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let rw = proto.Writer.new()
+                pb_encode_write_result(items.get(i).clone(), mut rw)?
+                w.message(3, rw.view_of())
+            }
+        }
+        _ => {}
+    }
+    match v.get_view("commitTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 4, value)?,
+        _ => {}
     }
     w.finish()
 }
