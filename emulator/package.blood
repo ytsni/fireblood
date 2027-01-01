@@ -1,0 +1,9 @@
+/// `fireblood-emulator`: the Firestore-compatible REST server front for the
+/// `fireblood` library.
+Package {
+    name: "fireblood-emulator"
+    src: "."
+    entry: "fireblood_emulator.main"
+    deps: [Dep { name: "fireblood" }]
+    caps: [.Fs, .Env, .Stdio, .Net, .Clock]
+}

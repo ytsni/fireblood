@@ -1,0 +1,121 @@
+/// CLI entry for `fireblood-emulator`: serves the Firestore REST API and the
+/// emulator control endpoints over HTTP/1.1.
+namespace fireblood;
+
+priv fn emu_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fireblood-emulator: Firestore-compatible REST emulator")
+    std.sys.Stdio.eprintln("usage: fireblood-emulator [--host HOST] [--port PORT] [--project ID] [--database ID] [--data DIR]")
+    2
+}
+
+priv fn parse_host(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(0x7f000001) }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 { return .None }
+    let bits: u32 = 0
+    for i in 0..4 {
+        let n: u64 = try { std.num.parse_u64(parts[i].trim())? } catch { e => { let _ = e; return .None } }
+        if n > 255 { return .None }
+        bits = (bits << 8) | n.to_u32()
+    }
+    .Some(bits)
+}
+
+pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let host: str = "127.0.0.1"
+    let port: u16 = 8080
+    let project: str = "demo-project"
+    let database_id: str = "(default)"
+    let data_dir: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        let flag: str = arg.clone()
+        let inline: Option<str> = .None
+        let _ = try {
+            let at: u64 = std.text.find(arg, "=")?
+            flag = arg[..at].clone()
+            inline = .Some(arg[at + 1..].clone())
+            true
+        } catch { e => { let _ = e; false } }
+        let value: str = ""
+        let has_value: bool = false
+        if inline is .Some(v) {
+            value = v
+            has_value = true
+        } else if i + 1 < args.len() {
+            value = args[i + 1].clone()
+            has_value = true
+            i += 1
+        }
+        i += 1
+        if flag == "--help" || flag == "-h" { return emu_usage() }
+        if flag == "--host" {
+            if !has_value { return emu_usage() }
+            host = value
+        } else if flag == "--port" {
+            if !has_value { return emu_usage() }
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(value.trim())?) } catch { e => { let _ = e; Option.None } }
+            match parsed {
+                .Some(n) => if n <= 65535 { port = n.to_u16() } else { return emu_usage() }
+                .None => return emu_usage()
+            }
+        } else if flag == "--project" {
+            if !has_value { return emu_usage() }
+            project = value
+        } else if flag == "--database" {
+            if !has_value { return emu_usage() }
+            database_id = value
+        } else if flag == "--data" {
+            if !has_value { return emu_usage() }
+            data_dir = .Some(value)
+        } else {
+            return emu_usage()
+        }
+    }
+    let host_bits: u32 = match parse_host(host) {
+        .Some(bits) => bits
+        .None => {
+            std.sys.Stdio.eprintln("fireblood-emulator: invalid host: ${host}")
+            return 2
+        }
+    }
+    let state: EmulatorState = try { emulator_state_new(project, database_id, data_dir)? } catch { e => {
+        std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
+        return 1
+    } }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
+    let listener: std.os.Fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => {
+        let _ = e
+        std.sys.Stdio.eprintln("fireblood-emulator: failed to listen on ${host}:${port}")
+        return 1
+    } }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = try { std.sys.Net.local_port(listener)? } catch { e => { let _ = e; port } }
+    let banner: str = "fireblood-emulator listening on http://"
+    banner.push(host)
+    banner.push(":")
+    banner.push_u64(actual_port.to_u64())
+    banner.push(" (project ")
+    banner.push(project)
+    banner.push(", database ")
+    banner.push(database_id)
+    banner.push(")\n")
+    std.sys.Stdio.write_out(banner) ?? ()
+    while true {
+        let conn: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => { let _ = e; continue } }
+        serve_connection(mut state, conn)
+        std.sys.Net.close_quiet(move conn)
+    }
+    0
+}
+
+namespace fireblood_emulator;
+
+/// Program entry: wires the host environment and stdio, then runs the server.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        fireblood.emulator_run()
+    }
+}

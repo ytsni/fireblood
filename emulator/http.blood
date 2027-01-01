@@ -1,0 +1,364 @@
+/// Minimal HTTP/1.1 server plumbing for the Firestore REST front: request
+/// parsing over a TCP socket, response rendering, URL decoding and query
+/// parameter parsing.
+namespace fireblood;
+
+/// Why an HTTP request could not be parsed.
+pub enum HttpError {
+    Malformed { message: str }
+    TooLarge
+    Incomplete
+    Timeout
+}
+
+/// One parsed HTTP request.
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+/// One HTTP response to render.
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+    pub headers: Map<str, str>
+}
+
+/// The reason phrase for an HTTP status code.
+pub fn http_status_text(status: u16) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        415 => "Unsupported Media Type"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        _ => "OK"
+    }
+}
+
+/// The canonical gRPC-style status name for an HTTP status code.
+pub fn http_status_name(status: u16) -> str {
+    match status {
+        200 => "OK"
+        201 => "OK"
+        204 => "OK"
+        400 => "INVALID_ARGUMENT"
+        401 => "UNAUTHENTICATED"
+        403 => "PERMISSION_DENIED"
+        404 => "NOT_FOUND"
+        405 => "UNIMPLEMENTED"
+        408 => "DEADLINE_EXCEEDED"
+        409 => "ALREADY_EXISTS"
+        412 => "FAILED_PRECONDITION"
+        413 => "INVALID_ARGUMENT"
+        415 => "INVALID_ARGUMENT"
+        500 => "INTERNAL"
+        501 => "UNIMPLEMENTED"
+        503 => "UNAVAILABLE"
+        _ => "UNKNOWN"
+    }
+}
+
+/// A JSON response.
+pub fn http_json(status: u16, move body: str) -> HttpResponse {
+    HttpResponse { status, content_type: "application/json; charset=utf-8", body, headers: Map.new<str, str>() }
+}
+
+/// A JSON error response in the Google API error envelope.
+pub fn http_error(status: u16, message: str) -> HttpResponse {
+    let o = std.json.object()
+    let e = std.json.object()
+    e.push("code", std.json.Value.from_u64(status.to_u64()))
+    e.push("message", .Str { value: message.clone() })
+    e.push("status", .Str { value: http_status_name(status) })
+    o.push("error", e.finish())
+    http_json(status, o.finish().encode())
+}
+
+/// Renders a response as HTTP/1.1 text.
+pub fn http_render(resp: HttpResponse, keep_alive: bool) -> str {
+    let out: str = "HTTP/1.1 "
+    out.push_u64(resp.status.to_u64())
+    out.push(" ")
+    out.push(http_status_text(resp.status))
+    out.push("\r\nContent-Type: ")
+    out.push(resp.content_type)
+    out.push("\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    out.push("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-goog-api-client, x-goog-request-params, x-goog-api-key, x-firebase-gmpid, google-cloud-resource-prefix, x-firebase-appcheck\r\nAccess-Control-Max-Age: 3600\r\n")
+    resp.headers.for_each { k, v => {
+        out.push(k)
+        out.push(": ")
+        out.push(v)
+        out.push("\r\n")
+    } }
+    if keep_alive { out.push("Connection: keep-alive\r\n") } else { out.push("Connection: close\r\n") }
+    out.push("\r\n")
+    out.push(resp.body)
+    out
+}
+
+/// Finds the byte offset of the `\r\n\r\n` header terminator.
+pub fn http_find_header_end(bytes: [u8]) -> Option<u64> {
+    let n: u64 = bytes.len()
+    if n < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < n {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Percent-decodes a URL path segment (UTF-8 lossy on malformed input).
+pub fn http_percent_decode(s: str) -> str {
+    let bytes: Vec<u8> = try { std.enc.percent_decode_bytes(s)? } catch { e => { let _ = e; let copy: str = ""; copy.push(s); return copy } }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let out: str = ""
+    out.push(text)
+    out
+}
+
+/// Parses a raw query string into decoded key/value pairs.
+pub fn http_query_params(query: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    if query.len() == 0 { return out }
+    let pairs: Vec<str> = query.split("&")
+    for i in 0..pairs.len() {
+        let pair: str = pairs[i].clone()
+        if pair.len() == 0 { continue }
+        let eq: u64 = try { pair.find("=")? } catch { std.NotFound { .. } => pair.len() }
+        let raw_key: str = pair[..eq].clone()
+        let raw_value: str = if eq < pair.len() { pair[eq + 1..].clone() } else { "" }
+        let key: str = http_form_decode(raw_key)
+        let value: str = http_form_decode(raw_value)
+        if !out.contains(key) { out.insert(key.clone(), Vec.new<str>()) }
+        let _ = out.modify(key, { mut values => values.push(value.clone()) })
+    }
+    out
+}
+
+priv fn http_form_decode(s: str) -> str {
+    let bytes: Vec<u8> = try { std.enc.percent_decode_form_bytes(s)? } catch { e => { let _ = e; let copy: str = ""; copy.push(s); return copy } }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let out: str = ""
+    out.push(text)
+    out
+}
+
+/// The first value of a query parameter, if present.
+pub fn http_query_first(params: Map<str, Vec<str>>, key: str) -> Option<str> {
+    match params.lookup(key) {
+        .Some(values) => if values.len() > 0 { .Some(values[0].clone()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Every value of a query parameter, including comma-separated lists.
+pub fn http_query_all(params: Map<str, Vec<str>>, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match params.lookup(key) {
+        .Some(values) => {
+            for i in 0..values.len() {
+                let parts: Vec<str> = values[i].split(",")
+                for j in 0..parts.len() {
+                    let part: str = parts[j].trim()
+                    if part.len() > 0 { out.push(part.clone()) }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn http_parse_head(head: str) -> (str, str, Map<str, str>) fails { HttpError } {
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0 { fail HttpError.Malformed { message: "empty request" } }
+    let parts: Vec<str> = lines[0].split(" ")
+    if parts.len() < 3 { fail HttpError.Malformed { message: "malformed request line" } }
+    let headers: Map<str, str> = Map.new<str, str>()
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        if line.len() == 0 { continue }
+        let colon: u64 = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+        let name: str = std.text.lower(line[..colon].trim())
+        let value: str = line[colon + 1..].trim().clone()
+        headers.insert(name, value)
+    }
+    (parts[0].clone(), parts[1].clone(), headers)
+}
+
+/// Decodes a chunked transfer-encoded body, returning the body and the number
+/// of bytes consumed from `data`, or `None` when more bytes are needed.
+/// Malformed framing and oversized chunks fail instead of waiting for more data.
+pub fn http_decode_chunked(data: [u8]) -> Option<(Vec<u8>, u64)> fails { HttpError } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let at: u64 = 0
+    loop {
+        let line_end: u64 = 0
+        let found: bool = false
+        let i: u64 = at
+        while i + 1 < data.len() {
+            if data[i] == 13 && data[i + 1] == 10 { line_end = i; found = true; break }
+            i += 1
+        }
+        if !found {
+            if data.len() - at > 4096 { fail HttpError.Malformed { message: "chunk size line too long" } }
+            return .None
+        }
+        let line: str = std.text.from_utf8_lossy(data[at..line_end])
+        let size_text: str = line.trim()
+        let semi: u64 = try { size_text.find(";")? } catch { std.NotFound { .. } => size_text.len() }
+        let hex: str = size_text[..semi].trim()
+        if hex.len() == 0 { fail HttpError.Malformed { message: "empty chunk size" } }
+        let size: u64 = try { std.num.parse_u64_radix(hex, 16)? } catch { e => { let _ = e; fail HttpError.Malformed { message: "invalid chunk size" } } }
+        if size > 67108864 { fail HttpError.TooLarge }
+        let next: u64 = line_end + 2
+        if size == 0 {
+            // The trailer section is zero or more header lines followed by an empty line.
+            if next >= data.len() { return .None }
+            if next + 1 < data.len() && data[next] == 13 && data[next + 1] == 10 {
+                return .Some((out, next + 2))
+            }
+            let j: u64 = next
+            let end: u64 = 0
+            let ok: bool = false
+            while j + 3 < data.len() {
+                if data[j] == 13 && data[j + 1] == 10 && data[j + 2] == 13 && data[j + 3] == 10 { end = j + 4; ok = true; break }
+                j += 1
+            }
+            if !ok {
+                if data.len() - next > 65536 { fail HttpError.Malformed { message: "chunk trailer too long" } }
+                return .None
+            }
+            return .Some((out, end))
+        }
+        if out.len() + size > 67108864 { fail HttpError.TooLarge }
+        if next > data.len() { return .None }
+        let remaining: u64 = data.len() - next
+        if remaining < size + 1 { return .None }
+        if data[next + size] != 13 { fail HttpError.Malformed { message: "missing chunk terminator" } }
+        if remaining < size + 2 { return .None }
+        if data[next + size + 1] != 10 { fail HttpError.Malformed { message: "missing chunk terminator" } }
+        for k in 0..size { out.push(data[next + k]) }
+        at = next + size + 2
+    }
+}
+
+priv fn http_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { e => { let _ = e; false } }
+    defer { let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { e => { let _ = e; false } } }
+    loop {
+        try {
+            return std.sys.Net.recv(fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+                if std.perf.now_ns() >= deadline_ns { fail HttpError.Timeout }
+                std.time.sleep(std.time.millis(1))
+            },
+            e => fail e,
+        }
+    }
+}
+
+/// Reads one HTTP request from `fd`, appending to `buf`. Returns `None` on a
+/// clean EOF before any request bytes arrive.
+pub fn http_read_request(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+    let deadline: u64 = std.perf.now_ns() + 10000000000
+    let header_end: u64 = 0
+    loop {
+        let view: [u8] = buf.view_of()
+        match http_find_header_end(view) {
+            .Some(end) => { header_end = end; break }
+            .None => {}
+        }
+        if buf.len() > 65536 { fail HttpError.TooLarge }
+        let n: u64 = http_recv(fd, mut buf, deadline)?
+        if n == 0 {
+            if buf.len() == 0 { return .None }
+            fail HttpError.Incomplete
+        }
+    }
+    if header_end > 65536 { fail HttpError.TooLarge }
+    let view: [u8] = buf.view_of()
+    let head: str = std.text.from_utf8_lossy(view[0..header_end])
+    let (method, target, headers) = http_parse_head(head)?
+    let body_start: u64 = header_end + 4
+    let chunked: bool = match headers.lookup("transfer-encoding") {
+        .Some(te) => {
+            if std.text.lower(te.trim()) != "chunked" { fail HttpError.Malformed { message: "unsupported transfer-encoding" } }
+            true
+        }
+        .None => false
+    }
+    let content_length: u64 = match headers.lookup("content-length") {
+        .Some(cl) => try { std.num.parse_u64(cl.trim())? } catch { e => { let _ = e; fail HttpError.Malformed { message: "invalid content-length" } } }
+        .None => 0
+    }
+    if content_length > 67108864 { fail HttpError.TooLarge }
+    let expect_continue: bool = match headers.lookup("expect") {
+        .Some(e) => std.text.lower(e.trim()) == "100-continue"
+        .None => false
+    }
+    if expect_continue && (chunked || buf.len() < body_start + content_length) {
+        std.sys.Net.send(fd, "HTTP/1.1 100 Continue\r\n\r\n")?
+    }
+    let body: Vec<u8> = Vec.new<u8>()
+    let consumed: u64 = 0
+    if chunked {
+        loop {
+            let view2: [u8] = buf.view_of()
+            match http_decode_chunked(view2[body_start..])? {
+                .Some((decoded, used)) => {
+                    body = decoded
+                    consumed = body_start + used
+                    break
+                }
+                .None => {}
+            }
+            if buf.len() > 67108864 { fail HttpError.TooLarge }
+            let n: u64 = http_recv(fd, mut buf, deadline)?
+            if n == 0 { fail HttpError.Incomplete }
+        }
+    } else {
+        while buf.len() < body_start + content_length {
+            let n: u64 = http_recv(fd, mut buf, deadline)?
+            if n == 0 { fail HttpError.Incomplete }
+        }
+        let view2: [u8] = buf.view_of()
+        for i in body_start..body_start + content_length { body.push(view2[i]) }
+        consumed = body_start + content_length
+    }
+    if consumed >= buf.len() {
+        buf.clear()
+    } else {
+        let rest: Vec<u8> = buf.view_of()[consumed..].to_vec()
+        buf = std.bytes.Bytes.from_vec(move rest)
+    }
+    let q: u64 = try { target.find("?")? } catch { std.NotFound { .. } => target.len() }
+    let raw_path: str = target[..q].clone()
+    // Document and collection IDs cannot contain `/`, so an encoded slash is invalid.
+    if raw_path.contains("%2F") || raw_path.contains("%2f") { fail HttpError.Malformed { message: "encoded slash in path" } }
+    let path: str = http_percent_decode(raw_path).clone()
+    let query: str = if q < target.len() { target[q + 1..].clone() } else { "" }
+    .Some(HttpRequest { method, target, path, query, headers, body })
+}

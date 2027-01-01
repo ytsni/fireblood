@@ -1,0 +1,516 @@
+/// Firestore REST JSON codecs: values, documents, timestamps, field paths and
+/// field masks.
+namespace fireblood;
+
+/// Why a REST request was refused.
+pub enum ApiError {
+    InvalidArgument { message: str }
+    NotFound { message: str }
+    AlreadyExists { message: str }
+    FailedPrecondition { message: str }
+    Aborted { message: str }
+    Unimplemented { message: str }
+    Unavailable { message: str }
+    Internal { message: str }
+}
+
+/// The HTTP status for an API error.
+pub fn api_error_status(e: ApiError) -> u16 {
+    match e {
+        .InvalidArgument { .. } => 400
+        .NotFound { .. } => 404
+        .AlreadyExists { .. } => 409
+        .FailedPrecondition { .. } => 400
+        .Aborted { .. } => 409
+        .Unimplemented { .. } => 501
+        .Unavailable { .. } => 503
+        .Internal { .. } => 500
+    }
+}
+
+/// The message for an API error.
+pub fn api_error_message(e: ApiError) -> str {
+    match e {
+        .InvalidArgument { message } => message.clone()
+        .NotFound { message } => message.clone()
+        .AlreadyExists { message } => message.clone()
+        .FailedPrecondition { message } => message.clone()
+        .Aborted { message } => message.clone()
+        .Unimplemented { message } => message.clone()
+        .Unavailable { message } => message.clone()
+        .Internal { message } => message.clone()
+    }
+}
+
+/// The gRPC-style status name for an API error.
+pub fn api_error_name(e: ApiError) -> str {
+    match e {
+        .InvalidArgument { .. } => "INVALID_ARGUMENT"
+        .NotFound { .. } => "NOT_FOUND"
+        .AlreadyExists { .. } => "ALREADY_EXISTS"
+        .FailedPrecondition { .. } => "FAILED_PRECONDITION"
+        .Aborted { .. } => "ABORTED"
+        .Unimplemented { .. } => "UNIMPLEMENTED"
+        .Unavailable { .. } => "UNAVAILABLE"
+        .Internal { .. } => "INTERNAL"
+    }
+}
+
+/// The gRPC status code for an API error.
+pub fn api_error_code(e: ApiError) -> i64 {
+    match e {
+        .InvalidArgument { .. } => 3
+        .NotFound { .. } => 5
+        .AlreadyExists { .. } => 6
+        .FailedPrecondition { .. } => 9
+        .Aborted { .. } => 10
+        .Unimplemented { .. } => 12
+        .Unavailable { .. } => 14
+        .Internal { .. } => 13
+    }
+}
+
+/// A JSON error response for an API error.
+pub fn api_error_response(e: ApiError) -> HttpResponse {
+    let o = std.json.object()
+    let body = std.json.object()
+    body.push("code", std.json.Value.from_u64(api_error_status(e).to_u64()))
+    body.push("message", .Str { value: api_error_message(e) })
+    body.push("status", .Str { value: api_error_name(e) })
+    o.push("error", body.finish())
+    http_json(api_error_status(e), o.finish().encode())
+}
+
+// --- timestamps ---
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z: i64 = z_in + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    let y: i64 = y0 + (if m <= 2 { 1 } else { 0 })
+    (y, m, d)
+}
+
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y_in - (if m <= 2 { 1 } else { 0 })
+    let era: i64 = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe: i64 = y - era * 400
+    let doy: i64 = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn push_pad(mut out: str, value: i64, width: u64) {
+    let text: str = ""
+    text.push_i64(value)
+    let pad: u64 = if text.len() < width { width - text.len() } else { 0 }
+    for _ in 0..pad { out.push("0") }
+    out.push(text)
+}
+
+/// Formats a timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS[.fffffffff]Z`).
+pub fn format_timestamp(ts: Timestamp) -> str {
+    let days: i64 = floor_div(ts.seconds, 86400)
+    let rem: i64 = ts.seconds - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    let hh: i64 = rem / 3600
+    let mm: i64 = (rem % 3600) / 60
+    let ss: i64 = rem % 60
+    let out: str = ""
+    push_pad(mut out, y, 4)
+    out.push("-")
+    push_pad(mut out, m, 2)
+    out.push("-")
+    push_pad(mut out, d, 2)
+    out.push("T")
+    push_pad(mut out, hh, 2)
+    out.push(":")
+    push_pad(mut out, mm, 2)
+    out.push(":")
+    push_pad(mut out, ss, 2)
+    if ts.nanos > 0 {
+        let frac: str = ""
+        push_pad(mut frac, ts.nanos.to_i64(), 9)
+        // Firestore renders 0, 3, 6 or 9 fractional digits.
+        let digits: u64 = if ts.nanos % 1000000 == 0 { 3 } else if ts.nanos % 1000 == 0 { 6 } else { 9 }
+        out.push(".")
+        out.push(frac[..digits])
+    }
+    out.push("Z")
+    out
+}
+
+priv fn parse_digits(s: str, start: u64, count: u64) -> i64 fails { ApiError } {
+    if start + count > s.len() { fail ApiError.InvalidArgument { message: "malformed timestamp" } }
+    let value: i64 = 0
+    for i in start..start + count {
+        let c: u8 = s.byte(i)
+        if c < 48 || c > 57 { fail ApiError.InvalidArgument { message: "malformed timestamp" } }
+        value = value * 10 + (c - 48).to_i64()
+    }
+    value
+}
+
+/// Parses an RFC 3339 timestamp with a `Z` or numeric offset.
+pub fn parse_timestamp(s: str) -> Timestamp fails { ApiError } {
+    if s.len() < 20 { fail ApiError.InvalidArgument { message: "malformed timestamp: ${s}" } }
+    let y: i64 = parse_digits(s, 0, 4)?
+    if s.byte(4) != 45 || s.byte(7) != 45 || (s.byte(10) != 84 && s.byte(10) != 116) || s.byte(13) != 58 || s.byte(16) != 58 {
+        fail ApiError.InvalidArgument { message: "malformed timestamp: ${s}" }
+    }
+    let mo: i64 = parse_digits(s, 5, 2)?
+    let d: i64 = parse_digits(s, 8, 2)?
+    let hh: i64 = parse_digits(s, 11, 2)?
+    let mm: i64 = parse_digits(s, 14, 2)?
+    let ss: i64 = parse_digits(s, 17, 2)?
+    let at: u64 = 19
+    let nanos: u32 = 0
+    if at < s.len() && s.byte(at) == 46 {
+        at += 1
+        let start: u64 = at
+        let scale: u32 = 100000000
+        let value: u32 = 0
+        while at < s.len() {
+            let c: u8 = s.byte(at)
+            if c < 48 || c > 57 { break }
+            if scale > 0 {
+                value += (c - 48).to_u32() * scale
+                scale /= 10
+            }
+            at += 1
+        }
+        if at == start { fail ApiError.InvalidArgument { message: "malformed timestamp fraction" } }
+        nanos = value
+    }
+    if at >= s.len() { fail ApiError.InvalidArgument { message: "timestamp missing timezone" } }
+    let offset: i64 = 0
+    let zone: u8 = s.byte(at)
+    if zone == 90 || zone == 122 {
+        at += 1
+    } else if zone == 43 || zone == 45 {
+        if at + 6 > s.len() || s.byte(at + 3) != 58 { fail ApiError.InvalidArgument { message: "malformed timestamp offset" } }
+        let oh: i64 = parse_digits(s, at + 1, 2)?
+        let om: i64 = parse_digits(s, at + 4, 2)?
+        if oh > 23 || om > 59 { fail ApiError.InvalidArgument { message: "timestamp offset out of range" } }
+        offset = (oh * 3600 + om * 60) * (if zone == 43 { 1 } else { -1 })
+        at += 6
+    } else {
+        fail ApiError.InvalidArgument { message: "malformed timestamp timezone" }
+    }
+    if at != s.len() { fail ApiError.InvalidArgument { message: "trailing characters in timestamp" } }
+    if y < 1 || mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 60 {
+        fail ApiError.InvalidArgument { message: "timestamp out of range" }
+    }
+    let days: i64 = days_from_civil(y, mo, d)
+    let (cy, cm, cd) = civil_from_days(days)
+    if cy != y || cm != mo || cd != d { fail ApiError.InvalidArgument { message: "invalid calendar date" } }
+    let seconds: i64 = days * 86400 + hh * 3600 + mm * 60 + ss - offset
+    Timestamp { seconds, nanos }
+}
+
+// --- values ---
+
+/// Decodes one Firestore REST `Value` object.
+pub fn rest_decode_value(v: std.json.Value) -> Value fails { ApiError } {
+    let .Object { keys, values } = v else { fail ApiError.InvalidArgument { message: "value must be an object" } }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let inner: std.json.Value = values.get(i).clone()
+        if key == "nullValue" { return .Null }
+        if key == "booleanValue" {
+            let .Bool { value } = inner else { fail ApiError.InvalidArgument { message: "booleanValue must be a boolean" } }
+            return .Boolean(value)
+        }
+        if key == "integerValue" {
+            let text: str = match inner {
+                .Str { value } => value.clone()
+                .Number { value } => value.text.clone()
+                _ => fail ApiError.InvalidArgument { message: "integerValue must be a string or number" }
+            }
+            let n: i64 = try { std.num.parse_i64(text.trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid integerValue: ${text}" } } }
+            return .Integer(n)
+        }
+        if key == "doubleValue" {
+            let text: str = match inner {
+                .Str { value } => value.clone()
+                .Number { value } => value.text.clone()
+                _ => fail ApiError.InvalidArgument { message: "doubleValue must be a number or string" }
+            }
+            let trimmed: str = text.trim()
+            if trimmed == "NaN" { return .Double(0.0 / 0.0) }
+            if trimmed == "Infinity" { return .Double(1.0 / 0.0) }
+            if trimmed == "-Infinity" { return .Double(-1.0 / 0.0) }
+            let d: f64 = try { std.num.parse_f64(trimmed)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid doubleValue: ${text}" } } }
+            return .Double(d)
+        }
+        if key == "timestampValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "timestampValue must be a string" } }
+            let ts: Timestamp = parse_timestamp(value)?
+            // Stored timestamp values have microsecond precision.
+            return .Timestamp(Timestamp { seconds: ts.seconds, nanos: (ts.nanos / 1000) * 1000 })
+        }
+        if key == "stringValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "stringValue must be a string" } }
+            return .String(value.clone())
+        }
+        if key == "bytesValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "bytesValue must be a base64 string" } }
+            let bytes: Vec<u8> = try { std.enc.base64_decode_vec(value, .Standard)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid bytesValue" } } }
+            return .Bytes(bytes)
+        }
+        if key == "referenceValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "referenceValue must be a string" } }
+            return .Reference(value.clone())
+        }
+        if key == "geoPointValue" {
+            let lat: f64 = decode_number_field(inner, "latitude")?
+            let lon: f64 = decode_number_field(inner, "longitude")?
+            return .GeoPoint { latitude: lat, longitude: lon }
+        }
+        if key == "arrayValue" {
+            let items: Vec<Value> = Vec.new<Value>()
+            match inner.get_view("values") {
+                .Some(.List { items: list }) => {
+                    for j in 0..list.len() { items.push(rest_decode_value(list.get(j).clone())?) }
+                }
+                _ => {}
+            }
+            return .Array(items)
+        }
+        if key == "mapValue" {
+            let fields: Map<str, Value> = Map.new<str, Value>()
+            match inner.get_view("fields") {
+                .Some(.Object { keys: fk, values: fv }) => {
+                    for j in 0..fk.len() { fields.insert(fk.get(j).clone(), rest_decode_value(fv.get(j).clone())?) }
+                }
+                _ => {}
+            }
+            // Firestore SDKs encode vectors as a reserved map:
+            // {"__type__": "__vector__", "value": [double, ...]}.
+            let is_vector: bool = match fields.lookup("__type__") {
+                .Some(.String(t)) => t == "__vector__"
+                _ => false
+            }
+            if is_vector {
+                match fields.lookup("value") {
+                    .Some(.Array(items)) => {
+                        let vec_items: Vec<f64> = Vec.new<f64>()
+                        for j in 0..items.len() {
+                            match items[j].clone() {
+                                .Double(d) => vec_items.push(d),
+                                .Integer(n) => vec_items.push(n.to_f64()),
+                                _ => fail ApiError.InvalidArgument { message: "vector element must be a number" }
+                            }
+                        }
+                        return .Vector(vec_items)
+                    }
+                    _ => fail ApiError.InvalidArgument { message: "vector map is missing its value array" }
+                }
+            }
+            return .Map(Box.new(fields))
+        }
+        if key == "vectorValue" {
+            let items: Vec<f64> = Vec.new<f64>()
+            match inner.get_view("values") {
+                .Some(.List { items: list }) => {
+                    for j in 0..list.len() {
+                        let d: f64 = match list.get(j).clone() {
+                            .Number { value } => try { std.num.parse_f64(value.text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid vector element" } } }
+                            _ => fail ApiError.InvalidArgument { message: "vector element must be a number" }
+                        }
+                        items.push(d)
+                    }
+                }
+                _ => {}
+            }
+            return .Vector(items)
+        }
+    }
+    fail ApiError.InvalidArgument { message: "value has no type field" }
+}
+
+priv fn decode_number_field(v: std.json.Value, key: str) -> f64 fails { ApiError } {
+    match v.get_view(key) {
+        .Some(.Number { value }) => try { std.num.parse_f64(value.text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid number field: ${key}" } } }
+        .Some(.Str { value }) => try { std.num.parse_f64(value.trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid number field: ${key}" } } }
+        .Some(_) => fail ApiError.InvalidArgument { message: "invalid number field: ${key}" }
+        // Proto JSON omits default-valued coordinates.
+        .None => 0.0
+    }
+}
+
+/// Encodes one value as a Firestore REST `Value` object.
+pub fn rest_encode_value(v: Value) -> std.json.Value {
+    let o = std.json.object()
+    match v {
+        .Null => o.push("nullValue", .Null)
+        .Boolean(b) => o.push("booleanValue", .Bool { value: b })
+        .Integer(n) => {
+            let s: str = ""
+            s.push_i64(n)
+            o.push("integerValue", .Str { value: s })
+        }
+        .Double(d) => {
+            if d.is_nan() {
+                o.push("doubleValue", .Str { value: "NaN" })
+            } else if d == 1.0 / 0.0 {
+                o.push("doubleValue", .Str { value: "Infinity" })
+            } else if d == -1.0 / 0.0 {
+                o.push("doubleValue", .Str { value: "-Infinity" })
+            } else {
+                o.push("doubleValue", .Number { value: std.json.Number { text: std.json.encode(d) } })
+            }
+        }
+        .Timestamp(ts) => o.push("timestampValue", .Str { value: format_timestamp(ts) })
+        .String(s) => o.push("stringValue", .Str { value: s.clone() })
+        .Bytes(b) => o.push("bytesValue", .Str { value: std.enc.base64_str(b, .Standard) })
+        .Reference(r) => o.push("referenceValue", .Str { value: r.clone() })
+        .GeoPoint { latitude, longitude } => {
+            let g = std.json.object()
+            g.push("latitude", .Number { value: std.json.Number { text: std.json.encode(latitude) } })
+            g.push("longitude", .Number { value: std.json.Number { text: std.json.encode(longitude) } })
+            o.push("geoPointValue", g.finish())
+        }
+        .Array(items) => {
+            let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { list.push(rest_encode_value(items[i].clone())) }
+            let arr = std.json.object()
+            arr.push("values", .List { items: list })
+            o.push("arrayValue", arr.finish())
+        }
+        .Vector(items) => {
+            let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { list.push(rest_encode_value(.Double(items[i]))) }
+            let arr = std.json.object()
+            arr.push("values", .List { items: list })
+            let av = std.json.object()
+            av.push("arrayValue", arr.finish())
+            let fields = std.json.object()
+            fields.push("__type__", rest_encode_value(.String("__vector__")))
+            fields.push("value", av.finish())
+            let mv = std.json.object()
+            mv.push("fields", fields.finish())
+            o.push("mapValue", mv.finish())
+        }
+        .Map(m) => {
+            let fields = std.json.object()
+            m.view().for_each { k, val => fields.push(k.clone(), rest_encode_value(val)) }
+            let mv = std.json.object()
+            mv.push("fields", fields.finish())
+            o.push("mapValue", mv.finish())
+        }
+    }
+    o.finish()
+}
+
+/// Encodes a field map as a JSON object of `Value` objects.
+pub fn rest_encode_fields(fields: Map<str, Value>) -> std.json.Value {
+    let o = std.json.object()
+    fields.for_each { k, v => o.push(k.clone(), rest_encode_value(v)) }
+    o.finish()
+}
+
+/// Decodes a JSON object of `Value` objects into a field map.
+pub fn rest_decode_fields(v: std.json.Value) -> Map<str, Value> fails { ApiError } {
+    let out: Map<str, Value> = Map.new<str, Value>()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.insert(keys.get(i).clone(), rest_decode_value(values.get(i).clone())?) }
+        }
+        .Null => {}
+        _ => fail ApiError.InvalidArgument { message: "fields must be an object" }
+    }
+    out
+}
+
+/// Decodes the `fields` member of a Document object.
+pub fn decode_document_fields(doc: std.json.Value) -> Map<str, Value> fails { ApiError } {
+    if !(doc is .Object { .. }) { fail ApiError.InvalidArgument { message: "document must be an object" } }
+    match doc.get_view("fields") {
+        .Some(f) => rest_decode_fields(f.clone())?
+        .None => Map.new<str, Value>()
+    }
+}
+
+/// Keeps only the fields named by `mask` (nested paths included).
+pub fn filter_fields(fields: Map<str, Value>, mask: Vec<Vec<str>>) -> Map<str, Value> {
+    let out: Map<str, Value> = Map.new<str, Value>()
+    for i in 0..mask.len() {
+        let segments: Vec<str> = mask[i].clone()
+        if segments.len() == 0 { continue }
+        match nested_value(fields, segments) {
+            .Some(v) => set_nested_value(mut out, segments, 0, v)
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Encodes a document as a REST `Document` object.
+pub fn encode_document(database: str, path: str, doc: Document, mask: Option<Vec<Vec<str>>>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", .Str { value: resource_name(database, path) })
+    let fields: Map<str, Value> = match mask {
+        .Some(m) => filter_fields(doc.fields, m)
+        .None => doc.fields
+    }
+    o.push("fields", rest_encode_fields(fields))
+    o.push("createTime", .Str { value: format_timestamp(doc.create_time) })
+    o.push("updateTime", .Str { value: format_timestamp(doc.update_time) })
+    o.finish()
+}
+
+/// Decodes a `fieldPaths` list into parsed field paths.
+pub fn decode_field_paths(v: std.json.Value) -> Vec<Vec<str>> fails { ApiError } {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let text: str = match items.get(i).clone() {
+                    .Str { value } => value.clone()
+                    _ => fail ApiError.InvalidArgument { message: "fieldPaths entries must be strings" }
+                }
+                out.push(decode_field_segments(text)?)
+            }
+        }
+        .Null => {}
+        _ => fail ApiError.InvalidArgument { message: "fieldPaths must be a list" }
+    }
+    out
+}
+
+/// Parses a dot-separated field path into segments.
+pub fn decode_field_segments(text: str) -> Vec<str> fails { ApiError } {
+    let fp: FieldPath = try { parse_field_path(text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid field path: ${text}" } } }
+    match fp {
+        .DocumentId => fail ApiError.InvalidArgument { message: "__name__ is not a document field" }
+        .Field(segments) => segments
+    }
+}
+
+/// Decodes a `mask` object (`{fieldPaths: [...]}`) into a field mask.
+pub fn decode_mask(v: std.json.Value) -> Option<Vec<Vec<str>>> fails { ApiError } {
+    match v.get_view("fieldPaths") {
+        .Some(paths) => .Some(decode_field_paths(paths.clone())?)
+        .None => .None
+    }
+}
+
+/// Decodes a document resource name into a store path.
+pub fn decode_document_name(database: str, name: str) -> str fails { ApiError } {
+    match path_from_resource_name(database, name) {
+        .Some(path) => path
+        .None => fail ApiError.InvalidArgument { message: "invalid document name: ${name}" }
+    }
+}

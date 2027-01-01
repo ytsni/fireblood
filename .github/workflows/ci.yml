@@ -66,6 +66,46 @@ jobs:
           print("smoke ok:", r["ingest"]["digest"], r["store_digest"])
           PY
 
+  server:
+    name: emulator server smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+      - name: Build emulator server
+        run: blood build --release fireblood_emulator.main -o fireblood-emulator
+      - name: Smoke REST endpoints
+        run: |
+          ./fireblood-emulator --port 8080 --project demo-project > emulator.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then break; fi
+            sleep 0.1
+          done
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error
+          base = "http://127.0.0.1:8080"
+          root = base + "/v1/projects/demo-project/databases/(default)"
+          def call(method, url, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      return r.status, json.loads(r.read().decode() or "null")
+              except urllib.error.HTTPError as e:
+                  return e.code, json.loads(e.read().decode() or "null")
+          st, doc = call("POST", root + "/documents/users?documentId=alice", {"fields": {"name": {"stringValue": "Alice"}, "age": {"integerValue": "30"}}})
+          assert st == 200 and doc["fields"]["name"]["stringValue"] == "Alice", (st, doc)
+          st, rows = call("POST", root + "/documents:runQuery", {"structuredQuery": {"from": [{"collectionId": "users"}], "where": {"fieldFilter": {"field": {"fieldPath": "age"}, "op": "GREATER_THAN_OR_EQUAL", "value": {"integerValue": "18"}}}}})
+          assert st == 200 and len(rows) == 1 and rows[0]["document"]["fields"]["name"]["stringValue"] == "Alice", (st, rows)
+          st, _ = call("DELETE", base + "/emulator/v1/projects/demo-project/databases/(default)/documents")
+          assert st == 200, st
+          st, _ = call("GET", root + "/documents/users/alice")
+          assert st == 404, st
+          print("emulator server smoke ok")
+          PY
+
   parity:
     name: benchmark parity
     runs-on: ubuntu-latest

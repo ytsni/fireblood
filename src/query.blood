@@ -1787,7 +1787,7 @@ priv fn execute_nearest(store: Store, snapshot: Snapshot, query: Query, nearest:
 
 /// Aggregation requested after query filtering, ordering, cursors, offset and limits.
 pub enum Aggregation {
-    Count { alias: str }
+    Count { alias: str, up_to: Option<u64> }
     Sum { alias: str, field: FieldPath }
     Average { alias: str, field: FieldPath }
 }
@@ -1797,7 +1797,13 @@ pub fn aggregate(documents: Vec<QueryDocument>, aggregations: Vec<Aggregation>) 
     let result: Map<str, Value> = Map.new<str, Value>()
     for i in 0..aggregations.len() {
         match aggregations[i] {
-            .Count { alias } => result.insert(alias.clone(), .Integer(documents.len().to_i64()))
+            .Count { alias, up_to } => {
+                let n: u64 = match up_to {
+                    .Some(limit) => if documents.len() > limit { limit } else { documents.len() }
+                    .None => documents.len()
+                }
+                result.insert(alias.clone(), .Integer(n.to_i64()))
+            }
             .Sum { alias, field } => result.insert(alias.clone(), sum_documents(documents, field))
             .Average { alias, field } => result.insert(alias.clone(), average_documents(documents, field))
         }

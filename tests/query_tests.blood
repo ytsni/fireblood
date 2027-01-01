@@ -817,7 +817,7 @@ test "aggregations count sum and average" {
     let q: Query = Query.collection("orders")?
     let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
     let aggs: Vec<Aggregation> = [
-        Aggregation.Count { alias: "total" },
+        Aggregation.Count { alias: "total", up_to: .None },
         Aggregation.Sum { alias: "sum_n", field: field("n") },
         Aggregation.Average { alias: "avg_n", field: field("n") },
     ]

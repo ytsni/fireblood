@@ -80,6 +80,11 @@ pub fn Transaction.execute(mut t: Transaction, store: Store, query: Query) -> Ve
     docs
 }
 
+/// Records a query for conflict detection without executing it.
+pub fn Transaction.record_query(mut t: Transaction, query: Query) {
+    if !t.read_only { t.queries.push(query.clone()) }
+}
+
 /// Reads several documents at the transaction's snapshot, recording each read.
 pub fn Transaction.get_all(mut t: Transaction, store: Store, paths: Vec<str>) -> Vec<Option<Document>> {
     let out: Vec<Option<Document>> = Vec.new<Option<Document>>()
@@ -120,11 +125,18 @@ pub fn Transaction.rollback(mut t: Transaction) {
     t.writes = Vec.new<Write>()
 }
 
-/// Validates the read set and queries against the current store, then commits.
-pub fn Transaction.commit(move t: Transaction, mut store: Store) -> CommitResult fails { CommitError, TransactionError, QueryError } {
+/// Buffers an arbitrary write (used by protocol fronts that decode writes
+/// directly, including preconditions and transforms).
+pub fn Transaction.add_write(mut t: Transaction, move w: Write) {
+    t.writes.push(w)
+}
+
+/// Checks that the transaction may commit against `store`: not rolled back,
+/// not read-only with writes, and its read set and queries unchanged.
+pub fn Transaction.validate_commit(t: Transaction, store: Store) -> () fails { TransactionError, QueryError } {
     if t.rolled_back { fail TransactionError.Aborted { reason: "transaction rolled back" } }
     if t.read_only && t.writes.len() > 0 { fail TransactionError.ReadOnly }
-    if store.revision != t.snapshot.revision {
+    if !t.read_only && store.revision != t.snapshot.revision {
         let conflict: Option<str> = .None
         t.reads.for_each { path, expected => {
             if conflict is .None {
@@ -153,7 +165,17 @@ pub fn Transaction.commit(move t: Transaction, mut store: Store) -> CommitResult
             }
         }
     }
-    let writes: Vec<Write> = t.writes
+}
+
+/// Takes the transaction's buffered writes after [[Transaction.validate_commit]].
+pub fn Transaction.take_writes(move t: Transaction) -> Vec<Write> {
+    t.writes
+}
+
+/// Validates the read set and queries against the current store, then commits.
+pub fn Transaction.commit(move t: Transaction, mut store: Store) -> CommitResult fails { CommitError, TransactionError, QueryError } {
+    t.validate_commit(store)?
+    let writes: Vec<Write> = t.take_writes()
     store.commit(writes)?
 }
 

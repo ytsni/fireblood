@@ -27,6 +27,12 @@ priv fn wal_path(dir: str) -> str {
     p
 }
 
+priv fn clear_marker_path(dir: str) -> str {
+    let p: str = dir.clone()
+    p.push("/clear.marker")
+    p
+}
+
 priv fn str_bytes(s: str) -> Vec<u8> {
     let v: Vec<u8> = Vec.with_capacity<u8>(s.len())
     for i in 0..s.len() { v.push(s.byte(i)) }
@@ -577,6 +583,12 @@ pub fn DiskStore.open(directory: str, database: str) -> DiskStore needs { std.sy
     if !exists {
         try { std.sys.Fs.create_dir(directory)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "create directory" } }
     }
+    let marker: str = clear_marker_path(directory)
+    let has_marker: bool = try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "stat clear marker" } }
+    if has_marker {
+        let cleared: Store = finish_clear(directory, database)?
+        return DiskStore { store: cleared, dir: directory.clone() }
+    }
     let store: Store = Store.new(database)
     let snap_file: str = snapshot_path(directory)
     let has_snap: bool = try { std.sys.Fs.exists(snap_file)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "stat snapshot" } }
@@ -649,6 +661,41 @@ pub fn DiskStore.compact(mut d: DiskStore) -> () needs { std.sys.Fs } fails { Di
 /// Flushes and closes the store's disk files.
 pub fn DiskStore.close(move d: DiskStore) -> () needs { std.sys.Fs } fails { DiskError } {
     d.flush()?
+}
+
+/// Completes a pending clear: writes an empty snapshot, truncates the WAL and
+/// removes the clear marker. Re-running it after a crash is safe.
+priv fn finish_clear(directory: str, database: str) -> Store needs { std.sys.Fs } fails { DiskError } {
+    let store: Store = Store.new(database)
+    let text: str = encode_snapshot(store)
+    let bytes: Vec<u8> = str_bytes(text)
+    let snap_file: str = snapshot_path(directory)
+    try { std.sys.Fs.write_atomic(snap_file, bytes.view_of())? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "write snapshot" } }
+    let empty: Vec<u8> = Vec.new<u8>()
+    let wal_file: str = wal_path(directory)
+    try { std.sys.Fs.write_atomic(wal_file, empty.view_of())? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "truncate wal" } }
+    let marker: str = clear_marker_path(directory)
+    try { std.sys.Fs.remove(marker)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "remove clear marker" } }
+    store
+}
+
+/// Replaces the store directory's contents with an empty store and returns it.
+///
+/// A clear marker is written first; if the process stops before the snapshot
+/// and WAL are replaced, the next open finishes the clear instead of replaying
+/// the old WAL onto the empty snapshot.
+pub fn disk_clear(directory: str, database: str) -> Store needs { std.sys.Fs } fails { DiskError } {
+    let marker: str = clear_marker_path(directory)
+    let flag: Vec<u8> = Vec.new<u8>()
+    flag.push(49u8)
+    try { std.sys.Fs.write_atomic(marker, flag.view_of())? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "write clear marker" } }
+    finish_clear(directory, database)?
+}
+
+/// Whether a clear marker is present, meaning the next open will finish a clear.
+pub fn disk_clear_pending(directory: str) -> bool needs { std.sys.Fs } {
+    let marker: str = clear_marker_path(directory)
+    try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => false }
 }
 
 /// Bytes held by the store's snapshot and WAL.

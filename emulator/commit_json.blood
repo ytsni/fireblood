@@ -1,0 +1,163 @@
+/// Translates Firestore REST `Write` objects into the fireblood write model.
+namespace fireblood;
+
+/// Decodes a `currentDocument` precondition object.
+pub fn decode_precondition(w: std.json.Value) -> Precondition fails { ApiError } {
+    match w.get_view("currentDocument") {
+        .Some(cd) => {
+            if cd is .Null { return .None }
+            if !(cd is .Object { .. }) { fail ApiError.InvalidArgument { message: "currentDocument must be an object" } }
+            let has_exists: bool = cd.get_view("exists") is .Some(_)
+            let has_time: bool = cd.get_view("updateTime") is .Some(_)
+            if has_exists && has_time { fail ApiError.InvalidArgument { message: "currentDocument cannot set both exists and updateTime" } }
+            if has_exists {
+                match cd.get_view("exists") {
+                    .Some(.Bool { value }) => return .Exists(value)
+                    _ => fail ApiError.InvalidArgument { message: "currentDocument.exists must be a boolean" }
+                }
+            }
+            if has_time {
+                match cd.get_view("updateTime") {
+                    .Some(.Str { value }) => return .UpdateTime(parse_timestamp(value)?)
+                    _ => fail ApiError.InvalidArgument { message: "currentDocument.updateTime must be a timestamp" }
+                }
+            }
+            // An empty precondition object carries no condition.
+            return .None
+        }
+        .None => .None
+    }
+}
+
+/// Decodes a `fieldTransforms` list.
+pub fn decode_transforms(v: std.json.Value) -> Vec<FieldTransform> fails { ApiError } {
+    let out: Vec<FieldTransform> = Vec.new<FieldTransform>()
+    let .List { items } = v else { fail ApiError.InvalidArgument { message: "fieldTransforms must be a list" } }
+    for i in 0..items.len() {
+        let ft: std.json.Value = items.get(i).clone()
+        let field_path: str = (ft.get("fieldPath") ?? .Null).as_str() ?? ""
+        if field_path.len() == 0 { fail ApiError.InvalidArgument { message: "transform fieldPath is required" } }
+        let segments: Vec<str> = decode_field_segments(field_path)?
+        let op: TransformOperation = if ft.get_view("setToServerValue") is .Some(_) {
+            .ServerTimestamp
+        } else if ft.get_view("increment") is .Some(_) {
+            .Increment(rest_decode_value(ft.get("increment") ?? .Null)?)
+        } else if ft.get_view("maximum") is .Some(_) {
+            .Maximum(rest_decode_value(ft.get("maximum") ?? .Null)?)
+        } else if ft.get_view("minimum") is .Some(_) {
+            .Minimum(rest_decode_value(ft.get("minimum") ?? .Null)?)
+        } else if ft.get_view("appendMissingElements") is .Some(_) {
+            .ArrayUnion(decode_transform_values(ft.get("appendMissingElements") ?? .Null)?)
+        } else if ft.get_view("removeAllFromArray") is .Some(_) {
+            .ArrayRemove(decode_transform_values(ft.get("removeAllFromArray") ?? .Null)?)
+        } else {
+            fail ApiError.InvalidArgument { message: "unsupported field transform on ${field_path}" }
+        }
+        out.push(FieldTransform { path: segments, operation: op })
+    }
+    out
+}
+
+priv fn decode_transform_values(v: std.json.Value) -> Vec<Value> fails { ApiError } {
+    let out: Vec<Value> = Vec.new<Value>()
+    match v.get_view("values") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { out.push(rest_decode_value(items.get(i).clone())?) }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Decodes one REST `Write` object.
+pub fn rest_decode_write(w: std.json.Value, database: str) -> Write fails { ApiError } {
+    match w.get_view("update") {
+        .Some(doc) => {
+            let name: str = (doc.get("name") ?? .Null).as_str() ?? ""
+            let path: str = decode_document_name(database, name)?
+            let fields: Map<str, Value> = decode_document_fields(doc.clone())?
+            let mask: Option<Vec<Vec<str>>> = match w.get_view("updateMask") {
+                .Some(m) => {
+                    let paths: Vec<Vec<str>> = decode_field_paths(m.get("fieldPaths") ?? .Null)?
+                    if paths.len() == 0 { fail ApiError.InvalidArgument { message: "updateMask must not be empty" } }
+                    .Some(paths)
+                }
+                .None => .None
+            }
+            let transforms: Vec<FieldTransform> = match w.get_view("updateTransforms") {
+                .Some(t) => decode_transforms(t.clone())?
+                .None => Vec.new<FieldTransform>()
+            }
+            let pre: Precondition = decode_precondition(w)?
+            return match mask {
+                .Some(mask_paths) => Write.Patch { key: DocumentKey { path }, fields, update_mask: mask_paths, transforms, precondition: pre }
+                .None => Write.Set { key: DocumentKey { path }, fields, transforms, precondition: pre }
+            }
+        }
+        .None => {}
+    }
+    match w.get_view("delete") {
+        .Some(d) => {
+            let name: str = d.as_str() ?? ""
+            let path: str = decode_document_name(database, name)?
+            return Write.Delete { key: DocumentKey { path }, precondition: decode_precondition(w)? }
+        }
+        .None => {}
+    }
+    match w.get_view("transform") {
+        .Some(t) => {
+            let name: str = (t.get("document") ?? .Null).as_str() ?? ""
+            let path: str = decode_document_name(database, name)?
+            let transforms: Vec<FieldTransform> = match t.get_view("fieldTransforms") {
+                .Some(ft) => decode_transforms(ft.clone())?
+                .None => Vec.new<FieldTransform>()
+            }
+            return Write.Patch { key: DocumentKey { path }, fields: Map.new<str, Value>(), update_mask: Vec.new<Vec<str>>(), transforms, precondition: decode_precondition(w)? }
+        }
+        .None => {}
+    }
+    match w.get_view("verify") {
+        .Some(v) => {
+            let name: str = v.as_str() ?? ""
+            let path: str = decode_document_name(database, name)?
+            return Write.Verify { key: DocumentKey { path }, precondition: decode_precondition(w)? }
+        }
+        .None => {}
+    }
+    fail ApiError.InvalidArgument { message: "write has no update, delete, transform or verify" }
+}
+
+/// Decodes a `writes` list.
+pub fn decode_writes(v: std.json.Value, database: str) -> Vec<Write> fails { ApiError } {
+    let out: Vec<Write> = Vec.new<Write>()
+    if v is .Null { return out }
+    let .List { items } = v else { fail ApiError.InvalidArgument { message: "writes must be a list" } }
+    for i in 0..items.len() { out.push(rest_decode_write(items.get(i).clone(), database)?) }
+    out
+}
+
+/// The document path a write targets.
+pub fn write_target(w: Write) -> str {
+    match w {
+        .Create { key, .. } => key.path.clone()
+        .Set { key, .. } => key.path.clone()
+        .Patch { key, .. } => key.path.clone()
+        .Delete { key, .. } => key.path.clone()
+        .Verify { key, .. } => key.path.clone()
+    }
+}
+
+/// The transform paths of a write, in order.
+pub fn write_transform_paths(w: Write) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    match w {
+        .Set { transforms, .. } => {
+            for i in 0..transforms.len() { out.push(transforms[i].path.clone()) }
+        }
+        .Patch { transforms, .. } => {
+            for i in 0..transforms.len() { out.push(transforms[i].path.clone()) }
+        }
+        _ => {}
+    }
+    out
+}

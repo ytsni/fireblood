@@ -1,0 +1,283 @@
+/// Translates Firestore REST `StructuredQuery`, aggregation and partition
+/// requests into the fireblood query engine's types.
+namespace fireblood;
+
+priv fn query_error_api(e: QueryError) -> ApiError {
+    match e {
+        .InvalidScope { path } => ApiError.InvalidArgument { message: "invalid query scope: ${path}" }
+        .InvalidFieldPath => ApiError.InvalidArgument { message: "invalid field path" }
+        .DocumentKeyOrderNotLast => ApiError.InvalidArgument { message: "__name__ must be the last orderBy" }
+        .DocumentKeyEqualityWithOtherInequality => ApiError.InvalidArgument { message: "__name__ equality cannot be combined with another inequality" }
+        .KindRequiredForOrder => ApiError.InvalidArgument { message: "orderBy requires a kind" }
+        .KindRequiredForFilter { path } => ApiError.InvalidArgument { message: "filter requires a kind: ${path}" }
+        .KeyFilterValueNotKey => ApiError.InvalidArgument { message: "key filter value must be a document reference" }
+        .DescendingKeyScan => ApiError.InvalidArgument { message: "descending __name__ scan is not supported" }
+        .CursorTooLong => ApiError.InvalidArgument { message: "cursor has more values than orderBy fields" }
+        .InvalidPartitionCount => ApiError.InvalidArgument { message: "invalid partition count" }
+        .UnsupportedPartitionQuery => ApiError.InvalidArgument { message: "unsupported partition query" }
+        .InvalidVectorField => ApiError.InvalidArgument { message: "invalid vector field" }
+        .InvalidQueryVectorDimension => ApiError.InvalidArgument { message: "invalid query vector dimension" }
+        .InvalidVectorLimit => ApiError.InvalidArgument { message: "invalid vector limit" }
+        .UnsupportedVectorShape => ApiError.InvalidArgument { message: "unsupported vector query shape" }
+    }
+}
+
+/// Decodes a field path string, accepting `__name__`.
+pub fn decode_query_field_path(text: str) -> FieldPath fails { ApiError } {
+    if text == "__name__" { return .DocumentId }
+    try { parse_field_path(text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid field path: ${text}" } } }
+}
+
+/// Decodes a `StructuredQuery` object for the given parent document path
+/// (empty for the database root).
+pub fn decode_structured_query(parent: str, q: std.json.Value) -> Query fails { ApiError } {
+    let from: std.json.Value = q.get("from") ?? .Null
+    let .List { items } = from else { fail ApiError.InvalidArgument { message: "structuredQuery.from is required" } }
+    if items.len() == 0 { fail ApiError.InvalidArgument { message: "structuredQuery.from is empty" } }
+    let first: std.json.Value = items.get(0).clone()
+    let collection_id: str = (first.get("collectionId") ?? .Null).as_str() ?? ""
+    if collection_id.len() == 0 { fail ApiError.InvalidArgument { message: "collectionId is required" } }
+    let all_descendants: bool = (first.get("allDescendants") ?? .Null).as_bool() ?? false
+    let query: Query = if all_descendants {
+        let g: Query = try { Query.collection_group(collection_id)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection group: ${collection_id}" } } }
+        if parent.len() > 0 {
+            try { g.under_ancestor(parent)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ancestor: ${parent}" } } }
+        }
+        g
+    } else {
+        let full: str = if parent.len() == 0 { collection_id.clone() } else { "${parent}/${collection_id}" }
+        try { Query.collection(full)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection path: ${full}" } } }
+    }
+    match q.get_view("where") {
+        .Some(w) => {
+            let f: Filter = decode_filter(w.clone())?
+            query.where(f)
+        }
+        .None => {}
+    }
+    match q.get_view("orderBy") {
+        .Some(.List { items: orders }) => {
+            for i in 0..orders.len() {
+                let o: std.json.Value = orders.get(i).clone()
+                let field_path: str = ((o.get("field") ?? .Null).get("fieldPath") ?? .Null).as_str() ?? ""
+                let dir: str = (o.get("direction") ?? .Null).as_str() ?? "ASCENDING"
+                let fp: FieldPath = decode_query_field_path(field_path)?
+                query.order_by(fp, if dir == "DESCENDING" { .Descending } else { .Ascending })
+            }
+        }
+        _ => {}
+    }
+    match q.get_view("startAt") {
+        .Some(c) => {
+            let (values, before) = decode_cursor(c.clone())?
+            if before { query.start_at(values) } else { query.start_after(values) }
+        }
+        .None => {}
+    }
+    match q.get_view("endAt") {
+        .Some(c) => {
+            let (values, before) = decode_cursor(c.clone())?
+            if before { query.end_before(values) } else { query.end_at(values) }
+        }
+        .None => {}
+    }
+    match q.get_view("offset") {
+        .Some(v) => {
+            let offset: u64 = decode_json_u64(v.clone()) ?? fail ApiError.InvalidArgument { message: "offset must be a non-negative integer" }
+            if offset > 2147483647 { fail ApiError.InvalidArgument { message: "offset out of range" } }
+            if offset > 0 { query.skip(offset) }
+        }
+        .None => {}
+    }
+    match q.get_view("limit") {
+        .Some(l) => {
+            let n: u64 = decode_json_u64(l.clone()) ?? fail ApiError.InvalidArgument { message: "limit must be a non-negative integer" }
+            if n > 2147483647 { fail ApiError.InvalidArgument { message: "limit out of range" } }
+            query.limit_first(n)
+        }
+        .None => {}
+    }
+    match q.get_view("select") {
+        .Some(sel) => {
+            let fields: Vec<FieldPath> = Vec.new<FieldPath>()
+            match sel.get_view("fields") {
+                .Some(.List { items: fs }) => {
+                    for i in 0..fs.len() {
+                        let fp: str = ((fs.get(i).clone()).get("fieldPath") ?? .Null).as_str() ?? ""
+                        fields.push(decode_query_field_path(fp)?)
+                    }
+                }
+                _ => {}
+            }
+            if fields.len() > 0 { query.select(fields) }
+        }
+        .None => {}
+    }
+    match q.get_view("findNearest") {
+        .Some(near) => {
+            let vf: str = ((near.get("vectorField") ?? .Null).get("fieldPath") ?? .Null).as_str() ?? ""
+            let vfp: FieldPath = decode_query_field_path(vf)?
+            let qv: Value = rest_decode_value(near.get("queryVector") ?? .Null)?
+            let vector: Vec<f64> = match qv {
+                .Vector(items) => items
+                _ => fail ApiError.InvalidArgument { message: "queryVector must be a vectorValue" }
+            }
+            let dm: str = (near.get("distanceMeasure") ?? .Null).as_str() ?? "EUCLIDEAN"
+            let measure: DistanceMeasure = match dm {
+                "EUCLIDEAN" => .Euclidean
+                "COSINE" => .Cosine
+                "DOT_PRODUCT" => .DotProduct
+                _ => fail ApiError.InvalidArgument { message: "unsupported distance measure: ${dm}" }
+            }
+            let limit: u64 = decode_json_u64(near.get("limit") ?? .Null) ?? 0
+            let drf: Option<FieldPath> = match near.get_view("distanceResultField") {
+                .Some(.Str { value }) => if value.len() > 0 { .Some(decode_query_field_path(value)?) } else { .None }
+                _ => .None
+            }
+            let threshold: Option<f64> = match near.get_view("distanceThreshold") {
+                .Some(v) => decode_json_f64(v.clone())
+                .None => .None
+            }
+            try { query.find_nearest(vfp, vector, measure, limit, drf, threshold)? } catch { e => fail query_error_api(e) }
+        }
+        .None => {}
+    }
+    query
+}
+
+/// Decodes a JSON number or numeric string as f64.
+pub fn decode_json_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { e => { let _ = e; .None } }
+        .Str { value } => try { .Some(std.num.parse_f64(value.trim())?) } catch { e => { let _ = e; .None } }
+        _ => .None
+    }
+}
+
+/// Decodes a JSON number or numeric string as u64.
+pub fn decode_json_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_u64(value.text)?) } catch { e => { let _ = e; .None } }
+        .Str { value } => try { .Some(std.num.parse_u64(value.trim())?) } catch { e => { let _ = e; .None } }
+        _ => .None
+    }
+}
+
+/// Decodes a JSON number or numeric string as i64.
+pub fn decode_json_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { e => { let _ = e; .None } }
+        .Str { value } => try { .Some(std.num.parse_i64(value.trim())?) } catch { e => { let _ = e; .None } }
+        _ => .None
+    }
+}
+
+/// Decodes a `Filter` object (field, unary or composite).
+pub fn decode_filter(v: std.json.Value) -> Filter fails { ApiError } {
+    match v.get_view("compositeFilter") {
+        .Some(cf) => {
+            let op: str = (cf.get("op") ?? .Null).as_str() ?? "AND"
+            let filters: Vec<Filter> = Vec.new<Filter>()
+            match cf.get_view("filters") {
+                .Some(.List { items }) => {
+                    for i in 0..items.len() { filters.push(decode_filter(items.get(i).clone())?) }
+                }
+                _ => {}
+            }
+            if op == "OR" { return .Or(filters) }
+            return .And(filters)
+        }
+        .None => {}
+    }
+    match v.get_view("fieldFilter") {
+        .Some(ff) => {
+            let field_path: str = ((ff.get("field") ?? .Null).get("fieldPath") ?? .Null).as_str() ?? ""
+            let op: str = (ff.get("op") ?? .Null).as_str() ?? ""
+            let value: Value = rest_decode_value(ff.get("value") ?? .Null)?
+            let fp: FieldPath = decode_query_field_path(field_path)?
+            let operator: FieldOperator = match op {
+                "LESS_THAN" => .LessThan
+                "LESS_THAN_OR_EQUAL" => .LessThanOrEqual
+                "GREATER_THAN" => .GreaterThan
+                "GREATER_THAN_OR_EQUAL" => .GreaterThanOrEqual
+                "EQUAL" => .Equal
+                "NOT_EQUAL" => .NotEqual
+                "ARRAY_CONTAINS" => .ArrayContains
+                "IN" => .In
+                "ARRAY_CONTAINS_ANY" => .ArrayContainsAny
+                "NOT_IN" => .NotIn
+                _ => fail ApiError.InvalidArgument { message: "unsupported field filter operator: ${op}" }
+            }
+            return .Field(FieldFilter.compared(fp, operator, value))
+        }
+        .None => {}
+    }
+    match v.get_view("unaryFilter") {
+        .Some(uf) => {
+            let field_path: str = ((uf.get("field") ?? .Null).get("fieldPath") ?? .Null).as_str() ?? ""
+            let op: str = (uf.get("op") ?? .Null).as_str() ?? ""
+            let fp: FieldPath = decode_query_field_path(field_path)?
+            match op {
+                "IS_NULL" => return .Field(FieldFilter { path: fp, operator: .Equal, value: .Null }),
+                "IS_NOT_NULL" => return .Field(FieldFilter { path: fp, operator: .NotEqual, value: .Null }),
+                "IS_NAN" => return .Field(FieldFilter { path: fp, operator: .Equal, value: .Double(0.0 / 0.0) }),
+                "IS_NOT_NAN" => return .Field(FieldFilter { path: fp, operator: .NotEqual, value: .Double(0.0 / 0.0) }),
+                _ => fail ApiError.InvalidArgument { message: "unsupported unary filter operator: ${op}" }
+            }
+        }
+        .None => {}
+    }
+    fail ApiError.InvalidArgument { message: "filter has no fieldFilter, unaryFilter or compositeFilter" }
+}
+
+/// Decodes a `Cursor` object into its values and `before` flag.
+pub fn decode_cursor(c: std.json.Value) -> (Vec<Value>, bool) fails { ApiError } {
+    let values: Vec<Value> = Vec.new<Value>()
+    match c.get_view("values") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() { values.push(rest_decode_value(items.get(i).clone())?) }
+        }
+        _ => {}
+    }
+    let before: bool = (c.get("before") ?? .Null).as_bool() ?? false
+    (values, before)
+}
+
+/// Decodes the `aggregations` list of a `StructuredAggregationQuery`.
+pub fn decode_aggregations(v: std.json.Value) -> Vec<Aggregation> fails { ApiError } {
+    let out: Vec<Aggregation> = Vec.new<Aggregation>()
+    let .List { items } = v else { fail ApiError.InvalidArgument { message: "aggregations must be a list" } }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..items.len() {
+        let a: std.json.Value = items.get(i).clone()
+        let explicit: str = (a.get("alias") ?? .Null).as_str() ?? ""
+        let alias: str = if explicit.len() > 0 { explicit } else { "field_${i + 1}" }
+        if seen.contains(alias) { fail ApiError.InvalidArgument { message: "duplicate aggregation alias: ${alias}" } }
+        seen.insert(alias.clone(), true)
+        if a.get_view("count") is .Some(_) {
+            let count: std.json.Value = a.get("count") ?? .Null
+            let up_to: Option<u64> = match count.get_view("upTo") {
+                .Some(u) => {
+                    let n: i64 = decode_json_i64(u.clone()) ?? fail ApiError.InvalidArgument { message: "count.upTo must be an integer" }
+                    if n <= 0 { fail ApiError.InvalidArgument { message: "count.upTo must be positive" } }
+                    .Some(n.to_u64())
+                }
+                .None => .None
+            }
+            out.push(.Count { alias, up_to })
+        } else if a.get_view("sum") is .Some(_) {
+            let sum: std.json.Value = a.get("sum") ?? .Null
+            let field_path: str = ((sum.get("field") ?? .Null).get("fieldPath") ?? .Null).as_str() ?? ""
+            let fp: FieldPath = decode_query_field_path(field_path)?
+            out.push(.Sum { alias, field: fp })
+        } else if a.get_view("avg") is .Some(_) {
+            let avg: std.json.Value = a.get("avg") ?? .Null
+            let field_path: str = ((avg.get("field") ?? .Null).get("fieldPath") ?? .Null).as_str() ?? ""
+            let fp: FieldPath = decode_query_field_path(field_path)?
+            out.push(.Average { alias, field: fp })
+        } else {
+            fail ApiError.InvalidArgument { message: "unsupported aggregation: ${alias}" }
+        }
+    }
+    out
+}

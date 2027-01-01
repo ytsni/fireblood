@@ -1,0 +1,475 @@
+namespace fireblood;
+
+priv fn emu_req(method: str, path: str, body: str) -> HttpRequest {
+    let q: u64 = try { path.find("?")? } catch { std.NotFound { .. } => path.len() }
+    let p: str = path[..q].clone()
+    let query: str = if q < path.len() { path[q + 1..].clone() } else { "" }
+    let bytes: Vec<u8> = Vec.new<u8>()
+    for i in 0..body.len() { bytes.push(body.byte(i)) }
+    HttpRequest { method: method.clone(), target: path.clone(), path: p, query, headers: Map.new<str, str>(), body: bytes }
+}
+
+priv fn emu_call(mut state: EmulatorState, method: str, path: str, body: str) -> (u16, std.json.Value) needs { std.sys.Fs } {
+    let resp: HttpResponse = try { route(mut state, emu_req(method, path, body))? } catch { e => api_error_response(e) }
+    let parsed: std.json.Value = if resp.body.len() == 0 { .Null } else { std.json.decode<std.json.Value>(resp.body) ?? .Null }
+    (resp.status, parsed)
+}
+
+priv fn emu_str(v: std.json.Value, key: str) -> str {
+    (v.get(key) ?? .Null).as_str() ?? ""
+}
+
+priv fn emu_field_str(doc: std.json.Value, field: str) -> str {
+    let fields: std.json.Value = doc.get("fields") ?? .Null
+    let fv: std.json.Value = fields.get(field) ?? .Null
+    (fv.get("stringValue") ?? .Null).as_str() ?? ""
+}
+
+priv fn emu_field_int(doc: std.json.Value, field: str) -> i64 {
+    let fields: std.json.Value = doc.get("fields") ?? .Null
+    let fv: std.json.Value = fields.get(field) ?? .Null
+    let text: str = (fv.get("integerValue") ?? .Null).as_str() ?? ""
+    std.num.parse_i64(text) ?? 0
+}
+
+priv fn emu_root() -> str {
+    "/v1/projects/demo-project/databases/(default)"
+}
+
+priv fn emu_clear_path() -> str {
+    "/emulator/v1/projects/demo-project/databases/(default)/documents"
+}
+
+test "emulator routes document CRUD" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let (st, created) = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"},\"age\":{\"integerValue\":\"30\"}}}")
+        assert st == 200
+        assert emu_str(created, "name") == "projects/demo-project/databases/(default)/documents/users/alice"
+        assert emu_field_str(created, "name") == "Alice"
+        let (st2, dup) = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{}}")
+        assert st2 == 409 && emu_str(dup.get("error") ?? .Null, "status") == "ALREADY_EXISTS"
+        let (st3, got) = emu_call(mut state, "GET", "${root}/documents/users/alice", "")
+        assert st3 == 200 && emu_field_int(got, "age") == 30
+        let (st4, missing) = emu_call(mut state, "GET", "${root}/documents/users/nobody", "")
+        assert st4 == 404 && emu_str(missing.get("error") ?? .Null, "status") == "NOT_FOUND"
+        let (st5, masked) = emu_call(mut state, "GET", "${root}/documents/users/alice?mask.fieldPaths=name", "")
+        assert st5 == 200
+        let mf: std.json.Value = masked.get("fields") ?? .Null
+        assert mf.len() == 1
+        let (st6, listed) = emu_call(mut state, "GET", "${root}/documents/users?pageSize=10", "")
+        assert st6 == 200
+        let docs: std.json.Value = listed.get("documents") ?? .Null
+        assert docs.len() == 1
+        let (st7, patched) = emu_call(mut state, "PATCH", "${root}/documents/users/alice?updateMask.fieldPaths=age", "{\"fields\":{\"age\":{\"integerValue\":\"31\"}}}")
+        assert st7 == 200 && emu_field_int(patched, "age") == 31 && emu_field_str(patched, "name") == "Alice"
+        let (st8, replaced) = emu_call(mut state, "PATCH", "${root}/documents/users/alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice2\"}}}")
+        assert st8 == 200 && emu_field_str(replaced, "name") == "Alice2"
+        let rf: std.json.Value = replaced.get("fields") ?? .Null
+        assert rf.len() == 1
+        let (st9, deleted) = emu_call(mut state, "DELETE", "${root}/documents/users/alice", "")
+        assert st9 == 200 && deleted is .Object { .. }
+        let (st10, _) = emu_call(mut state, "GET", "${root}/documents/users/alice", "")
+        assert st10 == 404
+    }
+}
+
+test "emulator commit applies transforms and preconditions" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let (st, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"},\"visits\":{\"integerValue\":\"1\"}}}")
+        assert st == 200
+        let body: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"fields\":{\"visits\":{\"integerValue\":\"1\"}}},\"updateMask\":{\"fieldPaths\":[\"visits\"]},\"currentDocument\":{\"exists\":true}},{\"transform\":{\"document\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"fieldTransforms\":[{\"fieldPath\":\"visits\",\"increment\":{\"integerValue\":\"2\"}}]}},{\"delete\":\"projects/demo-project/databases/(default)/documents/users/ghost\"}]}"
+        let (st2, committed) = emu_call(mut state, "POST", "${root}/documents:commit", body)
+        assert st2 == 200
+        let results: std.json.Value = committed.get("writeResults") ?? .Null
+        assert results.len() == 3
+        let r1: std.json.Value = results.at(1) ?? .Null
+        let tr1: std.json.Value = r1.get("transformResults") ?? .Null
+        assert tr1.len() == 1
+        assert (((tr1.at(0) ?? .Null).get("integerValue") ?? .Null).as_str()) == .Some("3")
+        let r2: std.json.Value = results.at(2) ?? .Null
+        assert r2.get_view("updateTime") is .None
+        let (st3, got) = emu_call(mut state, "GET", "${root}/documents/users/alice", "")
+        assert st3 == 200 && emu_field_int(got, "visits") == 3
+        let bad: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/ghost\",\"fields\":{}},\"currentDocument\":{\"exists\":true}}]}"
+        let (st4, failed) = emu_call(mut state, "POST", "${root}/documents:commit", bad)
+        assert st4 == 404 && emu_str(failed.get("error") ?? .Null, "status") == "NOT_FOUND"
+        let bad2: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/alice\",\"fields\":{}},\"currentDocument\":{\"exists\":false}}]}"
+        let (st4b, failed2) = emu_call(mut state, "POST", "${root}/documents:commit", bad2)
+        assert st4b == 409 && emu_str(failed2.get("error") ?? .Null, "status") == "ALREADY_EXISTS"
+        let (st5, bad_json) = emu_call(mut state, "POST", "${root}/documents:commit", "{not json")
+        assert st5 == 400 && emu_str(bad_json.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+    }
+}
+
+test "emulator transactions conflict and roll back" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let (st, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=bob", "{\"fields\":{\"age\":{\"integerValue\":\"20\"}}}")
+        assert st == 200
+        let (st2, begun) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st2 == 200
+        let tx: str = emu_str(begun, "transaction")
+        assert tx.len() > 0
+        let (st3, read) = emu_call(mut state, "POST", "${root}/documents:batchGet", "{\"transaction\":\"${tx}\",\"documents\":[\"projects/demo-project/databases/(default)/documents/users/bob\"]}")
+        assert st3 == 200
+        let (st4, _) = emu_call(mut state, "PATCH", "${root}/documents/users/bob?updateMask.fieldPaths=age", "{\"fields\":{\"age\":{\"integerValue\":\"21\"}}}")
+        assert st4 == 200
+        let commit_body: str = "{\"transaction\":\"${tx}\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/bob\",\"fields\":{\"age\":{\"integerValue\":\"22\"}}},\"updateMask\":{\"fieldPaths\":[\"age\"]}}]}"
+        let (st5, aborted) = emu_call(mut state, "POST", "${root}/documents:commit", commit_body)
+        assert st5 == 409 && emu_str(aborted.get("error") ?? .Null, "status") == "ABORTED"
+        let (st6, begun2) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st6 == 200
+        let tx2: str = emu_str(begun2, "transaction")
+        let (st7, rolled) = emu_call(mut state, "POST", "${root}/documents:rollback", "{\"transaction\":\"${tx2}\"}")
+        assert st7 == 200 && rolled is .Object { .. }
+        let (st8, _) = emu_call(mut state, "POST", "${root}/documents:rollback", "{\"transaction\":\"${tx2}\"}")
+        assert st8 == 400
+        let (st9, ro) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readOnly\":{}}}")
+        assert st9 == 200
+        let rotx: str = emu_str(ro, "transaction")
+        let ro_commit: str = "{\"transaction\":\"${rotx}\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/ro\",\"fields\":{}}}]}"
+        let (st10, ro_failed) = emu_call(mut state, "POST", "${root}/documents:commit", ro_commit)
+        assert st10 == 400 && emu_str(ro_failed.get("error") ?? .Null, "status") == "FAILED_PRECONDITION"
+    }
+}
+
+test "emulator batch get, batch write and clear" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        let bg: str = "{\"documents\":[\"projects/demo-project/databases/(default)/documents/users/a\",\"projects/demo-project/databases/(default)/documents/users/ghost\"]}"
+        let (st, rows) = emu_call(mut state, "POST", "${root}/documents:batchGet", bg)
+        assert st == 200 && rows.len() == 2
+        let r0: std.json.Value = rows.at(0) ?? .Null
+        let r1: std.json.Value = rows.at(1) ?? .Null
+        assert r0.get_view("found") is .Some(_)
+        assert emu_str(r1, "missing") == "projects/demo-project/databases/(default)/documents/users/ghost"
+        let bw: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/b\",\"fields\":{\"n\":{\"integerValue\":\"2\"}}}},{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/ghost2\",\"fields\":{}},\"currentDocument\":{\"exists\":true}}]}"
+        let (st2, written) = emu_call(mut state, "POST", "${root}/documents:batchWrite", bw)
+        assert st2 == 200
+        let statuses: std.json.Value = written.get("status") ?? .Null
+        assert statuses.len() == 2
+        assert ((statuses.at(0) ?? .Null).get("code") ?? .Null).as_i64() == .None
+        assert ((statuses.at(1) ?? .Null).get("code") ?? .Null).as_i64() == .Some(5)
+        let (st3, _) = emu_call(mut state, "DELETE", emu_clear_path(), "")
+        assert st3 == 200
+        let (st4, listed) = emu_call(mut state, "GET", "${root}/documents/users", "")
+        assert st4 == 200
+        let docs: std.json.Value = listed.get("documents") ?? .Null
+        assert docs.len() == 0
+    }
+}
+
+test "emulator disk state persists and clears" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_emu")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let root: str = emu_root()
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=persist", "{\"fields\":{\"name\":{\"stringValue\":\"Persisted\"}}}")
+        assert st == 200
+        let reopened: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st2, got) = emu_call(mut reopened, "GET", "${root}/documents/users/persist", "")
+        assert st2 == 200 && emu_field_str(got, "name") == "Persisted"
+        let (st3, _) = emu_call(mut reopened, "DELETE", emu_clear_path(), "")
+        assert st3 == 200
+        let cleared: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st4, _) = emu_call(mut cleared, "GET", "${root}/documents/users/persist", "")
+        assert st4 == 404
+    }
+}
+
+test "emulator commit write results and batch write semantics" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let name: str = "projects/demo-project/databases/(default)/documents/users/a"
+        let (st, created) = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st == 200
+        let before: str = emu_str(created, "updateTime")
+        // A no-op set keeps the document's previous update time.
+        let noop: str = "{\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}}]}"
+        let (st2, noop_res) = emu_call(mut state, "POST", "${root}/documents:commit", noop)
+        assert st2 == 200
+        let wr0: std.json.Value = ((noop_res.get("writeResults") ?? .Null).at(0) ?? .Null)
+        assert emu_str(wr0, "updateTime") == before
+        // A delete has no updateTime.
+        let del: str = "{\"writes\":[{\"delete\":\"${name}\"}]}"
+        let (st3, del_res) = emu_call(mut state, "POST", "${root}/documents:commit", del)
+        assert st3 == 200
+        let dwr: std.json.Value = ((del_res.get("writeResults") ?? .Null).at(0) ?? .Null)
+        assert dwr.get_view("updateTime") is .None
+        // Array transforms report null.
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        let union: str = "{\"writes\":[{\"transform\":{\"document\":\"${name}\",\"fieldTransforms\":[{\"fieldPath\":\"tags\",\"appendMissingElements\":{\"values\":[{\"stringValue\":\"x\"}]}}]}}]}"
+        let (st4, union_res) = emu_call(mut state, "POST", "${root}/documents:commit", union)
+        assert st4 == 200
+        let utr: std.json.Value = ((((union_res.get("writeResults") ?? .Null).at(0) ?? .Null).get("transformResults") ?? .Null).at(0) ?? .Null)
+        assert utr.get_view("nullValue") is .Some(_)
+        // Missing writes and empty preconditions are accepted.
+        let (st5, empty_commit) = emu_call(mut state, "POST", "${root}/documents:commit", "{}")
+        assert st5 == 200 && empty_commit is .Object { .. }
+        let empty_pre: str = "{\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}},\"currentDocument\":{}}]}"
+        let (st6, _) = emu_call(mut state, "POST", "${root}/documents:commit", empty_pre)
+        assert st6 == 200
+        // batchWrite reports transform results and omits updateTime for deletes.
+        let bw: str = "{\"writes\":[{\"transform\":{\"document\":\"${name}\",\"fieldTransforms\":[{\"fieldPath\":\"n\",\"increment\":{\"integerValue\":\"5\"}}]}},{\"delete\":\"projects/demo-project/databases/(default)/documents/users/ghost\"}]}"
+        let (st7, bw_res) = emu_call(mut state, "POST", "${root}/documents:batchWrite", bw)
+        assert st7 == 200
+        let bwr: std.json.Value = bw_res.get("writeResults") ?? .Null
+        let btr: std.json.Value = ((bwr.at(0) ?? .Null).get("transformResults") ?? .Null)
+        assert (((btr.at(0) ?? .Null).get("integerValue") ?? .Null).as_str()) == .Some("6")
+        assert (bwr.at(1) ?? .Null).get_view("updateTime") is .None
+        let bst: std.json.Value = bw_res.get("status") ?? .Null
+        assert (bst.at(0) ?? .Null).get_view("code") is .None
+        // Duplicate batchWrite targets are rejected before applying anything.
+        let dup: str = "{\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{}}},{\"update\":{\"name\":\"${name}\",\"fields\":{}}}]}"
+        let (st8, dup_res) = emu_call(mut state, "POST", "${root}/documents:batchWrite", dup)
+        assert st8 == 400 && emu_str(dup_res.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        // batchGet elides duplicate names.
+        let bg: str = "{\"documents\":[\"${name}\",\"${name}\"]}"
+        let (st9, bg_res) = emu_call(mut state, "POST", "${root}/documents:batchGet", bg)
+        assert st9 == 200 && bg_res.len() == 1
+    }
+}
+
+test "emulator transactions record reads and queries" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let name: str = "projects/demo-project/databases/(default)/documents/users/a"
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
+        // A query run in a transaction detects a later change.
+        let (st, begun) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st == 200
+        let tx: str = emu_str(begun, "transaction")
+        let q: str = "{\"transaction\":\"${tx}\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}}"
+        let (st2, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st2 == 200 && rows.len() == 2
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/users/a?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"9\"}}}")
+        let commit_body: str = "{\"transaction\":\"${tx}\",\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"3\"}}},\"updateMask\":{\"fieldPaths\":[\"n\"]}}]}"
+        let (st3, aborted) = emu_call(mut state, "POST", "${root}/documents:commit", commit_body)
+        assert st3 == 409 && emu_str(aborted.get("error") ?? .Null, "status") == "ABORTED"
+        // An aggregation run in a transaction detects a later change.
+        let (st4, begun2) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st4 == 200
+        let tx2: str = emu_str(begun2, "transaction")
+        let agg: str = "{\"transaction\":\"${tx2}\",\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]}}"
+        let (st5, _) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", agg)
+        assert st5 == 200
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/users/b?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"8\"}}}")
+        let commit2: str = "{\"transaction\":\"${tx2}\",\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"4\"}}},\"updateMask\":{\"fieldPaths\":[\"n\"]}}]}"
+        let (st6, aborted2) = emu_call(mut state, "POST", "${root}/documents:commit", commit2)
+        assert st6 == 409 && emu_str(aborted2.get("error") ?? .Null, "status") == "ABORTED"
+        // A partition query run in a transaction detects a later change.
+        let (st7, begun3) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st7 == 200
+        let tx3: str = emu_str(begun3, "transaction")
+        let part: str = "{\"transaction\":\"${tx3}\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\",\"allDescendants\":true}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]},\"partitionCount\":2}"
+        let (st8, _) = emu_call(mut state, "POST", "${root}/documents:partitionQuery", part)
+        assert st8 == 200
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/users/a?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"7\"}}}")
+        let commit3: str = "{\"transaction\":\"${tx3}\",\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"5\"}}},\"updateMask\":{\"fieldPaths\":[\"n\"]}}]}"
+        let (st9, aborted3) = emu_call(mut state, "POST", "${root}/documents:commit", commit3)
+        assert st9 == 409 && emu_str(aborted3.get("error") ?? .Null, "status") == "ABORTED"
+        // GET and LIST with a transaction record reads.
+        let (st10, begun4) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readWrite\":{}}}")
+        assert st10 == 200
+        let tx4: str = emu_str(begun4, "transaction")
+        let (st11, got) = emu_call(mut state, "GET", "${root}/documents/users/a?transaction=${tx4}", "")
+        assert st11 == 200 && emu_field_int(got, "n") == 7
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/users/a?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"6\"}}}")
+        let commit4: str = "{\"transaction\":\"${tx4}\",\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"6\"}}},\"updateMask\":{\"fieldPaths\":[\"n\"]}}]}"
+        let (st12, aborted4) = emu_call(mut state, "POST", "${root}/documents:commit", commit4)
+        assert st12 == 409 && emu_str(aborted4.get("error") ?? .Null, "status") == "ABORTED"
+        // A read-only transaction never conflicts.
+        let (st13, ro) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{\"options\":{\"readOnly\":{}}}")
+        assert st13 == 200
+        let rotx: str = emu_str(ro, "transaction")
+        let (st14, _) = emu_call(mut state, "GET", "${root}/documents/users/a?transaction=${rotx}", "")
+        assert st14 == 200
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/users/a?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"11\"}}}")
+        let (st15, ro_commit) = emu_call(mut state, "POST", "${root}/documents:commit", "{\"transaction\":\"${rotx}\"}")
+        assert st15 == 200 && ro_commit is .Object { .. }
+    }
+}
+
+test "emulator newTransaction responses and defaults" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let name: str = "projects/demo-project/databases/(default)/documents/users/a"
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        // runQuery with newTransaction returns a transaction row first.
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"newTransaction\":{\"readWrite\":{}}}"
+        let (st, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st == 200 && rows.len() == 2
+        let first: std.json.Value = rows.at(0) ?? .Null
+        let token: str = emu_str(first, "transaction")
+        assert token.len() > 0 && first.get_view("document") is .None
+        let second: std.json.Value = rows.at(1) ?? .Null
+        assert second.get_view("document") is .Some(_) && second.get_view("transaction") is .None
+        // The query was recorded on the new transaction.
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/users/a?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
+        let commit_body: str = "{\"transaction\":\"${token}\",\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{\"n\":{\"integerValue\":\"3\"}}},\"updateMask\":{\"fieldPaths\":[\"n\"]}}]}"
+        let (st2, aborted) = emu_call(mut state, "POST", "${root}/documents:commit", commit_body)
+        assert st2 == 409 && emu_str(aborted.get("error") ?? .Null, "status") == "ABORTED"
+        // An empty query still returns readTime, and newTransaction adds its token.
+        let empty_q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"empty\"}]}}"
+        let (st3, empty_rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", empty_q)
+        assert st3 == 200 && empty_rows.len() == 1
+        assert (empty_rows.at(0) ?? .Null).get_view("readTime") is .Some(_)
+        let empty_new: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"empty\"}]},\"newTransaction\":{}}"
+        let (st4, empty_new_rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", empty_new)
+        assert st4 == 200 && empty_new_rows.len() == 2
+        assert emu_str(empty_new_rows.at(0) ?? .Null, "transaction").len() > 0
+        assert (empty_new_rows.at(1) ?? .Null).get_view("readTime") is .Some(_)
+        // newTransaction defaults to read-only.
+        let ro_token: str = emu_str(empty_new_rows.at(0) ?? .Null, "transaction")
+        let ro_commit: str = "{\"transaction\":\"${ro_token}\",\"writes\":[{\"update\":{\"name\":\"${name}\",\"fields\":{}}}]}"
+        let (st5, ro_failed) = emu_call(mut state, "POST", "${root}/documents:commit", ro_commit)
+        assert st5 == 400 && emu_str(ro_failed.get("error") ?? .Null, "status") == "FAILED_PRECONDITION"
+        // batchGet with newTransaction returns a transaction row first.
+        let bg: str = "{\"documents\":[\"${name}\"],\"newTransaction\":{}}"
+        let (st6, bg_rows) = emu_call(mut state, "POST", "${root}/documents:batchGet", bg)
+        assert st6 == 200 && bg_rows.len() == 2
+        assert emu_str(bg_rows.at(0) ?? .Null, "transaction").len() > 0
+        assert (bg_rows.at(1) ?? .Null).get_view("found") is .Some(_)
+        // runAggregationQuery with newTransaction returns a transaction row first.
+        let agg: str = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"aggregations\":[{\"alias\":\"n\",\"count\":{}}]},\"newTransaction\":{}}"
+        let (st7, agg_rows) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", agg)
+        assert st7 == 200 && agg_rows.len() == 2
+        assert emu_str(agg_rows.at(0) ?? .Null, "transaction").len() > 0
+        let agg_row: std.json.Value = agg_rows.at(1) ?? .Null
+        assert agg_row.get_view("result") is .Some(_) && agg_row.get_view("readTime") is .Some(_)
+    }
+}
+
+test "emulator read selectors, pagination and validation" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=c", "{\"fields\":{\"n\":{\"integerValue\":\"3\"}}}")
+        // Future readTime is rejected.
+        let (st, fut) = emu_call(mut state, "GET", "${root}/documents/users/a?readTime=2999-01-01T00:00:00Z", "")
+        assert st == 400 && emu_str(fut.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        let fut_q: str = "{\"readTime\":\"2999-01-01T00:00:00Z\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}}"
+        let (st2, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", fut_q)
+        assert st2 == 400
+        // Path-based page tokens survive deletions.
+        let (st3, page1) = emu_call(mut state, "GET", "${root}/documents/users?pageSize=1", "")
+        assert st3 == 200
+        let p1docs: std.json.Value = page1.get("documents") ?? .Null
+        assert p1docs.len() == 1
+        let tok: str = emu_str(page1, "nextPageToken")
+        assert tok.len() > 0
+        let _ = emu_call(mut state, "DELETE", "${root}/documents/users/a", "")
+        let (st4, page2) = emu_call(mut state, "GET", "${root}/documents/users?pageSize=1&pageToken=${tok}", "")
+        assert st4 == 200
+        let p2docs: std.json.Value = page2.get("documents") ?? .Null
+        assert p2docs.len() == 1
+        assert emu_str(p2docs.at(0) ?? .Null, "name").ends_with("/users/b")
+        // pageSize=0 uses the default page size.
+        let (st5, all) = emu_call(mut state, "GET", "${root}/documents/users?pageSize=0", "")
+        assert st5 == 200 && (all.get("documents") ?? .Null).len() == 2
+        // Invalid pageSize and pageToken are rejected.
+        let (st6, _) = emu_call(mut state, "GET", "${root}/documents/users?pageSize=abc", "")
+        assert st6 == 400
+        let (st7, _) = emu_call(mut state, "GET", "${root}/documents/users?pageToken=!!!", "")
+        assert st7 == 400
+        // Negative limit and offset are rejected; limit 0 returns no documents.
+        let neg_limit: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"limit\":-1}}"
+        let (st8, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", neg_limit)
+        assert st8 == 400
+        let neg_offset: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"offset\":-1}}"
+        let (st9, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", neg_offset)
+        assert st9 == 400
+        let zero_limit: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"limit\":0}}"
+        let (st10, zero_rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", zero_limit)
+        assert st10 == 200 && zero_rows.len() == 1
+        assert (zero_rows.at(0) ?? .Null).get_view("document") is .None
+        // Aggregation upTo, default aliases and duplicate aliases.
+        let agg: str = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"aggregations\":[{\"count\":{\"upTo\":\"1\"}},{\"count\":{}}]}}"
+        let (st11, agg_rows) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", agg)
+        assert st11 == 200
+        let af: std.json.Value = ((agg_rows.at(0) ?? .Null).get("result") ?? .Null).get("aggregateFields") ?? .Null
+        assert ((af.get("field_1") ?? .Null).get("integerValue") ?? .Null).as_str() == .Some("1")
+        assert ((af.get("field_2") ?? .Null).get("integerValue") ?? .Null).as_str() == .Some("2")
+        let dup_agg: str = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"aggregations\":[{\"alias\":\"n\",\"count\":{}},{\"alias\":\"n\",\"count\":{}}]}}"
+        let (st12, _) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", dup_agg)
+        assert st12 == 400
+        // Partition pagination.
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=d", "{\"fields\":{\"n\":{\"integerValue\":\"4\"}}}")
+        let part: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\",\"allDescendants\":true}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]},\"partitionCount\":2,\"pageSize\":1}"
+        let (st13, pp1) = emu_call(mut state, "POST", "${root}/documents:partitionQuery", part)
+        assert st13 == 200
+        assert (pp1.get("partitions") ?? .Null).len() == 1
+        let ptok: str = emu_str(pp1, "nextPageToken")
+        assert ptok.len() > 0
+        let part2: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\",\"allDescendants\":true}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]},\"partitionCount\":2,\"pageSize\":1,\"pageToken\":\"${ptok}\"}"
+        let (st14, pp2) = emu_call(mut state, "POST", "${root}/documents:partitionQuery", part2)
+        assert st14 == 200 && (pp2.get("partitions") ?? .Null).len() == 1
+    }
+}
+
+test "emulator document ids, masks and atomic validation" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // Generated document IDs.
+        let (st, auto) = emu_call(mut state, "POST", "${root}/documents/users", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st == 200 && emu_str(auto, "name").contains("/documents/users/")
+        // Slash-containing IDs are rejected.
+        let (st2, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=a%2Fchildren%2Fb", "{\"fields\":{}}")
+        assert st2 == 400
+        // Colons are legal in document IDs.
+        let (st3, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=foo%3Abar", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st3 == 200
+        let (st4, got) = emu_call(mut state, "GET", "${root}/documents/users/foo:bar", "")
+        assert st4 == 200 && emu_field_int(got, "n") == 1
+        let (st5, _) = emu_call(mut state, "PATCH", "${root}/documents/users/foo:bar?updateMask.fieldPaths=n", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
+        assert st5 == 200
+        // Empty update masks and non-object documents are rejected without changing data.
+        let (st6, _) = emu_call(mut state, "PATCH", "${root}/documents/users/foo:bar?updateMask.fieldPaths=", "{\"fields\":{\"n\":{\"integerValue\":\"9\"}}}")
+        assert st6 == 400
+        let (st7, _) = emu_call(mut state, "PATCH", "${root}/documents/users/foo:bar", "[]")
+        assert st7 == 400
+        let (st8, still) = emu_call(mut state, "GET", "${root}/documents/users/foo:bar", "")
+        assert st8 == 200 && emu_field_int(still, "n") == 2
+        // An invalid response mask is rejected before the write is applied.
+        let (st9, _) = emu_call(mut state, "PATCH", "${root}/documents/users/foo:bar?mask.fieldPaths=a..b", "{\"fields\":{\"n\":{\"integerValue\":\"9\"}}}")
+        assert st9 == 400
+        let (st10, unchanged) = emu_call(mut state, "GET", "${root}/documents/users/foo:bar", "")
+        assert st10 == 200 && emu_field_int(unchanged, "n") == 2
+        let (st11, _) = emu_call(mut state, "DELETE", "${root}/documents/users/foo:bar", "")
+        assert st11 == 200
+    }
+}
+
+test "emulator handles options and unknown routes" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let opt: HttpResponse = handle_request(mut state, emu_req("OPTIONS", "/v1/projects/demo-project/databases/(default)/documents/users", ""))
+        assert opt.status == 204
+        let (st, err) = emu_call(mut state, "GET", "/v1/projects/demo-project/databases/(default)/documents/users/a/extra/bad", "")
+        assert st == 404 && emu_str(err.get("error") ?? .Null, "status") == "NOT_FOUND"
+        let (st2, listen) = emu_call(mut state, "POST", "${emu_root()}/documents:listen", "{}")
+        assert st2 == 501 && emu_str(listen.get("error") ?? .Null, "status") == "UNIMPLEMENTED"
+        let (st3, write) = emu_call(mut state, "POST", "${emu_root()}/documents:write", "{}")
+        assert st3 == 501
+        let (st4, health) = emu_call(mut state, "GET", "/health", "")
+        assert st4 == 200 && emu_str(health, "status") == "ok"
+        let (st5, wrong_db) = emu_call(mut state, "GET", "/v1/projects/other/databases/(default)/documents/users", "")
+        assert st5 == 404 && emu_str(wrong_db.get("error") ?? .Null, "status") == "NOT_FOUND"
+    }
+}

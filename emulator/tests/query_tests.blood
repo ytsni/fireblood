@@ -1,0 +1,92 @@
+namespace fireblood;
+
+test "emulator runs structured queries" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"},\"age\":{\"integerValue\":\"30\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=bob", "{\"fields\":{\"name\":{\"stringValue\":\"Bob\"},\"age\":{\"integerValue\":\"25\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=carol", "{\"fields\":{\"name\":{\"stringValue\":\"Carol\"},\"age\":{\"integerValue\":\"35\"}}}")
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"age\"},\"op\":\"GREATER_THAN_OR_EQUAL\",\"value\":{\"integerValue\":\"30\"}}},\"orderBy\":[{\"field\":{\"fieldPath\":\"age\"},\"direction\":\"DESCENDING\"}],\"limit\":1}}"
+        let (st, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st == 200 && rows.len() == 1
+        let first: std.json.Value = rows.at(0) ?? .Null
+        let doc: std.json.Value = first.get("document") ?? .Null
+        assert emu_field_str(doc, "name") == "Carol"
+        let proj: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"name\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"Alice\"}}},\"select\":{\"fields\":[{\"fieldPath\":\"name\"}]}}}"
+        let (st2, rows2) = emu_call(mut state, "POST", "${root}/documents:runQuery", proj)
+        assert st2 == 200 && rows2.len() == 1
+        let pdoc: std.json.Value = (rows2.at(0) ?? .Null).get("document") ?? .Null
+        let pfields: std.json.Value = pdoc.get("fields") ?? .Null
+        assert pfields.len() == 1
+        let cursor: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"name\"},\"direction\":\"ASCENDING\"}],\"startAt\":{\"values\":[{\"stringValue\":\"Bob\"}],\"before\":true},\"limit\":2}}"
+        let (st3, rows3) = emu_call(mut state, "POST", "${root}/documents:runQuery", cursor)
+        assert st3 == 200 && rows3.len() == 2
+        let c0: std.json.Value = ((rows3.at(0) ?? .Null).get("document") ?? .Null).get("fields") ?? .Null
+        assert ((c0.get("name") ?? .Null).get("stringValue") ?? .Null).as_str() == .Some("Bob")
+        let group: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\",\"allDescendants\":true}]}}"
+        let (st4, rows4) = emu_call(mut state, "POST", "${root}/documents:runQuery", group)
+        assert st4 == 200 && rows4.len() == 3
+        let bad: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a..b\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"x\"}}}}}"
+        let (st5, err) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad)
+        assert st5 == 400 && emu_str(err.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+    }
+}
+
+test "emulator runs vector nearest queries" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/vec?documentId=a", "{\"fields\":{\"embedding\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/vec?documentId=b", "{\"fields\":{\"embedding\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.0},{\"doubleValue\":1.0}]}}}}}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/vec?documentId=c", "{\"fields\":{\"embedding\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":0.9},{\"doubleValue\":0.1}]}}}}}}}")
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vec\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"embedding\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":0.0}]}}}}},\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":2,\"distanceResultField\":\"distance\"}}}"
+        let (st, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st == 200 && rows.len() == 2
+        let d0: std.json.Value = (rows.at(0) ?? .Null).get("document") ?? .Null
+        let d1: std.json.Value = (rows.at(1) ?? .Null).get("document") ?? .Null
+        assert emu_str(d0, "name").ends_with("/vec/a")
+        assert emu_str(d1, "name").ends_with("/vec/c")
+        let dist: std.json.Value = ((d0.get("fields") ?? .Null).get("distance") ?? .Null).get("doubleValue") ?? .Null
+        assert dist.as_f64() == .Some(0.0)
+        let bad: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vec\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"embedding\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0}]}}}}},\"limit\":0}}}"
+        let (st2, err) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad)
+        assert st2 == 400 && emu_str(err.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+    }
+}
+
+test "emulator runs aggregations, partitions and collection ids" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"age\":{\"integerValue\":\"10\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"age\":{\"integerValue\":\"20\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=c", "{\"fields\":{\"age\":{\"integerValue\":\"30\"}}}")
+        let agg: str = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"aggregations\":[{\"alias\":\"total\",\"count\":{}},{\"alias\":\"sum_age\",\"sum\":{\"field\":{\"fieldPath\":\"age\"}}},{\"alias\":\"avg_age\",\"avg\":{\"field\":{\"fieldPath\":\"age\"}}}]}}"
+        let (st, rows) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", agg)
+        assert st == 200 && rows.len() == 1
+        let row0: std.json.Value = rows.at(0) ?? .Null
+        let res: std.json.Value = row0.get("result") ?? .Null
+        let af: std.json.Value = res.get("aggregateFields") ?? .Null
+        assert ((af.get("total") ?? .Null).get("integerValue") ?? .Null).as_str() == .Some("3")
+        assert ((af.get("sum_age") ?? .Null).get("integerValue") ?? .Null).as_str() == .Some("60")
+        assert ((af.get("avg_age") ?? .Null).get("doubleValue") ?? .Null).as_f64() == .Some(20.0)
+        assert row0.get_view("readTime") is .Some(_)
+        assert res.get_view("readTime") is .None
+        let part: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\",\"allDescendants\":true}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"},\"direction\":\"ASCENDING\"}]},\"partitionCount\":2}"
+        let (st2, parts) = emu_call(mut state, "POST", "${root}/documents:partitionQuery", part)
+        assert st2 == 200
+        let plist: std.json.Value = parts.get("partitions") ?? .Null
+        assert plist.len() == 2
+        let p0: std.json.Value = plist.at(0) ?? .Null
+        assert p0.get_view("values") is .Some(_)
+        assert p0.get_view("cursor") is .None
+        let bad_part: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"partitionCount\":2}"
+        let (st3, _) = emu_call(mut state, "POST", "${root}/documents:partitionQuery", bad_part)
+        assert st3 == 400
+        let (st4, ids) = emu_call(mut state, "POST", "${root}/documents:listCollectionIds", "{}")
+        assert st4 == 200
+        let clist: std.json.Value = ids.get("collectionIds") ?? .Null
+        assert clist.len() == 1 && (clist.at(0) ?? .Null).as_str() == .Some("users")
+    }
+}

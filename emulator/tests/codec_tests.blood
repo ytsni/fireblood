@@ -1,0 +1,205 @@
+namespace fireblood;
+
+priv fn json_of(text: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(text) ?? .Null
+}
+
+test "timestamps format and parse round-trip" {
+    assert format_timestamp(Timestamp { seconds: 0, nanos: 0 }) == "1970-01-01T00:00:00Z"
+    assert format_timestamp(Timestamp { seconds: 1798761599, nanos: 123456789 }) == "2026-12-31T23:59:59.123456789Z"
+    assert format_timestamp(Timestamp { seconds: 1798761599, nanos: 500000000 }) == "2026-12-31T23:59:59.500Z"
+    assert format_timestamp(Timestamp { seconds: 1798761599, nanos: 123456000 }) == "2026-12-31T23:59:59.123456Z"
+    let ts: Timestamp = parse_timestamp("2026-12-31T23:59:59.123456789Z")?
+    assert ts.seconds == 1798761599 && ts.nanos == 123456789
+    let offset: Timestamp = parse_timestamp("2026-12-31T23:59:59+02:00")?
+    assert offset.seconds == 1798761599 - 7200
+    let bad: bool = try { let _ = parse_timestamp("not-a-timestamp")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad
+    let bad2: bool = try { let _ = parse_timestamp("2026-12-31T23:59:59")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad2
+    let bad3: bool = try { let _ = parse_timestamp("2025-02-29T00:00:00Z")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad3
+    let bad4: bool = try { let _ = parse_timestamp("2026-12-31T23:59:59+99:99")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad4
+    let leap: Timestamp = parse_timestamp("2024-02-29T00:00:00Z")?
+    assert format_timestamp(leap) == "2024-02-29T00:00:00Z"
+}
+
+test "rest values round-trip through JSON" {
+    let fields: Map<str, Value> = Map.new<str, Value>()
+    fields.insert("null", .Null)
+    fields.insert("bool", .Boolean(true))
+    fields.insert("int", .Integer(-42))
+    fields.insert("double", .Double(1.5))
+    fields.insert("nan", .Double(0.0 / 0.0))
+    fields.insert("inf", .Double(1.0 / 0.0))
+    fields.insert("str", .String("hello"))
+    fields.insert("bytes", .Bytes([1u8, 2u8, 3u8]))
+    fields.insert("ts", .Timestamp(Timestamp { seconds: 100, nanos: 123456000 }))
+    fields.insert("ref", .Reference("projects/p/databases/(default)/documents/users/a"))
+    fields.insert("geo", .GeoPoint { latitude: 1.25, longitude: -2.5 })
+    fields.insert("arr", .Array([.Integer(1), .String("x"), .Null]))
+    fields.insert("vec", .Vector([1.0, 2.0, 3.0]))
+    let nested: Map<str, Value> = Map.new<str, Value>()
+    nested.insert("inner", .Boolean(false))
+    fields.insert("map", .Map(Box.new(nested)))
+    let encoded: std.json.Value = rest_encode_fields(fields)
+    let text: str = encoded.encode()
+    let decoded_json: std.json.Value = json_of(text)
+    let decoded: Map<str, Value> = rest_decode_fields(decoded_json)?
+    assert decoded.len() == fields.len()
+    fields.for_each { k, v => {
+        let got: Option<Value> = decoded.lookup(k)
+        let .Some(g) = got else { assert false; return }
+        assert values_equal(v, g)
+    } }
+    // NaN does not compare equal to itself; check its encoding explicitly.
+    let nan_json: std.json.Value = rest_encode_value(.Double(0.0 / 0.0))
+    assert (nan_json.get("doubleValue") ?? .Null).as_str() == .Some("NaN")
+}
+
+test "rest value decoding rejects malformed values" {
+    let bad: bool = try { let _ = rest_decode_value(json_of("{\"integerValue\":\"abc\"}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad
+    let bad2: bool = try { let _ = rest_decode_value(json_of("{\"unknownValue\":1}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad2
+    let bad3: bool = try { let _ = rest_decode_value(json_of("{\"booleanValue\":\"yes\"}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad3
+}
+
+test "vectors use the Firestore map wire format" {
+    let wire: std.json.Value = json_of("{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.0},{\"doubleValue\":2.5}]}}}}}")
+    let v: Value = rest_decode_value(wire)?
+    match v {
+        .Vector(items) => assert items.len() == 2 && items[0] == 1.0 && items[1] == 2.5
+        _ => assert false
+    }
+    let encoded: std.json.Value = rest_encode_value(.Vector([1.0, 2.5]))
+    let mv: std.json.Value = encoded.get("mapValue") ?? .Null
+    let fields: std.json.Value = mv.get("fields") ?? .Null
+    assert ((fields.get("__type__") ?? .Null).get("stringValue") ?? .Null).as_str() == .Some("__vector__")
+    let back: Value = rest_decode_value(encoded)?
+    match back {
+        .Vector(items) => assert items.len() == 2 && items[1] == 2.5
+        _ => assert false
+    }
+    // A plain map with the same keys but a different marker stays a map.
+    let plain: Value = rest_decode_value(json_of("{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"other\"},\"value\":{\"arrayValue\":{\"values\":[]}}}}}"))?
+    match plain {
+        .Map(_) => {}
+        _ => assert false
+    }
+}
+
+test "geo points default omitted coordinates and documents must be objects" {
+    let g: Value = rest_decode_value(json_of("{\"geoPointValue\":{\"longitude\":5.0}}"))?
+    match g {
+        .GeoPoint { latitude, longitude } => assert latitude == 0.0 && longitude == 5.0
+        _ => assert false
+    }
+    let ok: Map<str, Value> = decode_document_fields(json_of("{}"))?
+    assert ok.len() == 0
+    let bad: bool = try { let _ = decode_document_fields(json_of("[]"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad
+    let bad2: bool = try { let _ = decode_document_fields(json_of("\"text\""))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad2
+}
+
+test "preconditions and writes handle empty and missing fields" {
+    let empty: Precondition = decode_precondition(json_of("{\"currentDocument\":{}}"))?
+    match empty {
+        .None => {}
+        _ => assert false
+    }
+    let both: bool = try { let _ = decode_precondition(json_of("{\"currentDocument\":{\"exists\":true,\"updateTime\":\"2026-01-01T00:00:00Z\"}}"))?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert both
+    let none: Vec<Write> = decode_writes(.Null, "demo/(default)")?
+    assert none.len() == 0
+    let empty_mask: bool = try { let _ = rest_decode_write(json_of("{\"update\":{\"name\":\"projects/demo/databases/(default)/documents/users/a\",\"fields\":{}},\"updateMask\":{}}"), "demo/(default)")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert empty_mask
+}
+
+test "field paths and masks decode nested fields" {
+    let segs: Vec<str> = decode_field_segments("a.b.c")?
+    assert segs.len() == 3 && segs[0] == "a" && segs[2] == "c"
+    let bad: bool = try { let _ = decode_field_segments("a..b")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad
+    let bad2: bool = try { let _ = decode_field_segments("__name__")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad2
+    let fields: Map<str, Value> = Map.new<str, Value>()
+    let inner: Map<str, Value> = Map.new<str, Value>()
+    inner.insert("x", .Integer(1))
+    inner.insert("y", .Integer(2))
+    fields.insert("a", .Map(Box.new(inner)))
+    fields.insert("b", .Integer(3))
+    let mask: Vec<Vec<str>> = [["a", "x"], ["b"]]
+    let filtered: Map<str, Value> = filter_fields(fields, mask)
+    assert filtered.len() == 2
+    assert nested_value(filtered, ["a", "x"]) == .Some(.Integer(1))
+    assert nested_value(filtered, ["a", "y"]) == .None
+    assert nested_value(filtered, ["b"]) == .Some(.Integer(3))
+}
+
+test "document names and masks decode" {
+    let name: str = resource_name("demo/(default)", "users/alice")
+    assert name == "projects/demo/databases/(default)/documents/users/alice"
+    assert decode_document_name("demo/(default)", name)? == "users/alice"
+    let bad: bool = try { let _ = decode_document_name("demo/(default)", "projects/other/databases/(default)/documents/users/alice")?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad
+    let mask: Option<Vec<Vec<str>>> = decode_mask(json_of("{\"fieldPaths\":[\"a\",\"b.c\"]}"))?
+    let .Some(m) = mask else { assert false; return }
+    assert m.len() == 2 && m[1].len() == 2
+}
+
+test "write decoding covers update, delete, transform and verify" {
+    let db: str = "demo/(default)"
+    let update: Write = rest_decode_write(json_of("{\"update\":{\"name\":\"projects/demo/databases/(default)/documents/users/a\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}},\"updateMask\":{\"fieldPaths\":[\"n\"]},\"currentDocument\":{\"exists\":true}}"), db)?
+    match update {
+        .Patch { key, fields, update_mask, precondition, .. } => {
+            assert key.path == "users/a"
+            assert fields.len() == 1
+            assert update_mask.len() == 1 && update_mask[0][0] == "n"
+            match precondition {
+                .Exists(v) => assert v
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let set: Write = rest_decode_write(json_of("{\"update\":{\"name\":\"projects/demo/databases/(default)/documents/users/b\",\"fields\":{}}}"), db)?
+    match set {
+        .Set { key, .. } => assert key.path == "users/b"
+        _ => assert false
+    }
+    let del: Write = rest_decode_write(json_of("{\"delete\":\"projects/demo/databases/(default)/documents/users/c\"}"), db)?
+    match del {
+        .Delete { key, .. } => assert key.path == "users/c"
+        _ => assert false
+    }
+    let tr: Write = rest_decode_write(json_of("{\"transform\":{\"document\":\"projects/demo/databases/(default)/documents/users/d\",\"fieldTransforms\":[{\"fieldPath\":\"n\",\"increment\":{\"integerValue\":\"2\"}},{\"fieldPath\":\"at\",\"setToServerValue\":\"REQUEST_TIME\"}]}}"), db)?
+    match tr {
+        .Patch { key, transforms, .. } => {
+            assert key.path == "users/d"
+            assert transforms.len() == 2
+            match transforms[0].operation {
+                .Increment(.Integer(n)) => assert n == 2
+                _ => assert false
+            }
+            match transforms[1].operation {
+                .ServerTimestamp => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert write_transform_paths(tr).len() == 2
+    let verify: Write = rest_decode_write(json_of("{\"verify\":\"projects/demo/databases/(default)/documents/users/e\",\"currentDocument\":{\"exists\":true}}"), db)?
+    match verify {
+        .Verify { key, .. } => assert key.path == "users/e"
+        _ => assert false
+    }
+    let bad: bool = try { let _ = rest_decode_write(json_of("{}"), db)?; false } catch { ApiError.InvalidArgument { .. } => true, _ => ? }
+    assert bad
+    let writes: Vec<Write> = decode_writes(json_of("[{\"delete\":\"projects/demo/databases/(default)/documents/users/c\"}]"), db)?
+    assert writes.len() == 1
+}

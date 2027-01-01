@@ -1,0 +1,94 @@
+namespace fireblood;
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+test "http percent decode handles escapes and malformed input" {
+    assert http_percent_decode("users%2Falice") == "users/alice"
+    assert http_percent_decode("a%20b") == "a b"
+    assert http_percent_decode("plain") == "plain"
+    // Malformed escapes fall back to the original text.
+    assert http_percent_decode("bad%zz") == "bad%zz"
+    assert http_percent_decode("bad%2") == "bad%2"
+}
+
+test "http query params decode repeated keys and form values" {
+    let params: Map<str, Vec<str>> = http_query_params("a=1&b=hello+world&a=2&c=%2Fpath")
+    assert http_query_all(params, "a") == ["1", "2"]
+    assert http_query_first(params, "b") == .Some("hello world")
+    assert http_query_first(params, "c") == .Some("/path")
+    assert http_query_first(params, "missing") == .None
+    assert http_query_all(params, "missing").len() == 0
+}
+
+test "http find header end locates the terminator" {
+    let raw: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\nbody"
+    let bytes: Vec<u8> = Vec.new<u8>()
+    for i in 0..raw.len() { bytes.push(raw.byte(i)) }
+    let end: Option<u64> = http_find_header_end(bytes.view_of())
+    assert end == .Some(23)
+    assert http_find_header_end(bytes.view_of()[0..10]) == .None
+}
+
+test "http decode chunked handles single and multiple chunks" {
+    let raw: str = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let bytes: Vec<u8> = Vec.new<u8>()
+    for i in 0..raw.len() { bytes.push(raw.byte(i)) }
+    let decoded: Option<(Vec<u8>, u64)> = http_decode_chunked(bytes.view_of())?
+    let .Some((body, used)) = decoded else { assert false; return }
+    assert used == raw.len()
+    assert body.len() == 11
+    let text: str = std.text.from_utf8_lossy(body.view_of())
+    assert text == "hello world"
+    // Incomplete input asks for more bytes.
+    assert http_decode_chunked(bytes.view_of()[0..8])? == .None
+    // Empty body with an empty trailer.
+    let empty: str = "0\r\n\r\n"
+    let eb: Vec<u8> = Vec.new<u8>()
+    for i in 0..empty.len() { eb.push(empty.byte(i)) }
+    let ed: Option<(Vec<u8>, u64)> = http_decode_chunked(eb.view_of())?
+    let .Some((ebody, eused)) = ed else { assert false; return }
+    assert ebody.len() == 0 && eused == 5
+}
+
+test "http render writes status, length, cors and connection headers" {
+    let resp: HttpResponse = http_json(200, "{\"ok\":true}")
+    let text: str = http_render(resp, false)
+    assert text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert text.contains("Content-Type: application/json; charset=utf-8\r\n")
+    assert text.contains("Content-Length: 11\r\n")
+    assert text.contains("Access-Control-Allow-Origin: *\r\n")
+    assert text.contains("google-cloud-resource-prefix")
+    assert text.contains("x-firebase-appcheck")
+    assert text.contains("Connection: close\r\n")
+    assert text.ends_with("\r\n\r\n{\"ok\":true}")
+    let keep: str = http_render(http_json(204, ""), true)
+    assert keep.contains("Connection: keep-alive\r\n")
+}
+
+test "http decode chunked rejects malformed and oversized framing" {
+    let bad: bool = try { let _ = http_decode_chunked(bytes_of("zz\r\nhello\r\n0\r\n\r\n"))?; false } catch { HttpError.Malformed { .. } => true, _ => ? }
+    assert bad
+    let huge: bool = try { let _ = http_decode_chunked(bytes_of("ffffffffffffffff\r\n"))?; false } catch { HttpError.TooLarge => true, _ => ? }
+    assert huge
+    let no_crlf: bool = try { let _ = http_decode_chunked(bytes_of("5\r\nhelloXX0\r\n\r\n"))?; false } catch { HttpError.Malformed { .. } => true, _ => ? }
+    assert no_crlf
+    let empty_size: bool = try { let _ = http_decode_chunked(bytes_of("\r\n"))?; false } catch { HttpError.Malformed { .. } => true, _ => ? }
+    assert empty_size
+    // A partial chunk asks for more bytes.
+    assert http_decode_chunked(bytes_of("5\r\nhel"))? == .None
+    assert http_decode_chunked(bytes_of("5\r\nhello\r\n"))? == .None
+}
+
+test "http error envelope carries status name and code" {
+    let resp: HttpResponse = http_error(404, "missing")
+    assert resp.status == 404
+    let parsed: std.json.Value = std.json.decode<std.json.Value>(resp.body)?
+    let err: std.json.Value = parsed.get("error") ?? .Null
+    assert (err.get("code") ?? .Null).as_u64() == .Some(404)
+    assert (err.get("status") ?? .Null).as_str() == .Some("NOT_FOUND")
+    assert (err.get("message") ?? .Null).as_str() == .Some("missing")
+}

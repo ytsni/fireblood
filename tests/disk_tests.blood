@@ -230,6 +230,45 @@ test "disk write and snapshot codecs round-trip" {
     assert paths.len() == 3 && paths[0] == "orders/b" && paths[1] == "orders/c" && paths[2] == "orders/a"
 }
 
+test "disk clear marker finishes an interrupted clear on reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_clear")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let d: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        let _ = d.set("orders/a", dfields(1))?
+        let _ = d.set("orders/b", dfields(2))?
+        d.close()?
+        // Simulate a crash right after the clear marker was written: the old
+        // snapshot and WAL are still present.
+        let marker: str = dir.clone()
+        marker.push("/clear.marker")
+        let flag: Vec<u8> = Vec.new<u8>()
+        flag.push(49u8)
+        std.sys.Fs.write_atomic(marker, flag.view_of())?
+        assert disk_clear_pending(dir)
+        let d2: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d2.store.revision == 0
+        assert !d2.store.exists("orders/a")
+        assert !d2.store.exists("orders/b")
+        assert !disk_clear_pending(dir)
+        // The cleared directory accepts new commits and reopens cleanly.
+        let _ = d2.set("orders/c", dfields(3))?
+        d2.close()?
+        let d3: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d3.store.revision == 1
+        assert dint(ddoc(d3.store, "orders/c"), "n") == 3
+        assert !d3.store.exists("orders/a")
+        d3.close()?
+        // A direct clear also removes the marker and leaves an empty store.
+        let cleared: Store = disk_clear(dir, "demo/(default)")?
+        assert cleared.revision == 0 && !disk_clear_pending(dir)
+        let d4: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d4.store.revision == 0 && !d4.store.exists("orders/c")
+        d4.close()?
+    }
+}
+
 test "disk snapshot rejects corrupt input" {
     let bad: bool = try { let _ = decode_snapshot("demo/(default)", "not json")?; false } catch { DiskError.Corrupt { .. } => true, DiskError.Io { .. } => false }
     assert bad

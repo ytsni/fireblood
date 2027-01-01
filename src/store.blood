@@ -90,6 +90,12 @@ pub struct CommitResult {
     pub changed: u64
 }
 
+/// Per-write result metadata captured while a commit is applied.
+pub struct WriteOutcome {
+    pub update_time: Option<Timestamp>
+    pub transform_results: Vec<Value>
+}
+
 /// A read view pinned to one revision.
 @derive(Copy, Eq)
 pub struct Snapshot {
@@ -636,6 +642,19 @@ pub fn Store.collection_paths(s: Store, collection: str) -> Vec<str> {
     s.collections.lookup(collection) ?? Vec.new<str>()
 }
 
+/// The sorted document paths of one collection as of `snapshot`.
+pub fn Store.collection_paths_at(s: Store, snapshot: Snapshot, collection: str) -> Vec<str> {
+    let all: Vec<str> = s.known_paths()
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..all.len() {
+        let path: str = all[i]
+        if collection_of(path) != collection { continue }
+        if s.get_view_at(snapshot.revision, path) is .Some(_) { out.push(path.clone()) }
+    }
+    out.sort_by { a, b => compare_document_paths(a, b) }
+    out
+}
+
 /// The number of documents in one collection, without copying its path list.
 pub fn Store.collection_len(s: Store, collection: str) -> u64 {
     match s.collections.get_view(collection) {
@@ -939,30 +958,87 @@ priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
 /// the batch, so `[Create a, Create a]` fails and `[Delete a, Create a]`
 /// succeeds. Nothing is applied unless every write validates.
 pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult fails { CommitError } {
+    let (result, _outcomes) = s.commit_with_outcomes(writes)?
+    result
+}
+
+/// Applies a batch of writes atomically and returns per-write result metadata.
+///
+/// `update_time` is the document's update time after the write (the previous
+/// one for a no-op set, `None` for deletes and verifies). `transform_results`
+/// holds one value per transform in write order; array transforms report null.
+pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
     s.validate_writes(writes)?
     let new_rev: u64 = s.revision + 1
     let changed: u64 = 0
+    let outcomes: Vec<WriteOutcome> = Vec.new<WriteOutcome>()
     for w in move writes {
         match w {
             .Create { key, fields } => {
                 let _ = apply_set(mut s, key.path, fields, Vec.new<FieldTransform>(), new_rev, false)?
                 changed += 1
+                outcomes.push(WriteOutcome { update_time: .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 }), transform_results: Vec.new<Value>() })
             }
             .Set { key, fields, transforms, .. } => {
+                let paths: Vec<Vec<str>> = Vec.new<Vec<str>>()
+                let array_ops: Vec<bool> = Vec.new<bool>()
+                for i in 0..transforms.len() {
+                    paths.push(transforms[i].path.clone())
+                    array_ops.push(match transforms[i].operation { .ArrayUnion(_) => true, .ArrayRemove(_) => true, _ => false })
+                }
                 if apply_set(mut s, key.path, fields, transforms, new_rev, true)? { changed += 1 }
+                let doc: Option<Document> = s.current_doc(key.path)
+                let update_time: Option<Timestamp> = match doc {
+                    .Some(d) => .Some(d.update_time)
+                    .None => .None
+                }
+                let results: Vec<Value> = transform_results_for(doc, paths, array_ops)
+                outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Patch { key, fields, update_mask, transforms, .. } => {
+                let paths: Vec<Vec<str>> = Vec.new<Vec<str>>()
+                let array_ops: Vec<bool> = Vec.new<bool>()
+                for i in 0..transforms.len() {
+                    paths.push(transforms[i].path.clone())
+                    array_ops.push(match transforms[i].operation { .ArrayUnion(_) => true, .ArrayRemove(_) => true, _ => false })
+                }
                 apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
                 changed += 1
+                let doc: Option<Document> = s.current_doc(key.path)
+                let update_time: Option<Timestamp> = match doc {
+                    .Some(d) => .Some(d.update_time)
+                    .None => .None
+                }
+                let results: Vec<Value> = transform_results_for(doc, paths, array_ops)
+                outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Delete { key, .. } => {
                 if apply_delete(mut s, key.path, new_rev) { changed += 1 }
+                outcomes.push(WriteOutcome { update_time: .None, transform_results: Vec.new<Value>() })
             }
-            .Verify { .. } => {}
+            .Verify { .. } => {
+                outcomes.push(WriteOutcome { update_time: .None, transform_results: Vec.new<Value>() })
+            }
         }
     }
     s.revision = new_rev
-    CommitResult { revision: new_rev, changed }
+    (CommitResult { revision: new_rev, changed }, outcomes)
+}
+
+priv fn transform_results_for(doc: Option<Document>, paths: Vec<Vec<str>>, array_ops: Vec<bool>) -> Vec<Value> {
+    let out: Vec<Value> = Vec.new<Value>()
+    for i in 0..paths.len() {
+        if array_ops[i] {
+            out.push(.Null)
+            continue
+        }
+        let v: Value = match doc {
+            .Some(d) => nested_value(d.fields, paths[i].clone()) ?? .Null
+            .None => .Null
+        }
+        out.push(v)
+    }
+    out
 }
 
 /// Validates a write set against the store without mutating it.

@@ -1,0 +1,1012 @@
+/// Firestore REST server front: routing, handlers and emulator control.
+namespace fireblood;
+
+/// Mutable state of one emulator process.
+pub struct EmulatorState {
+    pub store: Store
+    pub project: str
+    pub database_id: str
+    pub disk_dir: Option<str>
+    pub transactions: Map<str, Transaction>
+    pub next_tx: u64
+    pub next_doc: u64
+}
+
+/// Creates an emulator state, opening the disk store when `disk_dir` is set.
+pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>) -> EmulatorState needs { std.sys.Fs } fails { DiskError } {
+    let database: str = "${project}/${database_id}"
+    let store: Store = Store.new(database)
+    match disk_dir {
+        .Some(dir) => {
+            let d: DiskStore = DiskStore.open(dir, database)?
+            store = d.store
+        }
+        .None => {}
+    }
+    EmulatorState {
+        store
+        project: project.clone()
+        database_id: database_id.clone()
+        disk_dir: disk_dir.clone()
+        transactions: Map.new<str, Transaction>()
+        next_tx: 1
+        next_doc: 1
+    }
+}
+
+/// Validates and commits a write set, appending the WAL first when disk-backed.
+pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Fs } fails { CommitError } {
+    match s.disk_dir {
+        .Some(dir) => {
+            s.store.validate_writes(writes)?
+            let new_rev: u64 = s.store.revision + 1
+            try { wal_append(dir, new_rev, writes)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
+            s.store.commit_with_outcomes(writes)?
+        }
+        .None => s.store.commit_with_outcomes(writes)?
+    }
+}
+
+/// Maps a commit error to an API error.
+pub fn commit_error_api(e: CommitError) -> ApiError {
+    match e {
+        .AlreadyExists { path } => ApiError.AlreadyExists { message: "Document already exists: ${path}" }
+        .ExistencePrecondition { path, expected } => {
+            if expected {
+                ApiError.NotFound { message: "No document to update: ${path}" }
+            } else {
+                ApiError.AlreadyExists { message: "Document already exists: ${path}" }
+            }
+        }
+        .UpdateTimePrecondition { path, .. } => ApiError.FailedPrecondition { message: "Document ${path} update time precondition failed" }
+        .InvalidNumericTransformOperand { path, .. } => ApiError.InvalidArgument { message: "invalid numeric transform operand on ${path}" }
+        .InvalidPath { path } => ApiError.InvalidArgument { message: "invalid document path: ${path}" }
+        .RevisionExhausted => ApiError.Internal { message: "revision exhausted" }
+        .PersistenceUnavailable { message } => ApiError.Unavailable { message: "persistence unavailable: ${message}" }
+    }
+}
+
+/// Maps a snapshot error to an API error.
+pub fn snapshot_error_api(e: SnapshotError) -> ApiError {
+    match e {
+        .ResetRequired { .. } => ApiError.FailedPrecondition { message: "snapshot history was reset" }
+        .FutureRevision { .. } => ApiError.InvalidArgument { message: "read time is in the future" }
+        .ReadTimeExpired { .. } => ApiError.InvalidArgument { message: "read time has expired" }
+    }
+}
+
+priv fn validate_tx(tx: Transaction, store: Store) -> () fails { ApiError } {
+    try { tx.validate_commit(store)? } catch {
+        TransactionError.Aborted { reason } => fail ApiError.Aborted { message: reason.clone() },
+        TransactionError.ReadOnly => fail ApiError.FailedPrecondition { message: "read-only transaction cannot commit writes" },
+        QueryError.InvalidScope { path } => fail ApiError.InvalidArgument { message: "invalid query scope: ${path}" },
+        QueryError.InvalidFieldPath => fail ApiError.InvalidArgument { message: "invalid field path" },
+        QueryError.DocumentKeyOrderNotLast => fail ApiError.InvalidArgument { message: "__name__ must be the last orderBy" },
+        QueryError.DocumentKeyEqualityWithOtherInequality => fail ApiError.InvalidArgument { message: "__name__ equality cannot be combined with another inequality" },
+        QueryError.KindRequiredForOrder => fail ApiError.InvalidArgument { message: "orderBy requires a kind" },
+        QueryError.KindRequiredForFilter { path } => fail ApiError.InvalidArgument { message: "filter requires a kind: ${path}" },
+        QueryError.KeyFilterValueNotKey => fail ApiError.InvalidArgument { message: "key filter value must be a document reference" },
+        QueryError.DescendingKeyScan => fail ApiError.InvalidArgument { message: "descending __name__ scan is not supported" },
+        QueryError.CursorTooLong => fail ApiError.InvalidArgument { message: "cursor has more values than orderBy fields" },
+        QueryError.InvalidPartitionCount => fail ApiError.InvalidArgument { message: "invalid partition count" },
+        QueryError.UnsupportedPartitionQuery => fail ApiError.InvalidArgument { message: "unsupported partition query" },
+        QueryError.InvalidVectorField => fail ApiError.InvalidArgument { message: "invalid vector field" },
+        QueryError.InvalidQueryVectorDimension => fail ApiError.InvalidArgument { message: "invalid query vector dimension" },
+        QueryError.InvalidVectorLimit => fail ApiError.InvalidArgument { message: "invalid vector limit" },
+        QueryError.UnsupportedVectorShape => fail ApiError.InvalidArgument { message: "unsupported vector query shape" },
+    }
+}
+
+priv fn parse_body(body: Vec<u8>) -> std.json.Value fails { ApiError } {
+    if body.len() == 0 { return std.json.object().finish() }
+    try { std.json.decode_bytes<std.json.Value>(body.view_of())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "request body is not valid JSON" } } }
+}
+
+priv fn optional_str(json: std.json.Value, key: str) -> Option<str> fails { ApiError } {
+    match json.get_view(key) {
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(.Null) => .None
+        .Some(_) => fail ApiError.InvalidArgument { message: "${key} must be a string" }
+        .None => .None
+    }
+}
+
+priv fn optional_json(json: std.json.Value, key: str) -> Option<std.json.Value> {
+    match json.get_view(key) {
+        .Some(.Null) => .None
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+priv fn decode_u64_str(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { e => { let _ = e; .None } }
+}
+
+priv fn decode_mask_values(raw: Vec<str>) -> Vec<Vec<str>> fails { ApiError } {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for i in 0..raw.len() {
+        let parts: Vec<str> = raw[i].split(",")
+        for j in 0..parts.len() {
+            let part: str = parts[j].trim()
+            if part.len() == 0 { fail ApiError.InvalidArgument { message: "empty field path in mask" } }
+            out.push(decode_field_segments(part.clone())?)
+        }
+    }
+    out
+}
+
+priv fn decode_query_mask(params: Map<str, Vec<str>>) -> Option<Vec<Vec<str>>> fails { ApiError } {
+    match params.lookup("mask.fieldPaths") {
+        .Some(raw) => {
+            let paths: Vec<Vec<str>> = decode_mask_values(raw)?
+            if paths.len() == 0 { fail ApiError.InvalidArgument { message: "mask.fieldPaths must not be empty" } }
+            .Some(paths)
+        }
+        .None => .None
+    }
+}
+
+priv fn decode_update_mask(params: Map<str, Vec<str>>) -> Option<Vec<Vec<str>>> fails { ApiError } {
+    match params.lookup("updateMask.fieldPaths") {
+        .Some(raw) => {
+            let paths: Vec<Vec<str>> = decode_mask_values(raw)?
+            if paths.len() == 0 { fail ApiError.InvalidArgument { message: "updateMask.fieldPaths must not be empty" } }
+            .Some(paths)
+        }
+        .None => .None
+    }
+}
+
+priv fn decode_query_precondition(params: Map<str, Vec<str>>) -> Precondition fails { ApiError } {
+    let exists_opt: Option<str> = http_query_first(params, "currentDocument.exists")
+    let time_opt: Option<str> = http_query_first(params, "currentDocument.updateTime")
+    if exists_opt is .Some(_) && time_opt is .Some(_) { fail ApiError.InvalidArgument { message: "currentDocument cannot set both exists and updateTime" } }
+    match exists_opt {
+        .Some(v) => {
+            if v == "true" { return .Exists(true) }
+            if v == "false" { return .Exists(false) }
+            fail ApiError.InvalidArgument { message: "currentDocument.exists must be true or false" }
+        }
+        .None => {}
+    }
+    match time_opt {
+        .Some(v) => return .UpdateTime(parse_timestamp(v)?)
+        .None => {}
+    }
+    .None
+}
+
+priv fn snapshot_for_read_time(state: EmulatorState, rt: str) -> Snapshot fails { ApiError } {
+    let ts: Timestamp = parse_timestamp(rt)?
+    if ts.seconds > state.store.revision.to_i64() { fail ApiError.InvalidArgument { message: "readTime cannot be in the future" } }
+    try { state.store.snapshot_at_time(ts)? } catch { e => fail snapshot_error_api(e) }
+}
+
+priv fn resolve_snapshot(state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot fails { ApiError } {
+    match tx_id {
+        .Some(id) => {
+            match state.transactions.get_view(id) {
+                .Some(tx) => return tx.snapshot
+                .None => fail ApiError.InvalidArgument { message: "transaction not found" }
+            }
+        }
+        .None => {}
+    }
+    match read_time {
+        .Some(rt) => snapshot_for_read_time(state, rt)?
+        .None => state.store.snapshot()
+    }
+}
+
+priv fn selector_count(tx_id: Option<str>, new_tx: Option<std.json.Value>, read_time: Option<str>) -> u64 {
+    let n: u64 = 0
+    if tx_id is .Some(_) { n += 1 }
+    if new_tx is .Some(_) { n += 1 }
+    if read_time is .Some(_) { n += 1 }
+    n
+}
+
+priv fn begin_tx_from_options(mut state: EmulatorState, options: std.json.Value, default_read_only: bool) -> (Transaction, str) fails { ApiError } {
+    let has_read_only: bool = options.get_view("readOnly") is .Some(_)
+    let has_read_write: bool = options.get_view("readWrite") is .Some(_)
+    if has_read_only && has_read_write { fail ApiError.InvalidArgument { message: "transaction options cannot set both readOnly and readWrite" } }
+    let read_only: bool = if has_read_only { true } else if has_read_write { false } else { default_read_only }
+    let read_time: Option<str> = .None
+    if has_read_only {
+        let ro: std.json.Value = options.get("readOnly") ?? .Null
+        match ro.get_view("readTime") {
+            .Some(.Str { value }) => read_time = .Some(value.clone())
+            .Some(_) => fail ApiError.InvalidArgument { message: "readTime must be a timestamp string" }
+            .None => {}
+        }
+    }
+    let tx: Transaction = if read_only {
+        match read_time {
+            .Some(rt) => {
+                let ts: Timestamp = parse_timestamp(rt)?
+                if ts.seconds > state.store.revision.to_i64() { fail ApiError.InvalidArgument { message: "readTime cannot be in the future" } }
+                try { state.store.begin_read_only_at(ts)? } catch { e => fail snapshot_error_api(e) }
+            }
+            .None => state.store.begin_transaction(true)
+        }
+    } else {
+        state.store.begin_transaction(false)
+    }
+    let id: str = "tx-"
+    id.push_u64(state.next_tx)
+    state.next_tx += 1
+    let token: str = std.enc.base64_str(id, .Standard)
+    (tx, token)
+}
+
+priv fn read_time_text(snap: Snapshot) -> str {
+    format_timestamp(Timestamp { seconds: snap.revision.to_i64(), nanos: 0 })
+}
+
+priv fn encode_page_token(text: str) -> str {
+    std.enc.base64_str(text, .Standard)
+}
+
+priv fn decode_page_token(token: str) -> str fails { ApiError } {
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(token, .Standard)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid pageToken" } } }
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => fail ApiError.InvalidArgument { message: "invalid pageToken" } }
+}
+
+priv fn valid_document_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 1500 { return false }
+    if id == "." || id == ".." { return false }
+    for i in 0..id.len() { if id.byte(i) == 47 { return false } }
+    if id.len() >= 4 && id.starts_with("__") && id.ends_with("__") { return false }
+    true
+}
+
+priv fn generate_doc_id(mut state: EmulatorState, collection: str) -> str {
+    loop {
+        let id: str = "fb"
+        id.push_u64(state.next_doc)
+        state.next_doc += 1
+        let path: str = "${collection}/${id}"
+        if state.store.snapshot().get(state.store, path) is .None { return id }
+    }
+}
+
+priv fn execute_query_in_tx(mut state: EmulatorState, id: str, query: Query) -> Vec<QueryDocument> fails { ApiError } {
+    let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+    let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+    let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => { state.transactions.insert(id.clone(), tx); fail query_error_api(e) } }
+    state.transactions.insert(id.clone(), tx)
+    result
+}
+
+// --- document handlers ---
+
+priv fn handle_get_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    let tx_id: Option<str> = http_query_first(params, "transaction")
+    let read_time: Option<str> = http_query_first(params, "readTime")
+    if tx_id is .Some(_) && read_time is .Some(_) { fail ApiError.InvalidArgument { message: "cannot set both transaction and readTime" } }
+    let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
+    let doc_opt: Option<Document> = match tx_id {
+        .Some(id) => {
+            let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+            let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+            let d: Option<Document> = tx.get(state.store, path)
+            state.transactions.insert(id.clone(), tx)
+            d
+        }
+        .None => {
+            let snap: Snapshot = match read_time {
+                .Some(rt) => snapshot_for_read_time(state, rt)?
+                .None => state.store.snapshot()
+            }
+            snap.get(state.store, path)
+        }
+    }
+    let .Some(doc) = doc_opt else {
+        fail ApiError.NotFound { message: "Document not found: ${resource_name(state.store.database, path)}" }
+    }
+    http_json(200, encode_document(state.store.database, path, doc, mask).encode())
+}
+
+priv fn handle_list_documents(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    let tx_id: Option<str> = http_query_first(params, "transaction")
+    let read_time: Option<str> = http_query_first(params, "readTime")
+    if tx_id is .Some(_) && read_time is .Some(_) { fail ApiError.InvalidArgument { message: "cannot set both transaction and readTime" } }
+    let page_size: u64 = match http_query_first(params, "pageSize") {
+        .Some(v) => {
+            let n: u64 = decode_u64_str(v) ?? fail ApiError.InvalidArgument { message: "pageSize must be a non-negative integer" }
+            if n > 2147483647 { fail ApiError.InvalidArgument { message: "pageSize out of range" } }
+            if n == 0 { 100 } else { n }
+        }
+        .None => 100
+    }
+    let page_token: Option<str> = match http_query_first(params, "pageToken") {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None }
+        .None => .None
+    }
+    let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
+    let snap: Snapshot = match tx_id {
+        .Some(id) => {
+            match state.transactions.get_view(id) {
+                .Some(tx) => tx.snapshot
+                .None => fail ApiError.InvalidArgument { message: "transaction not found" }
+            }
+        }
+        .None => match read_time {
+            .Some(rt) => snapshot_for_read_time(state, rt)?
+            .None => state.store.snapshot()
+        }
+    }
+    let paths: Vec<str> = state.store.collection_paths_at(snap, collection)
+    let start: u64 = match page_token {
+        .Some(tok) => {
+            let after: str = decode_page_token(tok)?
+            let found: u64 = paths.len()
+            for i in 0..paths.len() {
+                if compare_document_paths(paths[i], after) == .Greater { found = i; break }
+            }
+            found
+        }
+        .None => 0
+    }
+    let docs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = start
+    while i < paths.len() && docs.len() < page_size {
+        let doc_opt: Option<Document> = match tx_id {
+            .Some(id) => {
+                let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+                let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+                let d: Option<Document> = tx.get(state.store, paths[i])
+                state.transactions.insert(id.clone(), tx)
+                d
+            }
+            .None => snap.get(state.store, paths[i])
+        }
+        match doc_opt {
+            .Some(doc) => docs.push(encode_document(state.store.database, paths[i], doc, mask)),
+            .None => {}
+        }
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("documents", .List { items: docs })
+    if i < paths.len() && i > start {
+        o.push("nextPageToken", .Str { value: encode_page_token(paths[i - 1]) })
+    }
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let doc_id: str = match http_query_first(params, "documentId") {
+        .Some(v) => {
+            if !valid_document_id(v) { fail ApiError.InvalidArgument { message: "invalid documentId: ${v}" } }
+            v
+        }
+        .None => generate_doc_id(mut state, collection)
+    }
+    let path: str = "${collection}/${doc_id}"
+    if !valid_document_path(path) { fail ApiError.InvalidArgument { message: "invalid document path: ${path}" } }
+    let json: std.json.Value = parse_body(body)?
+    let fields: Map<str, Value> = decode_document_fields(json)?
+    let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
+    let writes: Vec<Write> = [Write.Create { key: DocumentKey { path: path.clone() }, fields }]
+    let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
+    let snap: Snapshot = state.store.snapshot()
+    let .Some(doc) = snap.get(state.store, path) else { fail ApiError.Internal { message: "created document missing" } }
+    http_json(200, encode_document(state.store.database, path, doc, mask).encode())
+}
+
+priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let fields: Map<str, Value> = decode_document_fields(json)?
+    let mask_paths: Option<Vec<Vec<str>>> = decode_update_mask(params)?
+    let pre: Precondition = decode_query_precondition(params)?
+    let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
+    let writes: Vec<Write> = match mask_paths {
+        .Some(paths) => [Write.Patch { key: DocumentKey { path: path.clone() }, fields, update_mask: paths, transforms: Vec.new<FieldTransform>(), precondition: pre }]
+        .None => [Write.Set { key: DocumentKey { path: path.clone() }, fields, transforms: Vec.new<FieldTransform>(), precondition: pre }]
+    }
+    let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
+    let snap: Snapshot = state.store.snapshot()
+    let .Some(doc) = snap.get(state.store, path) else { fail ApiError.Internal { message: "updated document missing" } }
+    http_json(200, encode_document(state.store.database, path, doc, mask).encode())
+}
+
+priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let pre: Precondition = decode_query_precondition(params)?
+    let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: pre }]
+    let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
+    http_json(200, "{}")
+}
+
+// --- database-level handlers ---
+
+priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
+    let tx_id: Option<str> = optional_str(json, "transaction")?
+    let pending: Vec<Write> = match tx_id {
+        .Some(id) => {
+            let tx_opt: Option<Transaction> = state.transactions.remove(id)
+            let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+            for i in 0..writes.len() { tx.add_write(writes[i].clone()) }
+            validate_tx(tx, state.store)?
+            tx.take_writes()
+        }
+        .None => writes.clone()
+    }
+    if pending.len() == 0 { return http_json(200, "{}") }
+    let (result, outcomes) = try { state_commit(mut state, pending)? } catch { e => fail commit_error_api(e) }
+    let commit_time: Timestamp = Timestamp { seconds: result.revision.to_i64(), nanos: 0 }
+    let results: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..outcomes.len() {
+        let wr = std.json.object()
+        match outcomes[i].update_time {
+            .Some(ts) => wr.push("updateTime", .Str { value: format_timestamp(ts) })
+            .None => {}
+        }
+        if outcomes[i].transform_results.len() > 0 {
+            let tr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for j in 0..outcomes[i].transform_results.len() { tr.push(rest_encode_value(outcomes[i].transform_results[j].clone())) }
+            wr.push("transformResults", .List { items: tr })
+        }
+        results.push(wr.finish())
+    }
+    let o = std.json.object()
+    o.push("writeResults", .List { items: results })
+    o.push("commitTime", .Str { value: format_timestamp(commit_time) })
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let names: Vec<str> = Vec.new<str>()
+    match json.get_view("documents") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                match items.get(i).clone() {
+                    .Str { value } => names.push(value.clone())
+                    _ => fail ApiError.InvalidArgument { message: "documents entries must be strings" }
+                }
+            }
+        }
+        _ => fail ApiError.InvalidArgument { message: "documents is required" }
+    }
+    let mask: Option<Vec<Vec<str>>> = match json.get_view("mask") {
+        .Some(m) => decode_mask(m.clone())?
+        .None => .None
+    }
+    let tx_id: Option<str> = optional_str(json, "transaction")?
+    let read_time: Option<str> = optional_str(json, "readTime")?
+    let new_tx: Option<std.json.Value> = optional_json(json, "newTransaction")
+    if selector_count(tx_id, new_tx, read_time) > 1 { fail ApiError.InvalidArgument { message: "cannot set more than one of transaction, newTransaction and readTime" } }
+    let paths: Vec<str> = Vec.new<str>()
+    for i in 0..names.len() { paths.push(decode_document_name(state.store.database, names[i].clone())?) }
+    let new_token: Option<str> = .None
+    let snap: Snapshot = match new_tx {
+        .Some(options) => {
+            let (tx, token) = begin_tx_from_options(mut state, options, true)?
+            let s: Snapshot = tx.snapshot
+            state.transactions.insert(token.clone(), tx)
+            new_token = .Some(token)
+            s
+        }
+        .None => resolve_snapshot(state, tx_id, read_time)?
+    }
+    let read_tx: Option<str> = match new_token {
+        .Some(token) => .Some(token.clone())
+        .None => tx_id
+    }
+    let rt: str = read_time_text(snap)
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match new_token {
+        .Some(token) => {
+            let meta = std.json.object()
+            meta.push("transaction", .Str { value: token.clone() })
+            out.push(meta.finish())
+        }
+        .None => {}
+    }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..paths.len() {
+        let path: str = paths[i].clone()
+        if seen.contains(path) { continue }
+        seen.insert(path.clone(), true)
+        let doc_opt: Option<Document> = match read_tx {
+            .Some(id) => {
+                let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+                let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+                let d: Option<Document> = tx.get(state.store, path)
+                state.transactions.insert(id.clone(), tx)
+                d
+            }
+            .None => snap.get(state.store, path)
+        }
+        let item = std.json.object()
+        match doc_opt {
+            .Some(doc) => item.push("found", encode_document(state.store.database, path, doc, mask)),
+            .None => item.push("missing", .Str { value: names[i].clone() })
+        }
+        item.push("readTime", .Str { value: rt.clone() })
+        out.push(item.finish())
+    }
+    http_json(200, std.json.Value.List { items: out }.encode())
+}
+
+priv fn handle_begin_transaction(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let options: std.json.Value = json.get("options") ?? .Null
+    let (tx, token) = begin_tx_from_options(mut state, options, false)?
+    state.transactions.insert(token.clone(), tx)
+    let o = std.json.object()
+    o.push("transaction", .Str { value: token })
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_rollback(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let id: str = optional_str(json, "transaction")? ?? fail ApiError.InvalidArgument { message: "transaction is required" }
+    let removed: Option<Transaction> = state.transactions.remove(id)
+    match removed {
+        .Some(_) => {}
+        .None => fail ApiError.InvalidArgument { message: "transaction not found" }
+    }
+    http_json(200, "{}")
+}
+
+priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let sq: std.json.Value = json.get("structuredQuery") ?? .Null
+    if sq is .Null { fail ApiError.InvalidArgument { message: "structuredQuery is required" } }
+    let query: Query = decode_structured_query(parent, sq)?
+    let tx_id: Option<str> = optional_str(json, "transaction")?
+    let read_time: Option<str> = optional_str(json, "readTime")?
+    let new_tx: Option<std.json.Value> = optional_json(json, "newTransaction")
+    if selector_count(tx_id, new_tx, read_time) > 1 { fail ApiError.InvalidArgument { message: "cannot set more than one of transaction, newTransaction and readTime" } }
+    let new_token: Option<str> = .None
+    let prefetched: Vec<QueryDocument> = Vec.new<QueryDocument>()
+    let snap: Snapshot = match new_tx {
+        .Some(options) => {
+            let (tx, token) = begin_tx_from_options(mut state, options, true)?
+            let s: Snapshot = tx.snapshot
+            let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => fail query_error_api(e) }
+            state.transactions.insert(token.clone(), tx)
+            new_token = .Some(token)
+            prefetched = result
+            s
+        }
+        .None => resolve_snapshot(state, tx_id, read_time)?
+    }
+    let docs: Vec<QueryDocument> = match new_token {
+        .Some(_) => prefetched,
+        .None => match tx_id {
+            .Some(id) => execute_query_in_tx(mut state, id, query)?
+            .None => try { execute(state.store, snap, query)? } catch { e => fail query_error_api(e) }
+        }
+    }
+    let rt: str = read_time_text(snap)
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match new_token {
+        .Some(token) => {
+            let meta = std.json.object()
+            meta.push("transaction", .Str { value: token.clone() })
+            out.push(meta.finish())
+        }
+        .None => {}
+    }
+    if docs.len() == 0 {
+        let item = std.json.object()
+        item.push("readTime", .Str { value: rt.clone() })
+        item.push("done", .Bool { value: true })
+        out.push(item.finish())
+    }
+    for i in 0..docs.len() {
+        let item = std.json.object()
+        let fields: Map<str, Value> = match docs[i].projected {
+            .Some(p) => p.clone()
+            .None => docs[i].document.fields.clone()
+        }
+        let doc: Document = Document { fields, create_time: docs[i].document.create_time, update_time: docs[i].document.update_time }
+        item.push("document", encode_document(state.store.database, docs[i].path, doc, .None))
+        item.push("readTime", .Str { value: rt.clone() })
+        item.push("done", .Bool { value: true })
+        out.push(item.finish())
+    }
+    http_json(200, std.json.Value.List { items: out }.encode())
+}
+
+priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let saq: std.json.Value = json.get("structuredAggregationQuery") ?? .Null
+    if saq is .Null { fail ApiError.InvalidArgument { message: "structuredAggregationQuery is required" } }
+    let sq: std.json.Value = saq.get("structuredQuery") ?? .Null
+    let query: Query = decode_structured_query(parent, sq)?
+    let aggs: Vec<Aggregation> = decode_aggregations(saq.get("aggregations") ?? .Null)?
+    let tx_id: Option<str> = optional_str(json, "transaction")?
+    let read_time: Option<str> = optional_str(json, "readTime")?
+    let new_tx: Option<std.json.Value> = optional_json(json, "newTransaction")
+    if selector_count(tx_id, new_tx, read_time) > 1 { fail ApiError.InvalidArgument { message: "cannot set more than one of transaction, newTransaction and readTime" } }
+    let new_token: Option<str> = .None
+    let prefetched: Vec<QueryDocument> = Vec.new<QueryDocument>()
+    let snap: Snapshot = match new_tx {
+        .Some(options) => {
+            let (tx, token) = begin_tx_from_options(mut state, options, true)?
+            let s: Snapshot = tx.snapshot
+            let result: Vec<QueryDocument> = try { tx.execute(state.store, query)? } catch { e => fail query_error_api(e) }
+            state.transactions.insert(token.clone(), tx)
+            new_token = .Some(token)
+            prefetched = result
+            s
+        }
+        .None => resolve_snapshot(state, tx_id, read_time)?
+    }
+    let docs: Vec<QueryDocument> = match new_token {
+        .Some(_) => prefetched,
+        .None => match tx_id {
+            .Some(id) => execute_query_in_tx(mut state, id, query)?
+            .None => try { execute(state.store, snap, query)? } catch { e => fail query_error_api(e) }
+        }
+    }
+    let result: Map<str, Value> = aggregate(docs, aggs)
+    let fields = std.json.object()
+    result.for_each { k, v => fields.push(k.clone(), rest_encode_value(v)) }
+    let res = std.json.object()
+    res.push("aggregateFields", fields.finish())
+    let item = std.json.object()
+    item.push("result", res.finish())
+    item.push("readTime", .Str { value: read_time_text(snap) })
+    item.push("done", .Bool { value: true })
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    match new_token {
+        .Some(token) => {
+            let meta = std.json.object()
+            meta.push("transaction", .Str { value: token.clone() })
+            items.push(meta.finish())
+        }
+        .None => {}
+    }
+    items.push(item.finish())
+    http_json(200, std.json.Value.List { items }.encode())
+}
+
+priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let sq: std.json.Value = json.get("structuredQuery") ?? .Null
+    let query: Query = decode_structured_query(parent, sq)?
+    let count: u64 = match json.get_view("partitionCount") {
+        .Some(v) => decode_json_u64(v.clone()) ?? fail ApiError.InvalidArgument { message: "partitionCount must be a positive integer" }
+        .None => 0
+    }
+    if count == 0 { fail ApiError.InvalidArgument { message: "partitionCount is required" } }
+    let page_size: u64 = match json.get_view("pageSize") {
+        .Some(v) => {
+            let n: u64 = decode_json_u64(v.clone()) ?? fail ApiError.InvalidArgument { message: "pageSize must be a non-negative integer" }
+            if n > 2147483647 { fail ApiError.InvalidArgument { message: "pageSize out of range" } }
+            if n == 0 { count } else { n }
+        }
+        .None => count
+    }
+    let page_token: Option<str> = match json.get_view("pageToken") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value.clone()) } else { .None }
+        .Some(.Null) => .None
+        .Some(_) => fail ApiError.InvalidArgument { message: "pageToken must be a string" }
+        .None => .None
+    }
+    let tx_id: Option<str> = optional_str(json, "transaction")?
+    let read_time: Option<str> = optional_str(json, "readTime")?
+    if tx_id is .Some(_) && read_time is .Some(_) { fail ApiError.InvalidArgument { message: "cannot set both transaction and readTime" } }
+    let snap: Snapshot = match tx_id {
+        .Some(id) => {
+            let tx_opt: Option<Transaction> = state.transactions.remove(id.clone())
+            let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+            let s: Snapshot = tx.snapshot
+            tx.record_query(query)
+            state.transactions.insert(id.clone(), tx)
+            s
+        }
+        .None => match read_time {
+            .Some(rt) => snapshot_for_read_time(state, rt)?
+            .None => state.store.snapshot()
+        }
+    }
+    let cursors: Vec<PartitionCursor> = try { partition(state.store, snap, query, count)? } catch { e => fail query_error_api(e) }
+    let start: u64 = match page_token {
+        .Some(tok) => {
+            let text: str = decode_page_token(tok)?
+            decode_u64_str(text) ?? fail ApiError.InvalidArgument { message: "invalid pageToken" }
+        }
+        .None => 0
+    }
+    if start > cursors.len() { fail ApiError.InvalidArgument { message: "invalid pageToken" } }
+    let end: u64 = if start + page_size < cursors.len() { start + page_size } else { cursors.len() }
+    let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in start..end {
+        let c = std.json.object()
+        let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for j in 0..cursors[i].values.len() { vals.push(rest_encode_value(cursors[i].values[j].clone())) }
+        c.push("values", .List { items: vals })
+        c.push("before", .Bool { value: cursors[i].before })
+        parts.push(c.finish())
+    }
+    let o = std.json.object()
+    o.push("partitions", .List { items: parts })
+    if end < cursors.len() {
+        let t: str = ""
+        t.push_u64(end)
+        o.push("nextPageToken", .Str { value: encode_page_token(t) })
+    }
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let parent_opt: Option<str> = if parent.len() == 0 { .None } else { .Some(parent.clone()) }
+    let ids: Vec<str> = state.store.direct_collection_ids(parent_opt)
+    let page_size: u64 = match json.get_view("pageSize") {
+        .Some(v) => {
+            let n: u64 = decode_json_u64(v.clone()) ?? fail ApiError.InvalidArgument { message: "pageSize must be a non-negative integer" }
+            if n > 2147483647 { fail ApiError.InvalidArgument { message: "pageSize out of range" } }
+            if n == 0 { 100 } else { n }
+        }
+        .None => 100
+    }
+    let page_token: Option<str> = match json.get_view("pageToken") {
+        .Some(.Str { value }) => if value.len() > 0 { .Some(value.clone()) } else { .None }
+        .Some(.Null) => .None
+        .Some(_) => fail ApiError.InvalidArgument { message: "pageToken must be a string" }
+        .None => .None
+    }
+    let start: u64 = match page_token {
+        .Some(tok) => {
+            let after: str = decode_page_token(tok)?
+            let found: u64 = ids.len()
+            for i in 0..ids.len() {
+                if compare_str(ids[i], after) == .Greater { found = i; break }
+            }
+            found
+        }
+        .None => 0
+    }
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = start
+    while i < ids.len() && list.len() < page_size {
+        list.push(.Str { value: ids[i].clone() })
+        i += 1
+    }
+    let o = std.json.object()
+    o.push("collectionIds", .List { items: list })
+    if i < ids.len() && i > start {
+        o.push("nextPageToken", .Str { value: encode_page_token(ids[i - 1]) })
+    }
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..writes.len() {
+        let path: str = write_target(writes[i].clone())
+        if seen.contains(path) { fail ApiError.InvalidArgument { message: "the same document cannot be written more than once in a single request" } }
+        seen.insert(path.clone(), true)
+    }
+    let results: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let statuses: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..writes.len() {
+        let single: Vec<Write> = [writes[i].clone()]
+        let wr = std.json.object()
+        let st = std.json.object()
+        let ok: bool = try {
+            let (r, outcomes) = state_commit(mut state, single)?
+            let _ = r
+            match outcomes[0].update_time {
+                .Some(ts) => wr.push("updateTime", .Str { value: format_timestamp(ts) })
+                .None => {}
+            }
+            if outcomes[0].transform_results.len() > 0 {
+                let tr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for j in 0..outcomes[0].transform_results.len() { tr.push(rest_encode_value(outcomes[0].transform_results[j].clone())) }
+                wr.push("transformResults", .List { items: tr })
+            }
+            true
+        } catch { e => {
+            let api: ApiError = commit_error_api(e)
+            st.push("code", std.json.Value.from_i64(api_error_code(api)))
+            st.push("message", .Str { value: api_error_message(api) })
+            false
+        } }
+        let _ = ok
+        results.push(wr.finish())
+        statuses.push(st.finish())
+    }
+    let o = std.json.object()
+    o.push("writeResults", .List { items: results })
+    o.push("status", .List { items: statuses })
+    http_json(200, o.finish().encode())
+}
+
+priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    match state.disk_dir {
+        .Some(dir) => {
+            try {
+                let fresh: Store = disk_clear(dir, state.store.database)?
+                state.store = fresh
+            } catch { e => {
+                if disk_clear_pending(dir) { state.store = Store.new(state.store.database) }
+                fail ApiError.Internal { message: disk_message(e) }
+            } }
+        }
+        .None => { state.store = Store.new(state.store.database) }
+    }
+    state.transactions = Map.new<str, Transaction>()
+    http_json(200, "{}")
+}
+
+// --- routing ---
+
+priv fn join_path(parts: Vec<str>, last: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    if last.len() > 0 {
+        if out.len() > 0 { out.push("/") }
+        out.push(last)
+    }
+    out
+}
+
+priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    if action == "commit" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "commit requires POST" } }
+        return handle_commit(mut state, req.body)?
+    }
+    if action == "batchGet" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "batchGet requires POST" } }
+        return handle_batch_get(mut state, req.body)?
+    }
+    if action == "beginTransaction" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "beginTransaction requires POST" } }
+        return handle_begin_transaction(mut state, req.body)?
+    }
+    if action == "rollback" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "rollback requires POST" } }
+        return handle_rollback(mut state, req.body)?
+    }
+    if action == "runQuery" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "runQuery requires POST" } }
+        return handle_run_query(mut state, parent, req.body)?
+    }
+    if action == "runAggregationQuery" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "runAggregationQuery requires POST" } }
+        return handle_run_aggregation(mut state, parent, req.body)?
+    }
+    if action == "partitionQuery" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "partitionQuery requires POST" } }
+        return handle_partition_query(mut state, parent, req.body)?
+    }
+    if action == "listCollectionIds" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "listCollectionIds requires POST" } }
+        return handle_list_collection_ids(state, parent, req.body)?
+    }
+    if action == "batchWrite" {
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "batchWrite requires POST" } }
+        return handle_batch_write(mut state, req.body)?
+    }
+    if action == "listen" {
+        fail ApiError.Unimplemented { message: "Listen streaming is not implemented; poll with runQuery" }
+    }
+    if action == "write" {
+        fail ApiError.Unimplemented { message: "Write streaming is not implemented; use commit" }
+    }
+    let _ = params
+    fail ApiError.NotFound { message: "unknown action: ${action}" }
+}
+
+/// Routes one request to its handler.
+pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    if req.path == "/" || req.path == "/health" {
+        let o = std.json.object()
+        o.push("name", .Str { value: "fireblood-emulator" })
+        o.push("status", .Str { value: "ok" })
+        o.push("project", .Str { value: state.project.clone() })
+        o.push("database", .Str { value: state.database_id.clone() })
+        return http_json(200, o.finish().encode())
+    }
+    let segments: Vec<str> = req.path.split("/")
+    if segments.len() >= 8 && segments[1] == "emulator" && segments[2] == "v1" && segments[3] == "projects" && segments[5] == "databases" {
+        let project: str = segments[4].clone()
+        let database: str = segments[6].clone()
+        if project != state.project || database != state.database_id {
+            fail ApiError.NotFound { message: "unknown database: ${project}/${database}" }
+        }
+        if segments.len() == 8 && segments[7] == "documents" {
+            if req.method == "DELETE" { return handle_clear(mut state)? }
+            if req.method == "GET" { return http_json(200, "{}") }
+            fail ApiError.InvalidArgument { message: "unsupported emulator method" }
+        }
+        fail ApiError.NotFound { message: "unknown emulator endpoint: ${req.path}" }
+    }
+    if segments.len() < 7 || segments[1] != "v1" || segments[2] != "projects" || segments[4] != "databases" {
+        fail ApiError.NotFound { message: "unknown endpoint: ${req.path}" }
+    }
+    let project: str = segments[3].clone()
+    let database: str = segments[5].clone()
+    if project != state.project || database != state.database_id {
+        fail ApiError.NotFound { message: "unknown database: ${project}/${database}" }
+    }
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    let first: str = segments[6].clone()
+    if first.starts_with("documents:") {
+        let action: str = first[10..].clone()
+        return dispatch_action(mut state, action, "", req, params)?
+    }
+    if first != "documents" {
+        fail ApiError.NotFound { message: "unknown endpoint: ${req.path}" }
+    }
+    if segments.len() == 7 {
+        if req.method == "GET" {
+            let o = std.json.object()
+            o.push("documents", .List { items: std.buf.new<std.json.Value>() })
+            return http_json(200, o.finish().encode())
+        }
+        fail ApiError.InvalidArgument { message: "unsupported method on documents root" }
+    }
+    let rest: Vec<str> = segments[7..].to_vec()
+    let last: str = rest[rest.len() - 1].clone()
+    // Colons are legal in document IDs; only POST treats a trailing `:action` as a custom method.
+    let colon: u64 = last.len()
+    if req.method == "POST" {
+        for i in 0..last.len() { if last.byte(i) == 58 { colon = i } }
+    }
+    if colon < last.len() {
+        let action: str = last[colon + 1..].clone()
+        let base: str = last[..colon].clone()
+        let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
+        return dispatch_action(mut state, action, parent, req, params)?
+    }
+    let path: str = join_path(rest, "")
+    if rest.len() % 2 == 1 {
+        if req.method == "GET" { return handle_list_documents(mut state, path, params)? }
+        if req.method == "POST" { return handle_create_document(mut state, path, params, req.body)? }
+        fail ApiError.InvalidArgument { message: "unsupported method on collection" }
+    }
+    if req.method == "GET" { return handle_get_document(mut state, path, params)? }
+    if req.method == "PATCH" { return handle_update_document(mut state, path, params, req.body)? }
+    if req.method == "DELETE" { return handle_delete_document(mut state, path, params)? }
+    fail ApiError.InvalidArgument { message: "unsupported method on document" }
+}
+
+/// Handles one request, converting API errors to JSON error responses.
+pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+    if req.method == "OPTIONS" {
+        return HttpResponse { status: 204, content_type: "text/plain", body: "", headers: Map.new<str, str>() }
+    }
+    try { route(mut state, req)? } catch { e => api_error_response(e) }
+}
+
+/// Reads one request from a connection, handles it and writes the response.
+pub fn serve_connection(mut state: EmulatorState, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf)? } catch {
+        HttpError.Malformed { message } => {
+            let _ = try { std.sys.Net.send(fd, http_render(http_error(400, message), false))?; true } catch { e => { let _ = e; false } }
+            return
+        },
+        HttpError.TooLarge => {
+            let _ = try { std.sys.Net.send(fd, http_render(http_error(413, "request too large"), false))?; true } catch { e => { let _ = e; false } }
+            return
+        },
+        HttpError.Timeout => {
+            let _ = try { std.sys.Net.send(fd, http_render(http_error(408, "request timed out"), false))?; true } catch { e => { let _ = e; false } }
+            return
+        },
+        HttpError.Incomplete => return,
+        std.sys.IoError { .. } => return,
+    }
+    let .Some(req) = req_opt else { return }
+    let resp: HttpResponse = handle_request(mut state, req)
+    let text: str = http_render(resp, false)
+    let _ = try { std.sys.Net.send(fd, text)?; true } catch { e => { let _ = e; false } }
+}
