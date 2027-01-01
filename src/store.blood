@@ -76,6 +76,29 @@ pub struct ValueBound {
     pub inclusive: bool
 }
 
+/// One field of a composite index.
+pub struct IndexField {
+    pub field: str
+    pub descending: bool
+}
+
+/// One composite index entry: the indexed field values and the document path.
+pub struct CompositeEntry {
+    pub values: Vec<Value>
+    pub path: str
+}
+
+/// A composite index over one collection group, sorted by its fields and then
+/// by document path in the direction of the last field.
+pub struct CompositeIndex {
+    pub id: str
+    pub collection_group: str
+    pub query_scope: str
+    pub fields: Vec<IndexField>
+    pub entries: Vec<CompositeEntry>
+    pub unindexed: u64
+}
+
 /// One committed document change.
 pub struct Change {
     pub revision: u64
@@ -110,6 +133,7 @@ pub struct Store {
     priv collections: Map<str, Vec<str>>
     priv collection_groups: Map<str, Vec<str>>
     priv indexes: Map<str, Map<str, FieldIndex>>
+    priv composite: Map<str, CompositeIndex>
     priv change_log: Vec<Change>
     priv max_change_log: u64
     priv change_floor: u64
@@ -526,6 +550,138 @@ pub fn FieldIndex.walk_where(ix: FieldIndex, lower: Option<ValueBound>, upper: O
     }
 }
 
+priv fn composite_compare_values(a: Vec<Value>, b: Vec<Value>, fields: Vec<IndexField>) -> Ordering {
+    for i in 0..fields.len() {
+        let o: Ordering = compare_values(a[i], b[i])
+        let d: Ordering = if fields[i].descending { o.reverse() } else { o }
+        if d != .Equal { return d }
+    }
+    .Equal
+}
+
+priv fn composite_compare_entry(ix: CompositeIndex, a: CompositeEntry, b: CompositeEntry) -> Ordering {
+    let o: Ordering = composite_compare_values(a.values, b.values, ix.fields)
+    if o != .Equal { return o }
+    let p: Ordering = compare_document_paths(a.path, b.path)
+    let last_desc: bool = ix.fields.len() > 0 && ix.fields[ix.fields.len() - 1].descending
+    if last_desc { p.reverse() } else { p }
+}
+
+priv fn composite_values_for(ix: CompositeIndex, fields: Map<str, Value>) -> Option<Vec<Value>> {
+    let out: Vec<Value> = Vec.new<Value>()
+    for i in 0..ix.fields.len() {
+        match fields.get_view(ix.fields[i].field) {
+            .Some(v) => {
+                if !indexable(v) { return .None }
+                out.push(v.to_owned())
+            }
+            .None => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn composite_insert(mut ix: CompositeIndex, move entry: CompositeEntry) {
+    let lo: u64 = 0
+    let hi: u64 = ix.entries.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if composite_compare_entry(ix, ix.entries[mid], entry) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    ix.entries.insert(lo, entry) ?? ()
+}
+
+priv fn composite_remove_entry(mut ix: CompositeIndex, values: Vec<Value>, path: str) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = ix.entries.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let e: CompositeEntry = ix.entries[mid]
+        let o: Ordering = composite_compare_values(e.values, values, ix.fields)
+        let cmp: Ordering = if o != .Equal { o } else {
+            let p: Ordering = compare_document_paths(e.path, path)
+            let last_desc: bool = ix.fields.len() > 0 && ix.fields[ix.fields.len() - 1].descending
+            if last_desc { p.reverse() } else { p }
+        }
+        if cmp == .Equal {
+            let _ = ix.entries.try_remove(mid)
+            return true
+        }
+        if cmp == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+priv fn composite_add_doc(mut s: Store, cid: str, path: str, fields: Map<str, Value>) {
+    let ids: Vec<str> = Vec.new<str>()
+    s.composite.for_each { id, ix => { if ix.collection_group == cid { ids.push(id.clone()) } } }
+    for i in 0..ids.len() {
+        let _ = s.composite.modify(ids[i].clone(), { mut ix =>
+            match composite_values_for(ix, fields) {
+                .Some(values) => composite_insert(mut ix, CompositeEntry { values, path: path.clone() }),
+                .None => { ix.unindexed += 1 }
+            }
+        })
+    }
+}
+
+priv fn composite_remove_doc(mut s: Store, cid: str, path: str, fields: Map<str, Value>) {
+    let ids: Vec<str> = Vec.new<str>()
+    s.composite.for_each { id, ix => { if ix.collection_group == cid { ids.push(id.clone()) } } }
+    for i in 0..ids.len() {
+        let _ = s.composite.modify(ids[i].clone(), { mut ix =>
+            match composite_values_for(ix, fields) {
+                .Some(values) => { let _ = composite_remove_entry(mut ix, values, path) },
+                .None => { if ix.unindexed > 0 { ix.unindexed -= 1 } }
+            }
+        })
+    }
+}
+
+/// Adds a composite index over `collection_group` and backfills it from the
+/// current documents. Returns false when an index with `id` already exists.
+pub fn Store.add_composite_index(mut s: Store, id: str, collection_group: str, query_scope: str, fields: Vec<IndexField>) -> bool {
+    if s.composite.contains(id) { return false }
+    let ix: CompositeIndex = CompositeIndex {
+        id: id.clone()
+        collection_group: collection_group.clone()
+        query_scope: query_scope.clone()
+        fields: fields.clone()
+        entries: Vec.new<CompositeEntry>()
+        unindexed: 0
+    }
+    let paths: Vec<str> = s.collection_group_paths(collection_group)
+    for i in 0..paths.len() {
+        let .Some(doc) = s.current_doc(paths[i]) else { continue }
+        match composite_values_for(ix, doc.fields) {
+            .Some(values) => composite_insert(mut ix, CompositeEntry { values, path: paths[i].clone() }),
+            .None => { ix.unindexed += 1 }
+        }
+    }
+    s.composite.insert(id.clone(), ix)
+    true
+}
+
+/// Removes a composite index by id.
+pub fn Store.remove_composite_index(mut s: Store, id: str) -> bool {
+    match s.composite.remove(id) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+/// The composite indexes registered on the store.
+pub fn Store.composite_indexes(s: Store) -> Vec<CompositeIndex> {
+    let out: Vec<CompositeIndex> = Vec.new<CompositeIndex>()
+    s.composite.for_each { _id, ix => out.push(ix.clone()) }
+    out
+}
+
+/// Looks up one composite index by id.
+pub fn Store.composite_index(s: Store, id: str) -> Option<CompositeIndex> {
+    s.composite.lookup(id)
+}
+
 /// Creates an empty store for one database.
 pub fn Store.new(database: str) -> Store {
     Store {
@@ -535,6 +691,7 @@ pub fn Store.new(database: str) -> Store {
         collections: Map.new<str, Vec<str>>()
         collection_groups: Map.new<str, Vec<str>>()
         indexes: Map.new<str, Map<str, FieldIndex>>()
+        composite: Map.new<str, CompositeIndex>()
         change_log: Vec.new<Change>()
         max_change_log: 100000
         change_floor: 0
@@ -891,12 +1048,17 @@ priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transfo
         }
         if changed { index_add(mut s, collection, k, path, v) }
     }
+    composite_add_doc(mut s, collection_id_of(path), path, next_fields)
     let doc: Document = Document {
         fields: next_fields
         create_time
         update_time: commit_time
     }
     let history: Vec<Version> = old_history
+    match old {
+        .Some(prev) => composite_remove_doc(mut s, collection_id_of(path), path, prev.fields),
+        .None => {}
+    }
     match move old {
         .Some(prev) => history.push(Version { revision: old_current_rev, state: .Some(prev) }),
         .None => {}
@@ -948,6 +1110,7 @@ priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
     doc.fields.for_each { k, v => index_remove(mut s, collection, k, path, v) }
     let _ = s.collections.modify(collection, { mut paths => { let _ = remove_sorted_path(mut paths, path) } })
     let cid: str = collection_id_of(path)
+    composite_remove_doc(mut s, cid, path, doc.fields)
     let _ = s.collection_groups.modify(cid, { mut paths => { let _ = remove_sorted_path(mut paths, path) } })
     let _ = s.docs.modify(path, { mut entry =>
         entry.history.push(Version { revision: entry.current_revision, state: .Some(doc.clone()) })

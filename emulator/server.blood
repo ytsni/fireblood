@@ -2402,6 +2402,129 @@ pub fn rules_allow_explicit_update(state: EmulatorState, headers: Map<str, str>,
     }
 }
 
+priv fn index_resource(state: EmulatorState, ix: CompositeIndex) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", .Str { value: "projects/${state.project}/databases/${state.database_id}/collectionGroups/${ix.collection_group}/indexes/${ix.id}" })
+    o.push("queryScope", .Str { value: ix.query_scope.clone() })
+    let fields = std.buf.new<std.json.Value>()
+    for i in 0..ix.fields.len() {
+        let f = std.json.object()
+        f.push("fieldPath", .Str { value: ix.fields[i].field.clone() })
+        f.push("order", .Str { value: if ix.fields[i].descending { "DESCENDING" } else { "ASCENDING" } })
+        fields.push(f.finish())
+    }
+    o.push("fields", .List { items: fields })
+    o.push("state", .Str { value: "READY" })
+    o.finish()
+}
+
+priv fn handle_collection_group_admin(mut state: EmulatorState, segments: Vec<str>, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    let _ = params
+    if segments.len() < 9 { fail ApiError.NotFound { message: "unknown endpoint" } }
+    let group: str = segments[7].clone()
+    let resource: str = segments[8].clone()
+    if resource == "indexes" {
+        if segments.len() == 9 {
+            if req.method == "GET" {
+                let list = std.buf.new<std.json.Value>()
+                let indexes: Vec<CompositeIndex> = state.store.composite_indexes()
+                for i in 0..indexes.len() {
+                    if indexes[i].collection_group == group { list.push(index_resource(state, indexes[i].clone())) }
+                }
+                let o = std.json.object()
+                o.push("indexes", .List { items: list })
+                return http_json(200, o.finish().encode())
+            }
+            if req.method == "POST" {
+                let body: std.json.Value = parse_body(req.body)?
+                let scope: str = (body.get("queryScope") ?? .Null).as_str() ?? "COLLECTION"
+                let fields: Vec<IndexField> = Vec.new<IndexField>()
+                match body.get_view("fields") {
+                    .Some(.List { items }) => {
+                        for i in 0..items.len() {
+                            let item: std.json.Value = items.get(i).clone()
+                            let fname: str = (item.get("fieldPath") ?? .Null).as_str() ?? ""
+                            if fname.len() == 0 || fname == "__name__" { continue }
+                            let order: str = (item.get("order") ?? .Null).as_str() ?? "ASCENDING"
+                            fields.push(IndexField { field: fname, descending: order == "DESCENDING" })
+                        }
+                    }
+                    _ => {}
+                }
+                if fields.len() == 0 { fail ApiError.InvalidArgument { message: "index must name at least one field" } }
+                let id: str = "idx-${state.next_doc}"
+                state.next_doc += 1
+                let _ = state.store.add_composite_index(id, group, scope, fields)
+                let ix: CompositeIndex = state.store.composite_index(id) ?? CompositeIndex { id: "", collection_group: "", query_scope: "", fields: Vec.new<IndexField>(), entries: Vec.new<CompositeEntry>(), unindexed: 0 }
+                return http_json(200, index_resource(state, ix).encode())
+            }
+            fail ApiError.InvalidArgument { message: "unsupported method on indexes" }
+        }
+        let id: str = segments[9].clone()
+        if req.method == "GET" {
+            match state.store.composite_index(id) {
+                .Some(ix) => return http_json(200, index_resource(state, ix).encode()),
+                .None => fail ApiError.NotFound { message: "index not found" }
+            }
+        }
+        if req.method == "DELETE" {
+            if state.store.remove_composite_index(id) { return http_json(200, "{}") }
+            fail ApiError.NotFound { message: "index not found" }
+        }
+        fail ApiError.InvalidArgument { message: "unsupported method on index" }
+    }
+    if resource == "fields" {
+        if segments.len() == 9 {
+            if req.method == "GET" {
+                let o = std.json.object()
+                o.push("fields", .List { items: std.buf.new<std.json.Value>() })
+                return http_json(200, o.finish().encode())
+            }
+            fail ApiError.InvalidArgument { message: "unsupported method on fields" }
+        }
+        let field: str = segments[9].clone()
+        if req.method == "GET" {
+            let o = std.json.object()
+            o.push("name", .Str { value: "projects/${state.project}/databases/${state.database_id}/collectionGroups/${group}/fields/${field}" })
+            let cfg = std.json.object()
+            let idxs = std.buf.new<std.json.Value>()
+            let asc = std.json.object()
+            asc.push("queryScope", .Str { value: "COLLECTION" })
+            let af = std.buf.new<std.json.Value>()
+            let afo = std.json.object()
+            afo.push("fieldPath", .Str { value: field.clone() })
+            afo.push("order", .Str { value: "ASCENDING" })
+            af.push(afo.finish())
+            asc.push("fields", .List { items: af })
+            idxs.push(asc.finish())
+            let desc = std.json.object()
+            desc.push("queryScope", .Str { value: "COLLECTION" })
+            let df = std.buf.new<std.json.Value>()
+            let dfo = std.json.object()
+            dfo.push("fieldPath", .Str { value: field.clone() })
+            dfo.push("order", .Str { value: "DESCENDING" })
+            df.push(dfo.finish())
+            desc.push("fields", .List { items: df })
+            idxs.push(desc.finish())
+            cfg.push("indexes", .List { items: idxs })
+            o.push("indexConfig", cfg.finish())
+            return http_json(200, o.finish().encode())
+        }
+        if req.method == "PATCH" {
+            let body: std.json.Value = parse_body(req.body)?
+            let o = std.json.object()
+            o.push("name", .Str { value: "projects/${state.project}/databases/${state.database_id}/collectionGroups/${group}/fields/${field}" })
+            match body.get_view("indexConfig") {
+                .Some(cfg) => o.push("indexConfig", cfg.to_owned()),
+                .None => {}
+            }
+            return http_json(200, o.finish().encode())
+        }
+        fail ApiError.InvalidArgument { message: "unsupported method on field" }
+    }
+    fail ApiError.NotFound { message: "unknown collection group endpoint" }
+}
+
 /// Routes one request to its handler.
 pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     if !rules_is_empty(state.rules) && !rules_is_admin(req.headers) {
@@ -2474,6 +2597,9 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
     }
     let params: Map<str, Vec<str>> = http_query_params(req.query)
     let first: str = segments[6].clone()
+    if first == "collectionGroups" {
+        return handle_collection_group_admin(mut state, segments, req, params)?
+    }
     if first.starts_with("documents:") {
         let action: str = first[10..].clone()
         return dispatch_action(mut state, action, "", req, params)?

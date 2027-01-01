@@ -1151,3 +1151,64 @@ test "emulator persists non-default database tenants on disk" {
         assert st1 == 200 && emu_field_str(got, "name") == "Bob"
     }
 }
+
+test "emulator composite indexes answer multi-field ordered queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/items?documentId=i1", "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"integerValue\":\"2\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/items?documentId=i2", "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"integerValue\":\"1\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/items?documentId=i3", "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"b\":{\"integerValue\":\"5\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/items?documentId=i4", "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"b\":{\"integerValue\":\"3\"}}}")
+        let (st0, created) = emu_call(mut state, "POST", "/v1/projects/demo-project/databases/(default)/collectionGroups/items/indexes", "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"DESCENDING\"}]}")
+        assert st0 == 200
+        let idx_name: str = emu_str(created, "name")
+        assert idx_name.ends_with("/indexes/idx-1")
+        let ixs: Vec<CompositeIndex> = state.store.composite_indexes()
+        assert ixs.len() == 1 && ixs[0].unindexed == 0
+        let (st1, listed) = emu_call(mut state, "GET", "/v1/projects/demo-project/databases/(default)/collectionGroups/items/indexes", "")
+        assert st1 == 200 && (listed.get("indexes") ?? .Null).len() == 1
+        // orderBy a ASC, b DESC uses the index: i2 (1,1), i1 (1,2), i4 (2,3), i3 (2,5).
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"a\"},\"direction\":\"ASCENDING\"},{\"field\":{\"fieldPath\":\"b\"},\"direction\":\"DESCENDING\"}]}}"
+        let (st2, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st2 == 200 && rows.len() == 4
+        let names: Vec<str> = Vec.new<str>()
+        for i in 0..rows.len() {
+            let row: std.json.Value = rows.at(i) ?? .Null
+            let doc: std.json.Value = row.get("document") ?? .Null
+            names.push(emu_str(doc, "name"))
+        }
+        assert names[0].ends_with("/i1") && names[1].ends_with("/i2") && names[2].ends_with("/i3") && names[3].ends_with("/i4")
+        // Reverse order (a DESC, b ASC) walks the same index backwards.
+        let qr: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"a\"},\"direction\":\"DESCENDING\"},{\"field\":{\"fieldPath\":\"b\"},\"direction\":\"ASCENDING\"}]}}"
+        let (st3, rowsr) = emu_call(mut state, "POST", "${root}/documents:runQuery", qr)
+        assert st3 == 200 && rowsr.len() == 4
+        let r0: std.json.Value = (rowsr.at(0) ?? .Null).get("document") ?? .Null
+        let r3: std.json.Value = (rowsr.at(3) ?? .Null).get("document") ?? .Null
+        assert emu_str(r0, "name").ends_with("/i4") && emu_str(r3, "name").ends_with("/i1")
+        // Equality prefix + order: where a == 1 orderBy b DESC.
+        let qe: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"1\"}}},\"orderBy\":[{\"field\":{\"fieldPath\":\"b\"},\"direction\":\"DESCENDING\"}]}}"
+        let (st4, rowse) = emu_call(mut state, "POST", "${root}/documents:runQuery", qe)
+        assert st4 == 200 && rowse.len() == 2
+        let e0: std.json.Value = (rowse.at(0) ?? .Null).get("document") ?? .Null
+        let e1: std.json.Value = (rowse.at(1) ?? .Null).get("document") ?? .Null
+        assert emu_str(e0, "name").ends_with("/i1") && emu_str(e1, "name").ends_with("/i2")
+        // A document missing an indexed field disables the index; the scan still answers correctly.
+        let _ = emu_call(mut state, "POST", "${root}/documents/items?documentId=i5", "{\"fields\":{\"a\":{\"integerValue\":\"3\"}}}")
+        let ixs2: Vec<CompositeIndex> = state.store.composite_indexes()
+        assert ixs2.len() == 1 && ixs2[0].unindexed == 1
+        let (st4b, rowsb) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st4b == 200 && rowsb.len() == 4
+        // Updating a document keeps the index in sync.
+        let _ = emu_call(mut state, "PATCH", "${root}/documents/items/i2?updateMask.fieldPaths=b", "{\"fields\":{\"b\":{\"integerValue\":\"9\"}}}")
+        let (st5, rows2) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st5 == 200 && rows2.len() == 4
+        let n0: std.json.Value = (rows2.at(0) ?? .Null).get("document") ?? .Null
+        assert emu_str(n0, "name").ends_with("/i2")
+        // Deleting the index removes it.
+        let (st6, _) = emu_call(mut state, "DELETE", "/v1/projects/demo-project/databases/(default)/collectionGroups/items/indexes/idx-1", "")
+        assert st6 == 200
+        let (st7, listed2) = emu_call(mut state, "GET", "/v1/projects/demo-project/databases/(default)/collectionGroups/items/indexes", "")
+        assert st7 == 200 && (listed2.get("indexes") ?? .Null).len() == 0
+    }
+}

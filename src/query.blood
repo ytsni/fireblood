@@ -1268,6 +1268,129 @@ priv fn tighten_upper(current: Option<ValueBound>, move value: Value, inclusive:
     }
 }
 
+priv fn composite_prefix_cmp(ix: CompositeIndex, values: Vec<Value>, prefix: Vec<Value>, n: u64) -> Ordering {
+    for i in 0..n {
+        let o: Ordering = compare_values(values[i], prefix[i])
+        let d: Ordering = if ix.fields[i].descending { o.reverse() } else { o }
+        if d != .Equal { return d }
+    }
+    .Equal
+}
+
+priv fn composite_prefix_lower(ix: CompositeIndex, prefix: Vec<Value>, n: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ix.entries.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if composite_prefix_cmp(ix, ix.entries[mid].values, prefix, n) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn composite_prefix_upper(ix: CompositeIndex, prefix: Vec<Value>, n: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ix.entries.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if composite_prefix_cmp(ix, ix.entries[mid].values, prefix, n) != .Greater { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Finds a composite index that can answer `query` in `orders` order and
+/// returns its matching candidate paths in order, or None when no index matches.
+priv fn composite_candidates(store: Store, snapshot: Snapshot, query: Query, orders: Vec<Order>) -> Option<Vec<str>> {
+    if snapshot.revision < store.revision { return .None }
+    let cid: str = match query.scope {
+        .Collection(collection) => collection_id_of(collection)
+        .CollectionGroup(id) => id.clone()
+        _ => return .None
+    }
+    if orders.len() < 2 || !field_path_eq(orders[orders.len() - 1].path, .DocumentId) { return .None }
+    let name_dir: Direction = orders[orders.len() - 1].direction
+    let order_fields: Vec<Order> = orders[..orders.len() - 1].to_vec()
+    if order_fields.len() == 0 { return .None }
+    let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+    if query.filter is .Some(f) { collect_equality_lookups(f, mut lookups) }
+    let eq_fields: Vec<str> = Vec.new<str>()
+    for i in 0..lookups.len() {
+        if lookups[i].values.len() != 1 { return .None }
+        if !indexable(lookups[i].values[0]) { return .None }
+        eq_fields.push(lookups[i].field.clone())
+    }
+    let indexes: Vec<CompositeIndex> = store.composite_indexes()
+    for i in 0..indexes.len() {
+        let ix: CompositeIndex = indexes[i].clone()
+        if ix.collection_group != cid || ix.unindexed > 0 { continue }
+        if ix.fields.len() != eq_fields.len() + order_fields.len() { continue }
+        // The leading fields must cover the equality fields in any order.
+        let used: Vec<bool> = Vec.new<bool>()
+        for j in 0..eq_fields.len() { used.push(false) }
+        let prefix_ok: bool = for j in 0..eq_fields.len() {
+            let found: bool = for k in 0..eq_fields.len() {
+                if !used[k] && ix.fields[j].field == eq_fields[k] { used[k] = true; break true }
+            } else { false }
+            if !found { break false }
+        } else { true }
+        if !prefix_ok { continue }
+        // Match the order fields forward or reversed.
+        let forward: bool = true
+        let reverse: bool = true
+        for j in 0..order_fields.len() {
+            let f: IndexField = ix.fields[eq_fields.len() + j]
+            let .Field(segments) = order_fields[j].path else { forward = false; reverse = false; break }
+            if segments.len() != 1 { forward = false; reverse = false; break }
+            if f.field != segments[0] { forward = false; reverse = false; break }
+            let want_desc: bool = order_fields[j].direction == .Descending
+            if f.descending != want_desc { forward = false }
+            if f.descending == want_desc { reverse = false }
+        }
+        if !forward && !reverse { continue }
+        let last_desc: bool = ix.fields[ix.fields.len() - 1].descending
+        let name_ok: bool = if forward {
+            name_dir == (if last_desc { .Descending } else { .Ascending })
+        } else {
+            name_dir == (if last_desc { .Ascending } else { .Descending })
+        }
+        if !name_ok { continue }
+        // Equality prefix values in index field order.
+        let prefix_values: Vec<Value> = Vec.new<Value>()
+        for j in 0..eq_fields.len() {
+            let fname: str = ix.fields[j].field.clone()
+            let found: bool = for k in 0..lookups.len() {
+                if lookups[k].field == fname { prefix_values.push(lookups[k].values[0].clone()); break true }
+            } else { false }
+            if !found { prefix_values.push(.Null) }
+        }
+        let lo: u64 = composite_prefix_lower(ix, prefix_values, eq_fields.len())
+        let hi: u64 = composite_prefix_upper(ix, prefix_values, eq_fields.len())
+        let out: Vec<str> = Vec.new<str>()
+        if forward {
+            let idx: u64 = lo
+            while idx < hi {
+                let path: str = ix.entries[idx].path.clone()
+                if key_in_scope(query, path) {
+                    let .Some(doc) = store.get_view_at(snapshot.revision, path) else { idx += 1; continue }
+                    if candidate_matches(query, orders, store.database, path, doc) { out.push(path) }
+                }
+                idx += 1
+            }
+        } else {
+            let idx: u64 = hi
+            while idx > lo {
+                idx -= 1
+                let path: str = ix.entries[idx].path.clone()
+                if key_in_scope(query, path) {
+                    let .Some(doc) = store.get_view_at(snapshot.revision, path) else { continue }
+                    if candidate_matches(query, orders, store.database, path, doc) { out.push(path) }
+                }
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
 /// Collects the matching candidates in query order, and whether they are already ordered.
 priv fn collect_candidates(store: Store, snapshot: Snapshot, query: Query, orders: Vec<Order>) -> (Vec<Candidate>, bool) {
     // Named candidates win over every other source.
@@ -1282,6 +1405,12 @@ priv fn collect_candidates(store: Store, snapshot: Snapshot, query: Query, order
         let source: CandidateSource = candidate_source(store, snapshot, query, orders)
         let candidates: Vec<Candidate> = collect_from_source(store, snapshot, query, orders, source, false)
         return (candidates, false)
+    }
+    // A composite index answers multi-field orders and equality prefixes in order.
+    if composite_candidates(store, snapshot, query, orders) is .Some(paths) {
+        let out: Vec<Candidate> = Vec.new<Candidate>()
+        for i in 0..paths.len() { out.push(Candidate { path: paths[i].clone(), keys: Vec.new<OrderKeyPart>() }) }
+        return (out, true)
     }
     // The ordered index walk is lazy: it keeps walking until enough candidates
     // pass the full filter, as the reference index-order iterator does.
