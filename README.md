@@ -155,8 +155,10 @@ curl -X DELETE 'http://127.0.0.1:8080/emulator/v1/projects/demo-project/database
 Limitations: security rules are enforced only when `--rules FILE` is passed
 (without it every request is allowed, and `Authorization: Bearer owner`
 always bypasses rules as admin), list rules that read `resource.data` are
-evaluated against each returned document (an empty result stays denied),
-exports use Fireblood JSON rather than the official LevelDB format, and one
+evaluated against each returned document (an empty result is allowed when the
+denial is only because there is no resource document to read; outright denials
+still deny), exports use Fireblood JSON rather than the official LevelDB
+format, and one
 request per HTTP/1.1 connection (`Connection: close`). Connections are served
 concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to
 32) over shared emulator state; idle gRPC connections are closed with GOAWAY
