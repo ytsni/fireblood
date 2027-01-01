@@ -1232,3 +1232,25 @@ test "emulator export and seed import round-trip" {
         assert st3 == 200 && emu_str(meta, "name") == "a.txt"
     }
 }
+
+test "emulator disk clear keeps revisions monotonic and recovers writes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_emu")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let root: str = emu_root()
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=before", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st == 200
+        let (st1, _) = emu_call(mut state, "DELETE", emu_clear_path(), "")
+        assert st1 == 200
+        let (st2, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=after", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
+        assert st2 == 200
+        // Reopening replays the post-clear WAL record onto the cleared snapshot.
+        let reopened: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st3, got) = emu_call(mut reopened, "GET", "${root}/documents/users/after", "")
+        assert st3 == 200 && emu_field_int(got, "n") == 2
+        let (st4, _) = emu_call(mut reopened, "GET", "${root}/documents/users/before", "")
+        assert st4 == 404
+    }
+}

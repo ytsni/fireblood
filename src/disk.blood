@@ -768,6 +768,18 @@ priv fn finish_clear(directory: str, database: str) -> Store needs { std.sys.Fs 
     store
 }
 
+/// Rewrites the snapshot with the store's current revision and truncates the
+/// WAL, keeping the on-disk revision in step with an in-memory clear.
+pub fn disk_rewrite_snapshot(directory: str, store: Store) needs { std.sys.Fs } fails { DiskError } {
+    let text: str = encode_snapshot(store)
+    let bytes: Vec<u8> = str_bytes(text)
+    let snap_file: str = snapshot_path(directory)
+    try { std.sys.Fs.write_atomic(snap_file, bytes.view_of())? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "write snapshot" } }
+    let empty: Vec<u8> = Vec.new<u8>()
+    let wal_file: str = wal_path(directory)
+    try { std.sys.Fs.write_atomic(wal_file, empty.view_of())? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "truncate wal" } }
+}
+
 /// Replaces the store directory's contents with an empty store and returns it.
 ///
 /// A clear marker is written first; if the process stops before the snapshot

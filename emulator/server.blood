@@ -1635,26 +1635,35 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>, headers: Map
 }
 
 priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
-    // Keep the revision counter monotonic across clears so listeners and
-    // read times never observe a repeated revision.
-    let keep_revision: u64 = state.store.revision
+    // A clear counts as a new revision: listeners skip polling while the
+    // revision is unchanged, so reusing the old one would hide the clear, and
+    // resetting it would make revisions and read times go backwards.
+    let keep_revision: u64 = state.store.revision + 1
     match state.disk_dir {
         .Some(dir) => {
-            try {
-                let fresh: Store = disk_clear(dir, state.store.database)?
-                fresh.revision = keep_revision
-                state.store = fresh
-                state.wal_broken = false
-            } catch { e => {
-                if disk_clear_pending(dir) {
-                    state.store = Store.new(state.store.database)
-                    state.store.revision = keep_revision
+            let cleared: std.Result<Store, DiskError> = try { .Ok(disk_clear(dir, state.store.database)?) } catch { e => .Err(e) }
+            match cleared {
+                .Ok(fresh) => {
+                    fresh.revision = keep_revision
+                    let rewritten: std.Result<(), DiskError> = try { .Ok(disk_rewrite_snapshot(dir, fresh)?) } catch { e => .Err(e) }
+                    match rewritten {
+                        .Ok(_) => {}
+                        .Err(e) => fail ApiError.Internal { message: disk_message(e) }
+                    }
+                    state.store = fresh
                     state.wal_broken = false
-                    state.transactions = Map.new<str, Transaction>()
-                    state.tx_touched = Map.new<str, u64>()
                 }
-                fail ApiError.Internal { message: disk_message(e) }
-            } }
+                .Err(e) => {
+                    if disk_clear_pending(dir) {
+                        state.store = Store.new(state.store.database)
+                        state.store.revision = keep_revision
+                        state.wal_broken = false
+                        state.transactions = Map.new<str, Transaction>()
+                        state.tx_touched = Map.new<str, u64>()
+                    }
+                    fail ApiError.Internal { message: disk_message(e) }
+                }
+            }
         }
         .None => {
             state.store = Store.new(state.store.database)

@@ -243,3 +243,29 @@ test "webchannel listen reports rules denials as target errors" {
         assert frames[2] == "[[3,[\"noop\"]]]"
     }
 }
+
+test "webchannel listener sees a store clear" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let (st0, _) = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}")
+        assert st0 == 200
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let hs_body: str = "headers=X-Goog-Api-Client%3Agl-js%2F%20fire%2F13.5.0%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames.len() == 5
+        // Clearing the store advances the revision so the listener polls and
+        // reports the removed document.
+        let (st1, _) = emu_server_call(mut server, "DELETE", "/emulator/v1/projects/demo-project/databases/(default)/documents", "")
+        assert st1 == 200
+        let (frames2, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames2.len() == 2
+        assert std.text.starts_with(frames2[0], "[[6,[{\"documentDelete\":{\"document\":\"projects/demo-project/databases/(default)/documents/users/alice\"")
+        assert std.text.starts_with(frames2[1], "[[7,[{\"targetChange\":{\"resumeToken\":")
+    }
+}
