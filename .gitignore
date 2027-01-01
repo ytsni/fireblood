@@ -2,6 +2,7 @@
 .blood-db/
 target/
 fireblood-bench
+fireblood_emulator
 *.o
 *.a
 *.so

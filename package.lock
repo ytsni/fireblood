@@ -23,6 +23,7 @@ Lock {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.29"
       commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
       hash: "blake3:5b107830bbc0b97d96ddcebf7ebe692a9e31ed70d28d3b88a320bdb50f7ab366"
       path: "pkg/http"

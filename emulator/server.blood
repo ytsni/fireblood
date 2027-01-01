@@ -13,6 +13,8 @@ pub struct EmulatorState {
     pub next_tx: u64
     pub next_doc: u64
     pub wal_broken: bool
+    pub pending_wal: Vec<str>
+    pub pending_clear: bool
 }
 
 /// Transactions idle for longer than this are evicted, matching Firestore's
@@ -41,6 +43,8 @@ pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>)
         next_tx: 1
         next_doc: 1
         wal_broken: false
+        pending_wal: Vec.new<str>()
+        pending_clear: false
     }
 }
 
@@ -67,21 +71,57 @@ priv fn tx_put(mut state: EmulatorState, id: str, move tx: Transaction) {
     state.transactions.insert(id.clone(), tx)
 }
 
-/// Validates and commits a write set, appending the WAL first when disk-backed.
-pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Fs } fails { CommitError } {
+/// Validates and commits a write set. When disk-backed, the WAL record is
+/// queued and written by [[flush_pending_disk]] before the response is sent.
+pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
     match s.disk_dir {
-        .Some(dir) => {
+        .Some(_) => {
             if s.wal_broken { fail CommitError.PersistenceUnavailable { message: "write-ahead log needs reconciliation after a failed append" } }
-            if disk_clear_pending(dir) {
-                s.store = try { disk_clear(dir, s.store.database)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
-            }
             s.store.validate_writes(writes)?
             let new_rev: u64 = s.store.revision + 1
-            try { wal_append(dir, new_rev, writes)? } catch { e => { s.wal_broken = true; fail CommitError.PersistenceUnavailable { message: disk_message(e) } } }
-            s.store.commit_with_outcomes(writes)?
+            let line: str = encode_wal_record(new_rev, writes)
+            let (result, outcomes) = s.store.commit_with_outcomes(writes)?
+            s.pending_wal.push(line)
+            (result, outcomes)
         }
         .None => s.store.commit_with_outcomes(writes)?
     }
+}
+
+/// Result of flushing queued disk work.
+pub struct DiskFlush {
+    pub failed: bool
+    pub message: str
+}
+
+/// Writes queued WAL records and pending clears to disk. Called by the server
+/// loops after each request, before the response is flushed to the client.
+pub fn flush_pending_disk(mut state: EmulatorState) -> DiskFlush needs { std.sys.Fs } {
+    let .Some(dir) = state.disk_dir else { return DiskFlush { failed: false, message: "" } }
+    if state.pending_clear {
+        state.pending_clear = false
+        try { let _ = disk_clear(dir, state.store.database)? } catch { e => {
+            state.wal_broken = true
+            return DiskFlush { failed: true, message: disk_message(e) }
+        } }
+    }
+    if state.pending_wal.len() == 0 { return DiskFlush { failed: false, message: "" } }
+    let lines: Vec<str> = state.pending_wal.clone()
+    state.pending_wal = Vec.new<str>()
+    if state.wal_broken {
+        return DiskFlush { failed: true, message: "write-ahead log needs reconciliation after a failed append" }
+    }
+    if disk_clear_pending(dir) {
+        try { let _ = disk_clear(dir, state.store.database)? } catch { e => {
+            state.wal_broken = true
+            return DiskFlush { failed: true, message: disk_message(e) }
+        } }
+    }
+    try { wal_append_lines(dir, lines)? } catch { e => {
+        state.wal_broken = true
+        return DiskFlush { failed: true, message: disk_message(e) }
+    } }
+    DiskFlush { failed: false, message: "" }
 }
 
 /// Maps a commit error to an API error.
@@ -418,7 +458,7 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse fails { ApiError } {
     let doc_id: str = match http_query_first(params, "documentId") {
         .Some(v) => {
             if !valid_document_id(v) { fail ApiError.InvalidArgument { message: "invalid documentId: ${v}" } }
@@ -438,14 +478,12 @@ priv fn handle_create_document(mut state: EmulatorState, collection: str, params
     http_json(200, encode_document(state.store.database, path, doc, mask).encode())
 }
 
-priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+/// Applies an UpdateDocument request with an explicit update mask (which may be empty).
+pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>, pre: Precondition, mask: Option<Vec<Vec<str>>>) -> HttpResponse fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let fields: Map<str, Value> = decode_document_fields(json)?
-    let mask_paths: Option<Vec<Vec<str>>> = decode_update_mask(params)?
-    let pre: Precondition = decode_query_precondition(params)?
-    let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
     let writes: Vec<Write> = match mask_paths {
-        .Some(paths) => [Write.Patch { key: DocumentKey { path: path.clone() }, fields, update_mask: paths, transforms: Vec.new<FieldTransform>(), precondition: pre }]
+        .Some(paths) => [Write.Patch { key: DocumentKey { path: path.clone() }, fields, update_mask: paths.clone(), transforms: Vec.new<FieldTransform>(), precondition: pre }]
         .None => [Write.Set { key: DocumentKey { path: path.clone() }, fields, transforms: Vec.new<FieldTransform>(), precondition: pre }]
     }
     let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
@@ -454,7 +492,14 @@ priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<
     http_json(200, encode_document(state.store.database, path, doc, mask).encode())
 }
 
-priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let mask_paths: Option<Vec<Vec<str>>> = decode_update_mask(params)?
+    let pre: Precondition = decode_query_precondition(params)?
+    let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
+    update_document_explicit(mut state, path, body, mask_paths, pre, mask)?
+}
+
+priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
     let pre: Precondition = decode_query_precondition(params)?
     let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: pre }]
     let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
@@ -463,7 +508,7 @@ priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<
 
 // --- database-level handlers ---
 
-priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
     let tx_id: Option<str> = optional_str(json, "transaction")?
@@ -821,7 +866,7 @@ priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
     let seen: Map<str, bool> = Map.new<str, bool>()
@@ -865,29 +910,23 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpRespo
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
-    match state.disk_dir {
-        .Some(dir) => {
-            try {
-                let fresh: Store = disk_clear(dir, state.store.database)?
-                state.store = fresh
-            } catch { e => {
-                if disk_clear_pending(dir) {
-                    state.store = Store.new(state.store.database)
-                    state.transactions = Map.new<str, Transaction>()
-                    state.tx_touched = Map.new<str, u64>()
-                }
-                fail ApiError.Internal { message: disk_message(e) }
-            } }
-        }
-        .None => { state.store = Store.new(state.store.database) }
-    }
+priv fn handle_clear(mut state: EmulatorState) -> HttpResponse {
+    state.store = Store.new(state.store.database)
     state.transactions = Map.new<str, Transaction>()
     state.tx_touched = Map.new<str, u64>()
+    state.pending_wal = Vec.new<str>()
+    match state.disk_dir {
+        .Some(_) => state.pending_clear = true
+        .None => {}
+    }
     http_json(200, "{}")
 }
 
 // --- routing ---
+
+priv fn is_action_name(name: str) -> bool {
+    name == "commit" || name == "batchGet" || name == "beginTransaction" || name == "rollback" || name == "runQuery" || name == "runAggregationQuery" || name == "partitionQuery" || name == "listCollectionIds" || name == "batchWrite" || name == "listen" || name == "write"
+}
 
 priv fn join_path(parts: Vec<str>, last: str) -> str {
     let out: str = ""
@@ -902,7 +941,7 @@ priv fn join_path(parts: Vec<str>, last: str) -> str {
     out
 }
 
-priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
     if action == "commit" {
         if req.method != "POST" { fail ApiError.InvalidArgument { message: "commit requires POST" } }
         return handle_commit(mut state, req.body)?
@@ -950,7 +989,7 @@ priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req:
 }
 
 /// Routes one request to its handler.
-pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse fails { ApiError } {
     if req.path == "/" || req.path == "/health" {
         let o = std.json.object()
         o.push("name", .Str { value: "fireblood-emulator" })
@@ -967,7 +1006,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
             fail ApiError.NotFound { message: "unknown database: ${project}/${database}" }
         }
         if segments.len() == 8 && segments[7] == "documents" {
-            if req.method == "DELETE" { return handle_clear(mut state)? }
+            if req.method == "DELETE" { return handle_clear(mut state) }
             if req.method == "GET" { return http_json(200, "{}") }
             fail ApiError.InvalidArgument { message: "unsupported emulator method" }
         }
@@ -1000,17 +1039,19 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
     }
     let rest: Vec<str> = segments[7..].to_vec()
     let last: str = rest[rest.len() - 1].clone()
-    // Colons are legal in document and collection IDs; only POST on a document
-    // path (an even number of segments) treats a trailing `:action` as a custom method.
+    // Colons are legal in document and collection IDs; a POST whose trailing
+    // `:suffix` names a known custom method is an action, anything else is an id.
     let colon: u64 = last.len()
-    if req.method == "POST" && rest.len() % 2 == 0 {
+    if req.method == "POST" {
         for i in 0..last.len() { if last.byte(i) == 58 { colon = i } }
     }
     if colon < last.len() {
         let action: str = last[colon + 1..].clone()
-        let base: str = last[..colon].clone()
-        let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
-        return dispatch_action(mut state, action, parent, req, params)?
+        if is_action_name(action) {
+            let base: str = last[..colon].clone()
+            let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
+            return dispatch_action(mut state, action, parent, req, params)?
+        }
     }
     let path: str = join_path(rest, "")
     if rest.len() % 2 == 1 {
@@ -1025,7 +1066,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
 }
 
 /// Handles one request, converting API errors to JSON error responses.
-pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
+pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse {
     if req.method == "OPTIONS" {
         return HttpResponse { status: 204, content_type: "text/plain", body: "", headers: Map.new<str, str>() }
     }
@@ -1033,8 +1074,13 @@ pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpRespons
 }
 
 /// Reads one request from a connection, handles it and writes the response.
-pub fn serve_connection(mut state: EmulatorState, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+/// Connections that open with the HTTP/2 preface are served by the gRPC front.
+pub fn serve_connection(state_box: u64, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if http_read_preface(fd, mut buf) {
+        serve_grpc_connection(state_box, fd, move buf)
+        return
+    }
     let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf)? } catch {
         HttpError.Malformed { message } => {
             let deadline: u64 = std.perf.now_ns() + 10000000000
@@ -1055,7 +1101,13 @@ pub fn serve_connection(mut state: EmulatorState, fd: std.os.Fd) -> () needs { s
         std.sys.IoError { .. } => return,
     }
     let .Some(req) = req_opt else { return }
-    let resp: HttpResponse = handle_request(mut state, req)
+    let resp0: HttpResponse = std.hot.try_with_box_mut(state_box, { mut state => handle_request(mut state, req) }) ?? api_error_response(ApiError.Internal { message: "emulator state unavailable" })
+    let flush: DiskFlush = std.hot.try_with_box_mut(state_box, { mut state => flush_pending_disk(mut state) }) ?? DiskFlush { failed: true, message: "emulator state unavailable" }
+    let resp: HttpResponse = if flush.failed && resp0.status == 200 {
+        api_error_response(ApiError.Unavailable { message: "persistence unavailable: ${flush.message}" })
+    } else {
+        resp0
+    }
     let text: str = http_render(resp, false)
     let deadline: u64 = std.perf.now_ns() + 10000000000
     let _ = try { http_send_all(fd, text, deadline)?; true } catch { e => { let _ = e; false } }

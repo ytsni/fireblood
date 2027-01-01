@@ -85,6 +85,14 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
         return 1
     } }
+    let state_box: u64 = match std.hot.try_box_new_shared(move state) {
+        .Ok(raw) => raw,
+        .Err(returned) => {
+            let _ = returned
+            std.sys.Stdio.eprintln("fireblood-emulator: failed to allocate emulator state")
+            return 1
+        }
+    }
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
     let listener: std.os.Fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => {
         let _ = e
@@ -105,7 +113,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     std.sys.Stdio.write_out(banner) ?? ()
     while true {
         let conn: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => { let _ = e; continue } }
-        serve_connection(mut state, conn)
+        serve_connection(state_box, conn)
         std.sys.Net.close_quiet(move conn)
     }
     0

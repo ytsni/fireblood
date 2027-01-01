@@ -1,6 +1,13 @@
 /// Translates Firestore REST `Write` objects into the fireblood write model.
 namespace fireblood;
 
+/// Decodes a bare precondition object (the value of `currentDocument`).
+pub fn precondition_from_object(cd: std.json.Value) -> Precondition fails { ApiError } {
+    let o = std.json.object()
+    o.push("currentDocument", cd)
+    decode_precondition(o.finish())?
+}
+
 /// Decodes a `currentDocument` precondition object.
 pub fn decode_precondition(w: std.json.Value) -> Precondition fails { ApiError } {
     match w.get_view("currentDocument") {

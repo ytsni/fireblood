@@ -1,0 +1,797 @@
+/// Protobuf wire codecs for the Firestore v1 gRPC front.
+///
+/// Requests are decoded into the same JSON shapes the REST front accepts and
+/// responses are encoded from the JSON shapes the REST handlers produce, so the
+/// gRPC front reuses the REST routing, validation and store logic unchanged.
+namespace fireblood;
+
+// --- proto -> REST JSON ---
+
+/// Decodes a `google.protobuf.Timestamp` message.
+pub fn pb_decode_timestamp(data: [u8]) -> Timestamp fails { proto.Error } {
+    let seconds: i64 = 0
+    let nanos: u32 = 0
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => seconds = r.int64(data, f)?
+            2 if f.wire() is .Varint => nanos = r.int32(data, f)?.to_u32()
+            _ => {}
+        }
+    }
+    Timestamp { seconds, nanos }
+}
+
+/// Decodes a `google.protobuf.Timestamp` into an RFC 3339 JSON string.
+pub fn pb_decode_timestamp_json(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let ts: Timestamp = pb_decode_timestamp(data)?
+    .Str { value: format_timestamp(ts) }
+}
+
+/// Decodes a `google.firestore.v1.Value` into the REST JSON value object.
+pub fn pb_decode_value(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            11 if f.wire() is .Varint => {
+                let _ = r.enum_i32(data, f)?
+                o.push("nullValue", .Null)
+            }
+            1 if f.wire() is .Varint => o.push("booleanValue", .Bool { value: r.bool(data, f)? })
+            2 if f.wire() is .Varint => {
+                let n: i64 = r.int64(data, f)?
+                let s: str = ""
+                s.push_i64(n)
+                o.push("integerValue", .Str { value: s })
+            }
+            3 if f.wire() is .Fixed64 => {
+                let d: f64 = r.double(data, f)?
+                if d.is_nan() {
+                    o.push("doubleValue", .Str { value: "NaN" })
+                } else if d == 1.0 / 0.0 {
+                    o.push("doubleValue", .Str { value: "Infinity" })
+                } else if d == -1.0 / 0.0 {
+                    o.push("doubleValue", .Str { value: "-Infinity" })
+                } else {
+                    o.push("doubleValue", .Number { value: std.json.Number { text: std.json.encode(d) } })
+                }
+            }
+            10 if f.wire() is .LengthDelimited => o.push("timestampValue", pb_decode_timestamp_json(f.payload(data))?)
+            17 if f.wire() is .LengthDelimited => o.push("stringValue", .Str { value: r.string(data, f)? })
+            18 if f.wire() is .LengthDelimited => {
+                let b: Vec<u8> = r.bytes(data, f)?
+                o.push("bytesValue", .Str { value: std.enc.base64_str(b, .Standard) })
+            }
+            5 if f.wire() is .LengthDelimited => o.push("referenceValue", .Str { value: r.string(data, f)? })
+            8 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let lat: f64 = 0.0
+                let lon: f64 = 0.0
+                let gr = proto.Reader.new(sub, proto.Options.standard())?
+                while gr.next(sub)? is .Some(gf) {
+                    match gf.number() {
+                        1 if gf.wire() is .Fixed64 => lat = gr.double(sub, gf)?
+                        2 if gf.wire() is .Fixed64 => lon = gr.double(sub, gf)?
+                        _ => {}
+                    }
+                }
+                let g = std.json.object()
+                g.push("latitude", .Number { value: std.json.Number { text: std.json.encode(lat) } })
+                g.push("longitude", .Number { value: std.json.Number { text: std.json.encode(lon) } })
+                o.push("geoPointValue", g.finish())
+            }
+            9 if f.wire() is .LengthDelimited => o.push("arrayValue", pb_decode_array_value(f.payload(data))?)
+            6 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let fields: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+                let mr = proto.Reader.new(sub, proto.Options.standard())?
+                while mr.next(sub)? is .Some(mf) {
+                    if mf.number() == 1 && mf.wire() is .LengthDelimited {
+                        let entry: [u8] = mf.payload(sub)
+                        let key: str = ""
+                        let val: std.json.Value = .Null
+                        let er = proto.Reader.new(entry, proto.Options.standard())?
+                        while er.next(entry)? is .Some(ef) {
+                            match ef.number() {
+                                1 if ef.wire() is .LengthDelimited => key = er.string(entry, ef)?
+                                2 if ef.wire() is .LengthDelimited => val = pb_decode_value(ef.payload(entry))?
+                                _ => {}
+                            }
+                        }
+                        fields.insert(key, val)
+                    }
+                }
+                let fo = std.json.object()
+                fields.for_each { k, v => fo.push(k.clone(), v.clone()) }
+                let mv = std.json.object()
+                mv.push("fields", fo.finish())
+                o.push("mapValue", mv.finish())
+            }
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes an `ArrayValue` message into the REST JSON array value object.
+pub fn pb_decode_array_value(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 && f.wire() is .LengthDelimited { items.push(pb_decode_value(f.payload(data))?) }
+    }
+    let o = std.json.object()
+    o.push("values", .List { items })
+    o.finish()
+}
+
+/// Decodes a `Document` message into the REST JSON document object.
+pub fn pb_decode_document(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let name: str = ""
+    let fields: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    let create_time: Option<std.json.Value> = .None
+    let update_time: Option<std.json.Value> = .None
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => name = r.string(data, f)?
+            2 if f.wire() is .LengthDelimited => {
+                let entry: [u8] = f.payload(data)
+                let key: str = ""
+                let val: std.json.Value = .Null
+                let er = proto.Reader.new(entry, proto.Options.standard())?
+                while er.next(entry)? is .Some(ef) {
+                    match ef.number() {
+                        1 if ef.wire() is .LengthDelimited => key = er.string(entry, ef)?
+                        2 if ef.wire() is .LengthDelimited => val = pb_decode_value(ef.payload(entry))?
+                        _ => {}
+                    }
+                }
+                fields.insert(key, val)
+            }
+            3 if f.wire() is .LengthDelimited => create_time = .Some(pb_decode_timestamp_json(f.payload(data))?)
+            4 if f.wire() is .LengthDelimited => update_time = .Some(pb_decode_timestamp_json(f.payload(data))?)
+            _ => {}
+        }
+    }
+    let o = std.json.object()
+    if name.len() > 0 { o.push("name", .Str { value: name }) }
+    let fo = std.json.object()
+    fields.for_each { k, v => fo.push(k.clone(), v.clone()) }
+    o.push("fields", fo.finish())
+    match create_time {
+        .Some(v) => o.push("createTime", v)
+        .None => {}
+    }
+    match update_time {
+        .Some(v) => o.push("updateTime", v)
+        .None => {}
+    }
+    o.finish()
+}
+
+/// Decodes a `DocumentMask` message into its field paths.
+pub fn pb_decode_mask(data: [u8]) -> Vec<str> fails { proto.Error } {
+    let out: Vec<str> = Vec.new<str>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 && f.wire() is .LengthDelimited { out.push(r.string(data, f)?) }
+    }
+    out
+}
+
+/// Decodes a `Precondition` message into the REST JSON precondition object.
+pub fn pb_decode_precondition(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .Varint => o.push("exists", .Bool { value: r.bool(data, f)? })
+            2 if f.wire() is .LengthDelimited => o.push("updateTime", pb_decode_timestamp_json(f.payload(data))?)
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a `TransactionOptions` message into the REST JSON options object.
+pub fn pb_decode_transaction_options(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let ro = std.json.object()
+                let rr = proto.Reader.new(sub, proto.Options.standard())?
+                while rr.next(sub)? is .Some(rf) {
+                    if rf.number() == 2 && rf.wire() is .LengthDelimited { ro.push("readTime", pb_decode_timestamp_json(rf.payload(sub))?) }
+                }
+                o.push("readOnly", ro.finish())
+            }
+            3 if f.wire() is .LengthDelimited => {
+                let rw = std.json.object()
+                o.push("readWrite", rw.finish())
+            }
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a `DocumentTransform.FieldTransform` message into the REST JSON shape.
+pub fn pb_decode_field_transform(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => o.push("fieldPath", .Str { value: r.string(data, f)? })
+            2 if f.wire() is .Varint => {
+                let v: i32 = r.enum_i32(data, f)?
+                let name: str = if v == 1 { "REQUEST_TIME" } else if v == 0 { "SERVER_VALUE_UNSPECIFIED" } else { "UNKNOWN" }
+                o.push("setToServerValue", .Str { value: name })
+            }
+            3 if f.wire() is .LengthDelimited => o.push("increment", pb_decode_value(f.payload(data))?)
+            4 if f.wire() is .LengthDelimited => o.push("maximum", pb_decode_value(f.payload(data))?)
+            5 if f.wire() is .LengthDelimited => o.push("minimum", pb_decode_value(f.payload(data))?)
+            6 if f.wire() is .LengthDelimited => o.push("appendMissingElements", pb_decode_array_value(f.payload(data))?)
+            7 if f.wire() is .LengthDelimited => o.push("removeAllFromArray", pb_decode_array_value(f.payload(data))?)
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a `Write` message into the REST JSON write object.
+pub fn pb_decode_write(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let transforms: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => o.push("update", pb_decode_document(f.payload(data))?)
+            2 if f.wire() is .LengthDelimited => o.push("delete", .Str { value: r.string(data, f)? })
+            6 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let t = std.json.object()
+                let fts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let tr = proto.Reader.new(sub, proto.Options.standard())?
+                while tr.next(sub)? is .Some(tf) {
+                    match tf.number() {
+                        1 if tf.wire() is .LengthDelimited => t.push("document", .Str { value: tr.string(sub, tf)? })
+                        2 if tf.wire() is .LengthDelimited => fts.push(pb_decode_field_transform(tf.payload(sub))?)
+                        _ => {}
+                    }
+                }
+                t.push("fieldTransforms", .List { items: fts })
+                o.push("transform", t.finish())
+            }
+            3 if f.wire() is .LengthDelimited => {
+                let paths: Vec<str> = pb_decode_mask(f.payload(data))?
+                let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..paths.len() { list.push(.Str { value: paths[i].clone() }) }
+                let m = std.json.object()
+                m.push("fieldPaths", .List { items: list })
+                o.push("updateMask", m.finish())
+            }
+            7 if f.wire() is .LengthDelimited => transforms.push(pb_decode_field_transform(f.payload(data))?)
+            4 if f.wire() is .LengthDelimited => o.push("currentDocument", pb_decode_precondition(f.payload(data))?)
+            _ => {}
+        }
+    }
+    if transforms.len() > 0 { o.push("updateTransforms", .List { items: transforms }) }
+    o.finish()
+}
+
+/// Decodes a `FieldReference` message into its field path.
+pub fn pb_decode_field_reference(data: [u8]) -> str fails { proto.Error } {
+    let out: str = ""
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 2 && f.wire() is .LengthDelimited { out = r.string(data, f)? }
+    }
+    out
+}
+
+priv fn field_operator_name(op: i32) -> str {
+    match op {
+        1 => "LESS_THAN"
+        2 => "LESS_THAN_OR_EQUAL"
+        3 => "GREATER_THAN"
+        4 => "GREATER_THAN_OR_EQUAL"
+        5 => "EQUAL"
+        6 => "NOT_EQUAL"
+        7 => "ARRAY_CONTAINS"
+        8 => "IN"
+        9 => "ARRAY_CONTAINS_ANY"
+        10 => "NOT_IN"
+        _ => "OPERATOR_UNSPECIFIED"
+    }
+}
+
+priv fn unary_operator_name(op: i32) -> str {
+    match op {
+        2 => "IS_NAN"
+        3 => "IS_NULL"
+        4 => "IS_NOT_NAN"
+        5 => "IS_NOT_NULL"
+        _ => "OPERATOR_UNSPECIFIED"
+    }
+}
+
+/// Decodes a `Filter` message into the REST JSON filter object.
+pub fn pb_decode_filter(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let cf = std.json.object()
+                let filters: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let cr = proto.Reader.new(sub, proto.Options.standard())?
+                while cr.next(sub)? is .Some(cfld) {
+                    match cfld.number() {
+                        1 if cfld.wire() is .Varint => {
+                            let op: i32 = cr.enum_i32(sub, cfld)?
+                            let name: str = if op == 2 { "OR" } else { "AND" }
+                            cf.push("op", .Str { value: name })
+                        }
+                        2 if cfld.wire() is .LengthDelimited => filters.push(pb_decode_filter(cfld.payload(sub))?)
+                        _ => {}
+                    }
+                }
+                cf.push("filters", .List { items: filters })
+                o.push("compositeFilter", cf.finish())
+            }
+            2 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let ff = std.json.object()
+                let fr = proto.Reader.new(sub, proto.Options.standard())?
+                while fr.next(sub)? is .Some(ffld) {
+                    match ffld.number() {
+                        1 if ffld.wire() is .LengthDelimited => {
+                            let fo = std.json.object()
+                            fo.push("fieldPath", .Str { value: pb_decode_field_reference(ffld.payload(sub))? })
+                            ff.push("field", fo.finish())
+                        }
+                        2 if ffld.wire() is .Varint => {
+                            let op: i32 = fr.enum_i32(sub, ffld)?
+                            ff.push("op", .Str { value: field_operator_name(op) })
+                        }
+                        3 if ffld.wire() is .LengthDelimited => ff.push("value", pb_decode_value(ffld.payload(sub))?)
+                        _ => {}
+                    }
+                }
+                o.push("fieldFilter", ff.finish())
+            }
+            3 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let uf = std.json.object()
+                let ur = proto.Reader.new(sub, proto.Options.standard())?
+                while ur.next(sub)? is .Some(ufld) {
+                    match ufld.number() {
+                        1 if ufld.wire() is .Varint => {
+                            let op: i32 = ur.enum_i32(sub, ufld)?
+                            uf.push("op", .Str { value: unary_operator_name(op) })
+                        }
+                        2 if ufld.wire() is .LengthDelimited => {
+                            let fo = std.json.object()
+                            fo.push("fieldPath", .Str { value: pb_decode_field_reference(ufld.payload(sub))? })
+                            uf.push("field", fo.finish())
+                        }
+                        _ => {}
+                    }
+                }
+                o.push("unaryFilter", uf.finish())
+            }
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a `Cursor` message into the REST JSON cursor object.
+pub fn pb_decode_cursor(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => values.push(pb_decode_value(f.payload(data))?)
+            2 if f.wire() is .Varint => o.push("before", .Bool { value: r.bool(data, f)? })
+            _ => {}
+        }
+    }
+    o.push("values", .List { items: values })
+    o.finish()
+}
+
+/// Decodes a `FindNearest` message into the REST JSON findNearest object.
+pub fn pb_decode_find_nearest(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let fo = std.json.object()
+                fo.push("fieldPath", .Str { value: pb_decode_field_reference(f.payload(data))? })
+                o.push("vectorField", fo.finish())
+            }
+            2 if f.wire() is .LengthDelimited => o.push("queryVector", pb_decode_value(f.payload(data))?)
+            3 if f.wire() is .Varint => {
+                let dm: i32 = r.enum_i32(data, f)?
+                let name: str = if dm == 2 { "COSINE" } else if dm == 3 { "DOT_PRODUCT" } else { "EUCLIDEAN" }
+                o.push("distanceMeasure", .Str { value: name })
+            }
+            4 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let lr = proto.Reader.new(sub, proto.Options.standard())?
+                while lr.next(sub)? is .Some(lf) {
+                    if lf.number() == 1 && lf.wire() is .Varint { o.push("limit", std.json.Value.from_i64(lr.int32(sub, lf)?.to_i64())) }
+                }
+            }
+            5 if f.wire() is .LengthDelimited => o.push("distanceResultField", .Str { value: r.string(data, f)? })
+            6 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let dr = proto.Reader.new(sub, proto.Options.standard())?
+                while dr.next(sub)? is .Some(df) {
+                    if df.number() == 1 && df.wire() is .Fixed64 { o.push("distanceThreshold", std.json.Value.from_f64(dr.double(sub, df)?)) }
+                }
+            }
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a `StructuredQuery` message into the REST JSON query object.
+pub fn pb_decode_structured_query(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let froms: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let orders: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let sel = std.json.object()
+                let fields: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                let sr = proto.Reader.new(sub, proto.Options.standard())?
+                while sr.next(sub)? is .Some(sf) {
+                    if sf.number() == 2 && sf.wire() is .LengthDelimited {
+                        let fo = std.json.object()
+                        fo.push("fieldPath", .Str { value: pb_decode_field_reference(sf.payload(sub))? })
+                        fields.push(fo.finish())
+                    }
+                }
+                sel.push("fields", .List { items: fields })
+                o.push("select", sel.finish())
+            }
+            2 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let cs = std.json.object()
+                let cr = proto.Reader.new(sub, proto.Options.standard())?
+                while cr.next(sub)? is .Some(cf) {
+                    match cf.number() {
+                        2 if cf.wire() is .LengthDelimited => cs.push("collectionId", .Str { value: cr.string(sub, cf)? })
+                        3 if cf.wire() is .Varint => cs.push("allDescendants", .Bool { value: cr.bool(sub, cf)? })
+                        _ => {}
+                    }
+                }
+                froms.push(cs.finish())
+            }
+            3 if f.wire() is .LengthDelimited => o.push("where", pb_decode_filter(f.payload(data))?)
+            4 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let ord = std.json.object()
+                let orr = proto.Reader.new(sub, proto.Options.standard())?
+                while orr.next(sub)? is .Some(of) {
+                    match of.number() {
+                        1 if of.wire() is .LengthDelimited => {
+                            let fo = std.json.object()
+                            fo.push("fieldPath", .Str { value: pb_decode_field_reference(of.payload(sub))? })
+                            ord.push("field", fo.finish())
+                        }
+                        2 if of.wire() is .Varint => {
+                            let d: i32 = orr.enum_i32(sub, of)?
+                            let name: str = if d == 2 { "DESCENDING" } else { "ASCENDING" }
+                            ord.push("direction", .Str { value: name })
+                        }
+                        _ => {}
+                    }
+                }
+                orders.push(ord.finish())
+            }
+            5 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let lr = proto.Reader.new(sub, proto.Options.standard())?
+                while lr.next(sub)? is .Some(lf) {
+                    if lf.number() == 1 && lf.wire() is .Varint { o.push("limit", std.json.Value.from_i64(lr.int32(sub, lf)?.to_i64())) }
+                }
+            }
+            6 if f.wire() is .Varint => o.push("offset", std.json.Value.from_i64(r.int32(data, f)?.to_i64()))
+            7 if f.wire() is .LengthDelimited => o.push("startAt", pb_decode_cursor(f.payload(data))?)
+            8 if f.wire() is .LengthDelimited => o.push("endAt", pb_decode_cursor(f.payload(data))?)
+            9 if f.wire() is .LengthDelimited => o.push("findNearest", pb_decode_find_nearest(f.payload(data))?)
+            _ => {}
+        }
+    }
+    o.push("from", .List { items: froms })
+    if orders.len() > 0 { o.push("orderBy", .List { items: orders }) }
+    o.finish()
+}
+
+/// Decodes a `StructuredAggregationQuery.Aggregation` message.
+pub fn pb_decode_aggregation(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let c = std.json.object()
+                let cr = proto.Reader.new(sub, proto.Options.standard())?
+                while cr.next(sub)? is .Some(cf) {
+                    if cf.number() == 1 && cf.wire() is .LengthDelimited {
+                        let us: [u8] = cf.payload(sub)
+                        let ur = proto.Reader.new(us, proto.Options.standard())?
+                        while ur.next(us)? is .Some(uf) {
+                            if uf.number() == 1 && uf.wire() is .Varint { c.push("upTo", std.json.Value.from_i64(ur.int64(us, uf)?)) }
+                        }
+                    }
+                }
+                o.push("count", c.finish())
+            }
+            2 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let s = std.json.object()
+                let sr = proto.Reader.new(sub, proto.Options.standard())?
+                while sr.next(sub)? is .Some(sf) {
+                    if sf.number() == 1 && sf.wire() is .LengthDelimited {
+                        let fo = std.json.object()
+                        fo.push("fieldPath", .Str { value: pb_decode_field_reference(sf.payload(sub))? })
+                        s.push("field", fo.finish())
+                    }
+                }
+                o.push("sum", s.finish())
+            }
+            3 if f.wire() is .LengthDelimited => {
+                let sub: [u8] = f.payload(data)
+                let a = std.json.object()
+                let ar = proto.Reader.new(sub, proto.Options.standard())?
+                while ar.next(sub)? is .Some(af) {
+                    if af.number() == 1 && af.wire() is .LengthDelimited {
+                        let fo = std.json.object()
+                        fo.push("fieldPath", .Str { value: pb_decode_field_reference(af.payload(sub))? })
+                        a.push("field", fo.finish())
+                    }
+                }
+                o.push("avg", a.finish())
+            }
+            7 if f.wire() is .LengthDelimited => o.push("alias", .Str { value: r.string(data, f)? })
+            _ => {}
+        }
+    }
+    o.finish()
+}
+
+/// Decodes a `StructuredAggregationQuery` message into the REST JSON shape.
+pub fn pb_decode_structured_aggregation_query(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let aggs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 if f.wire() is .LengthDelimited => o.push("structuredQuery", pb_decode_structured_query(f.payload(data))?)
+            3 if f.wire() is .LengthDelimited => aggs.push(pb_decode_aggregation(f.payload(data))?)
+            _ => {}
+        }
+    }
+    o.push("aggregations", .List { items: aggs })
+    o.finish()
+}
+
+// --- REST JSON -> proto ---
+
+/// Writes a `google.protobuf.Timestamp` message field.
+pub fn pb_write_timestamp(mut w: proto.Writer, field: proto.FieldNumber, ts: Timestamp) {
+    let tw = proto.Writer.new()
+    tw.int64(1, ts.seconds)
+    tw.uint32(2, ts.nanos)
+    w.message(field, tw.view_of())
+}
+
+/// Parses an RFC 3339 timestamp string and writes it as a Timestamp field.
+pub fn pb_write_timestamp_str(mut w: proto.Writer, field: proto.FieldNumber, text: str) fails { ApiError } {
+    let ts: Timestamp = parse_timestamp(text)?
+    pb_write_timestamp(mut w, field, ts)
+}
+
+/// Encodes a REST JSON value object as a `google.firestore.v1.Value` message.
+pub fn pb_encode_value(v: std.json.Value, mut w: proto.Writer) fails { ApiError } {
+    let .Object { keys, values } = v else { fail ApiError.InvalidArgument { message: "value must be an object" } }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let inner: std.json.Value = values.get(i).clone()
+        if key == "nullValue" {
+            w.present_enum_i32(11, 0)
+            return
+        }
+        if key == "booleanValue" {
+            let .Bool { value } = inner else { fail ApiError.InvalidArgument { message: "booleanValue must be a boolean" } }
+            w.present_bool(1, value)
+            return
+        }
+        if key == "integerValue" {
+            let text: str = match inner {
+                .Str { value } => value.clone()
+                .Number { value } => value.text.clone()
+                _ => fail ApiError.InvalidArgument { message: "integerValue must be a string or number" }
+            }
+            let n: i64 = try { std.num.parse_i64(text.trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid integerValue" } } }
+            w.present_int64(2, n)
+            return
+        }
+        if key == "doubleValue" {
+            let d: f64 = decode_json_f64(inner) ?? fail ApiError.InvalidArgument { message: "invalid doubleValue" }
+            w.present_double(3, d)
+            return
+        }
+        if key == "timestampValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "timestampValue must be a string" } }
+            let ts: Timestamp = parse_timestamp(value)?
+            pb_write_timestamp(mut w, 10, ts)
+            return
+        }
+        if key == "stringValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "stringValue must be a string" } }
+            w.present_string(17, value)
+            return
+        }
+        if key == "bytesValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "bytesValue must be a base64 string" } }
+            let bytes: Vec<u8> = try { std.enc.base64_decode_vec(value, .Standard)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid bytesValue" } } }
+            w.present_bytes(18, bytes.view_of())
+            return
+        }
+        if key == "referenceValue" {
+            let .Str { value } = inner else { fail ApiError.InvalidArgument { message: "referenceValue must be a string" } }
+            w.present_string(5, value)
+            return
+        }
+        if key == "geoPointValue" {
+            let lat: f64 = decode_number_field(inner, "latitude")?
+            let lon: f64 = decode_number_field(inner, "longitude")?
+            let g = proto.Writer.new()
+            g.double(1, lat)
+            g.double(2, lon)
+            w.message(8, g.view_of())
+            return
+        }
+        if key == "arrayValue" {
+            let aw = proto.Writer.new()
+            match inner.get_view("values") {
+                .Some(.List { items: list }) => {
+                    for j in 0..list.len() {
+                        let vw = proto.Writer.new()
+                        pb_encode_value(list.get(j).clone(), mut vw)?
+                        aw.message(1, vw.view_of())
+                    }
+                }
+                _ => {}
+            }
+            w.message(9, aw.view_of())
+            return
+        }
+        if key == "mapValue" {
+            let mw = proto.Writer.new()
+            match inner.get_view("fields") {
+                .Some(.Object { keys: fk, values: fv }) => {
+                    for j in 0..fk.len() {
+                        let ew = proto.Writer.new()
+                        ew.string(1, fk.get(j).clone())
+                        let vw = proto.Writer.new()
+                        pb_encode_value(fv.get(j).clone(), mut vw)?
+                        ew.message(2, vw.view_of())
+                        mw.message(1, ew.view_of())
+                    }
+                }
+                _ => {}
+            }
+            w.message(6, mw.view_of())
+            return
+        }
+    }
+    fail ApiError.InvalidArgument { message: "value has no recognized type" }
+}
+
+/// Encodes a REST JSON document object as a `Document` message.
+pub fn pb_encode_document(doc: std.json.Value, mut w: proto.Writer) fails { ApiError } {
+    let name: str = (doc.get("name") ?? .Null).as_str() ?? ""
+    if name.len() > 0 { w.string(1, name) }
+    match doc.get_view("fields") {
+        .Some(.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let ew = proto.Writer.new()
+                ew.string(1, keys.get(i).clone())
+                let vw = proto.Writer.new()
+                pb_encode_value(values.get(i).clone(), mut vw)?
+                ew.message(2, vw.view_of())
+                w.message(2, ew.view_of())
+            }
+        }
+        _ => {}
+    }
+    match doc.get_view("createTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 3, value)?,
+        _ => {}
+    }
+    match doc.get_view("updateTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 4, value)?,
+        _ => {}
+    }
+}
+
+/// Encodes a REST JSON document object into `Document` message bytes.
+pub fn pb_encode_document_bytes(doc: std.json.Value) -> Vec<u8> fails { ApiError } {
+    let w = proto.Writer.new()
+    pb_encode_document(doc, mut w)?
+    w.finish()
+}
+
+/// Encodes a REST JSON write result object as a `WriteResult` message.
+pub fn pb_encode_write_result(wr: std.json.Value, mut w: proto.Writer) fails { ApiError } {
+    match wr.get_view("updateTime") {
+        .Some(.Str { value }) => pb_write_timestamp_str(mut w, 1, value)?,
+        _ => {}
+    }
+    match wr.get_view("transformResults") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let vw = proto.Writer.new()
+                pb_encode_value(items.get(i).clone(), mut vw)?
+                w.message(2, vw.view_of())
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Encodes a REST JSON error status object as a `google.rpc.Status` message.
+pub fn pb_encode_status(status: std.json.Value, mut w: proto.Writer) {
+    let code: i64 = (status.get("code") ?? .Null).as_i64() ?? 0
+    let message: str = (status.get("message") ?? .Null).as_str() ?? ""
+    w.int32(1, code.to_i32())
+    if message.len() > 0 { w.string(2, message) }
+}
+
+/// Encodes a REST JSON `DocumentMask` object as a `DocumentMask` message.
+pub fn pb_encode_mask(mask: std.json.Value, mut w: proto.Writer) {
+    match mask.get_view("fieldPaths") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let p: str = (items.get(i).clone()).as_str() ?? ""
+                if p.len() > 0 { w.string(1, p) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Encodes a REST JSON cursor object as a `Cursor` message.
+pub fn pb_encode_cursor(cursor: std.json.Value, mut w: proto.Writer) fails { ApiError } {
+    match cursor.get_view("values") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                let vw = proto.Writer.new()
+                pb_encode_value(items.get(i).clone(), mut vw)?
+                w.message(1, vw.view_of())
+            }
+        }
+        _ => {}
+    }
+    let before: bool = (cursor.get("before") ?? .Null).as_bool() ?? false
+    if before { w.bool(2, true) }
+}

@@ -919,7 +919,7 @@ priv fn trim_change_log(mut s: Store) {
     }
 }
 
-priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64) -> Vec<Value> fails { CommitError } {
+priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64) -> (bool, Vec<Value>) fails { CommitError } {
     let next_fields: Map<str, Value> = match s.current_doc(path) {
         .Some(doc) => doc.fields
         .None => Map.new<str, Value>()
@@ -931,8 +931,7 @@ priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mas
             .None => delete_nested_value(mut next_fields, segments, 0)
         }
     }
-    let (_, results) = apply_set(mut s, path, next_fields, transforms, rev, false)?
-    results
+    apply_set(mut s, path, next_fields, transforms, rev, true)?
 }
 
 priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
@@ -994,8 +993,8 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
                 outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Patch { key, fields, update_mask, transforms, .. } => {
-                let results: Vec<Value> = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
-                changed += 1
+                let (did_change, results) = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
+                if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
                     .Some(d) => .Some(d.update_time)
