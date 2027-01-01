@@ -60,11 +60,12 @@ library. This page lists what is covered and what is not yet implemented.
   (validate, append WAL, apply), recovery with torn-tail truncation,
   compaction, flush and close.
 
-### REST server front
+### Server fronts (REST and gRPC)
 
 - `fireblood-emulator` serves Firestore REST `v1` over HTTP/1.1 with CORS
   headers, `OPTIONS` preflight, `Expect: 100-continue` and chunked request
-  bodies.
+  bodies, and Firestore v1 gRPC over HTTP/2 on the same port (detected by the
+  HTTP/2 client connection preface).
 - Document endpoints: get, list, create (generated ID when `documentId` is
   omitted), `PATCH` update (with `updateMask.fieldPaths`) or replace, delete,
   with `mask.fieldPaths`, `currentDocument.exists` / `currentDocument.updateTime`
@@ -95,14 +96,26 @@ library. This page lists what is covered and what is not yet implemented.
   Precondition failures map to `404 NOT_FOUND` (`exists: true` on a missing
   document), `409 ALREADY_EXISTS` (`exists: false` on an existing document)
   and `400 FAILED_PRECONDITION` (`updateTime` mismatch).
-- The server is single-threaded, one request per connection, with a 10 second
-  request read deadline (`408`) and a 64 MiB body limit (`413`).
+- The server is single-threaded, one request per HTTP/1.1 connection, with a
+  10 second request read deadline (`408`) and a 64 MiB body limit (`413`).
+- gRPC front: unary Firestore v1 methods `GetDocument`, `ListDocuments`,
+  `CreateDocument`, `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`,
+  `BeginTransaction`, `Commit`, `Rollback`, `RunQuery`,
+  `RunAggregationQuery`, `PartitionQuery`, `ListCollectionIds` and
+  `BatchWrite`, translated to the REST handlers and back. `RunQuery` and
+  `RunAggregationQuery` stream their response messages. `grpc-timeout` is
+  honoured, compressed request messages return `UNIMPLEMENTED`, and unknown
+  methods return `UNIMPLEMENTED`. Verified against `@google-cloud/firestore`
+  9.4.1: the 20,000-document benchmark workload produces the same ingest,
+  store and 26 query-shape digests as the in-memory library and the official
+  emulator.
 
 ## Not yet implemented
 
-- gRPC and WebChannel protocol fronts.
-- Real-time listeners and watch streams (`documents:listen` and
-  `documents:write` return `501 UNIMPLEMENTED`).
+- WebChannel protocol front.
+- Real-time listeners and watch streams (gRPC `Listen` and `Write` streams
+  return `UNIMPLEMENTED`; REST `documents:listen` and `documents:write` return
+  `501 UNIMPLEMENTED`).
 - Security rules evaluation and authentication enforcement.
 - Composite indexes and index merging.
 - Multi-database and multi-tenant stores (one project/database per process).

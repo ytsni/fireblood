@@ -108,15 +108,19 @@ truncates the WAL. Values are encoded as tagged JSON objects so every value
 kind (including NaN/Infinity doubles, bytes, timestamps, vectors and maps)
 round-trips exactly.
 
-## REST server
+## Server fronts
 
-`fireblood-emulator` (`emulator/`) is a single-threaded HTTP/1.1 server over
-`std.sys.Net` that translates Firestore REST `v1` requests into library calls:
+`fireblood-emulator` (`emulator/`) is a single-threaded server over
+`std.sys.Net` that translates Firestore REST `v1` and gRPC requests into
+library calls:
 
 - `http.blood` parses request heads, `Content-Length` and chunked bodies,
   decodes URL/query parameters and renders responses with CORS headers and
   `Connection: close`. `http_recv` switches the socket to non-blocking and
   polls with a 10 second deadline (`HttpError.Timeout` becomes `408`).
+  `http_read_preface` reads the first bytes of a connection and reports
+  whether they are the HTTP/2 client preface; the bytes stay in the buffer so
+  the HTTP/1.1 parser can consume them otherwise.
 - `codec.blood` converts between Firestore REST JSON values/documents/field
   masks and the library's `Value`/`Document` types, formats and parses RFC 3339
   timestamps, and builds the Google API error envelope.
@@ -125,16 +129,32 @@ round-trips exactly.
   and partition requests.
 - `commit_json.blood` decodes REST `Write` objects (update/set/delete/
   transform/verify, preconditions, field transforms).
+- `proto_codec.blood` converts between Firestore v1 protobuf messages and the
+  REST JSON shapes: values, documents, field masks, preconditions, writes,
+  field transforms, structured queries, aggregations, cursors, write results
+  and status.
+- `grpc_server.blood` runs the gRPC front directly over `http.H2Conn`: it
+  feeds the pre-read preface and socket bytes into `receive_stream`, parses
+  the 5-byte gRPC message framing, dispatches unary Firestore v1 methods
+  through the REST handlers, and writes replies with `send_grpc_ok` or
+  headers/data/trailers. Errors use Trailers-Only responses. `grpc-timeout`
+  sets a per-call deadline; compressed messages and unknown methods return
+  `UNIMPLEMENTED`.
 - `server.blood` holds `EmulatorState` (store, project, database, optional
-  disk directory, transaction table), routes requests, and implements the
-  document, commit, transaction, query, aggregation, partition, batch and
-  emulator-clear handlers. `state_commit` validates writes, appends the WAL
-  when disk-backed, then commits in memory and returns per-write outcomes
-  (`updateTime`, `transformResults`) from `Store.commit_with_outcomes`.
-  Document listing at a snapshot uses `Store.collection_paths_at`; clearing a
-  disk store writes a `clear.marker` first so an interrupted clear is finished
-  on the next `DiskStore.open`.
-- `main.blood` parses CLI flags and runs the accept loop.
+  disk directory, transaction table, pending WAL lines and clear flag), routes
+  requests, and implements the document, commit, transaction, query,
+  aggregation, partition, batch and emulator-clear handlers. Request handling
+  is pure: `state_commit` validates writes, queues the WAL line and commits in
+  memory, returning per-write outcomes (`updateTime`, `transformResults`) from
+  `Store.commit_with_outcomes`; `handle_clear` resets the store and marks a
+  pending clear. `flush_pending_disk` writes the queued WAL lines or clear
+  marker after each request, and a flush failure turns a `200` into
+  `503 persistence unavailable`. Document listing at a snapshot uses
+  `Store.collection_paths_at`; clearing a disk store writes a `clear.marker`
+  first so an interrupted clear is finished on the next `DiskStore.open`.
+- `main.blood` parses CLI flags, boxes the emulator state once with
+  `std.hot.try_box_new_shared`, and runs the accept loop; each connection
+  handler borrows the shared state through `std.hot.try_with_box_mut`.
 
 Transactions are stored in a map keyed by a base64 token (`tx-N`); the
 transaction is removed from the map around `execute`/`get`/`commit` calls and

@@ -7,8 +7,8 @@ Fireblood is an in-memory library with optional disk persistence (atomic
 snapshot plus write-ahead log), MVCC snapshots, server-side field transforms,
 transactions with read-set conflict detection, vector nearest-neighbor search,
 aggregations, query planning and incremental queries. It also ships a
-Firestore-compatible REST server (`fireblood-emulator`) with the emulator
-control endpoint used to clear data between tests.
+Firestore-compatible REST and gRPC server (`fireblood-emulator`) with the
+emulator control endpoint used to clear data between tests.
 
 Fireblood is not affiliated with or endorsed by Google; Firestore is a
 trademark of Google LLC.
@@ -26,11 +26,13 @@ trademark of Google LLC.
 | `src/disk.blood` | `DiskStore`: atomic snapshot plus append-only WAL, `open`, `commit`, `set`, `delete`, `flush`, `compact`, `close`, `file_bytes`, tagged JSON value/write codecs, WAL replay with torn-tail recovery |
 | `bench/workload.blood` | splitmix64 workload generator, FNV-1a digests, `value_key` document lines, timing (`median`/`p99`/`min`), JSON report |
 | `bench/main.blood` | CLI (`--docs`, `--queries`, `--store memory`, `--impl`) and the 26 query shapes |
-| `emulator/http.blood` | HTTP/1.1 request parsing, chunked bodies, URL/query decoding, response rendering with CORS |
+| `emulator/http.blood` | HTTP/1.1 request parsing, chunked bodies, URL/query decoding, response rendering with CORS, HTTP/2 preface detection |
 | `emulator/codec.blood` | Firestore REST JSON codecs: values, documents, field masks, RFC 3339 timestamps, API error envelope |
 | `emulator/query_json.blood` | `StructuredQuery`, filters, cursors, projections, `findNearest`, aggregations and partitions |
 | `emulator/commit_json.blood` | REST `Write` decoding: update/set/delete/transform/verify, preconditions, field transforms |
-| `emulator/server.blood` | routing, document/commit/transaction/query handlers, emulator clear endpoint |
+| `emulator/proto_codec.blood` | Firestore v1 protobuf codecs: values, documents, masks, preconditions, writes, transforms, queries, aggregations, cursors, write results and status |
+| `emulator/grpc_server.blood` | HTTP/2 gRPC loop over `http.H2Conn`, Firestore v1 method dispatch, proto-to-REST translation |
+| `emulator/server.blood` | routing, document/commit/transaction/query handlers, emulator clear endpoint, deferred disk flush |
 | `emulator/main.blood` | `fireblood-emulator` CLI (`--host`, `--port`, `--project`, `--database`, `--data`) |
 | `tests/*_tests.blood` | value ordering/digest, store/MVCC/index/GC, query semantics, transforms, transactions, disk persistence/codecs, randomized differential tests (indexed engine vs brute-force scan, MVCC history) |
 | `emulator/tests/*_tests.blood` | HTTP plumbing, REST codecs, query/aggregation/vector endpoints, server routing/transactions/disk state |
@@ -43,9 +45,11 @@ ordering, cursors, offset/limit, projection, count, vector nearest-neighbor,
 aggregations, partitioning, planning, incremental queries), server-side
 transforms, transactions, disk persistence (snapshot + WAL + recovery +
 compaction), change feeds with reset signalling, a Firestore-compatible REST
-server front with emulator control endpoints, and a benchmark harness.
+and gRPC server front with emulator control endpoints, and a benchmark
+harness.
 
-Not yet implemented: gRPC and WebChannel fronts, real-time listeners, security
+Not yet implemented: WebChannel front, real-time listeners (gRPC `Listen` and
+`Write` streams, REST `documents:listen` and `documents:write`), security
 rules, composite indexes, multi-database support, import/export formats, and
 the Emulator Hub / Auth / Storage emulators. See `docs/COMPATIBILITY.md` for
 the full matrix.
@@ -62,8 +66,8 @@ blood build --release fireblood.main -o fireblood-bench
 
 ## Run as an emulator
 
-`fireblood-emulator` serves the Firestore REST API (`v1`) and the emulator
-control endpoint over HTTP/1.1:
+`fireblood-emulator` serves the Firestore REST API (`v1`), the Firestore v1
+gRPC API and the emulator control endpoint on one port:
 
 ```sh
 blood build --release fireblood_emulator.main -o fireblood-emulator
@@ -96,6 +100,16 @@ The server accepts one project/database per process and exposes:
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:batchWrite` | per-write status batch |
 | `DELETE` | `/emulator/v1/projects/{p}/databases/{d}/documents` | clear all documents (and reset disk state) |
 
+Connections that open with the HTTP/2 client preface are served as gRPC on
+the same port, so `@google-cloud/firestore` and `cloud_firestore` can connect
+with `FIRESTORE_EMULATOR_HOST=127.0.0.1:8080`. The gRPC front implements the
+unary Firestore v1 methods: `GetDocument`, `ListDocuments`, `CreateDocument`,
+`UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`, `BeginTransaction`,
+`Commit`, `Rollback`, `RunQuery`, `RunAggregationQuery`, `PartitionQuery`,
+`ListCollectionIds` and `BatchWrite`. Requests are translated to the REST
+handlers and back, so both fronts share the same store, transactions and
+preconditions.
+
 Example:
 
 ```sh
@@ -110,17 +124,19 @@ curl -X POST 'http://127.0.0.1:8080/v1/projects/demo-project/databases/(default)
 curl -X DELETE 'http://127.0.0.1:8080/emulator/v1/projects/demo-project/databases/(default)/documents'
 ```
 
-Limitations: REST only (no gRPC or WebChannel), no real-time listeners
-(`documents:listen` and `documents:write` return `501 UNIMPLEMENTED`), no
-security rules or authentication enforcement (any `Authorization` header is
-accepted), one project/database per process, no Emulator Hub or import/export,
-and one request per connection (`Connection: close`). The server is
+Limitations: no WebChannel front, no real-time listeners (gRPC `Listen` and
+`Write` streams return `UNIMPLEMENTED`; REST `documents:listen` and
+`documents:write` return `501 UNIMPLEMENTED`), no security rules or
+authentication enforcement (any `Authorization` header is accepted), one
+project/database per process, no Emulator Hub or import/export, and one
+request per HTTP/1.1 connection (`Connection: close`). The server is
 single-threaded, reads a request with a 10 second deadline (`408` on timeout)
-and rejects bodies over 64 MiB (`413`). Document timestamps are revision-based
-(`seconds = revision`, `nanos = 0`). A missing document with
-`currentDocument.exists: true` returns `404 NOT_FOUND`; an existing document
-with `exists: false` returns `409 ALREADY_EXISTS`; an `updateTime` mismatch
-returns `400 FAILED_PRECONDITION`.
+and rejects bodies over 64 MiB (`413`). gRPC requests must be uncompressed
+(`grpc-encoding` is ignored; compressed messages return `UNIMPLEMENTED`).
+Document timestamps are revision-based (`seconds = revision`, `nanos = 0`). A
+missing document with `currentDocument.exists: true` returns `404 NOT_FOUND`;
+an existing document with `exists: false` returns `409 ALREADY_EXISTS`; an
+`updateTime` mismatch returns `400 FAILED_PRECONDITION`.
 
 ## Benchmark
 
