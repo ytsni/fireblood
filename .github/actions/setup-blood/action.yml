@@ -4,7 +4,7 @@ inputs:
   version:
     description: Blood toolchain version
     required: false
-    default: "0.0.29"
+    default: "0.0.30"
   cache:
     description: Cache the installed toolchain
     required: false
