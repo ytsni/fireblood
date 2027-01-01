@@ -908,8 +908,8 @@ pub fn webchannel_handle_request(mut server: ServerState, req: HttpRequest) -> O
 pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(ch) = server.channels.lookup(sid.clone()) else { return (Vec.new<str>(), false) }
     if ch.closed || ch.back_channel_id != back_id { return (Vec.new<str>(), false) }
-    // A failed channel only delivers its queued error and then closes.
-    if ch.failed && ch.pending.len() == 0 { return (Vec.new<str>(), false) }
+    // Drain the terminal error or final Write response before closing.
+    if (ch.failed || ch.write_done) && ch.pending.len() == 0 { return (Vec.new<str>(), false) }
     if !ch.failed && ch.kind == "Listen" && ch.listen_targets.len() > 0 {
         let (project, db) = webchannel_split_database(ch.database)
         if project.len() > 0 {
@@ -919,7 +919,7 @@ pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) 
         }
     }
     let now: u64 = std.perf.now_ns()
-    if !ch.failed && now.saturating_sub(ch.last_noop) > 10_000_000_000 {
+    if !ch.failed && !ch.write_done && now.saturating_sub(ch.last_noop) > 10_000_000_000 {
         let _ = server.channels.modify(sid.clone(), { mut c => { c.last_noop = now } })
         webchannel_queue_to(mut server, sid, "\"noop\"")
     }
@@ -958,6 +958,12 @@ priv fn webchannel_requeue(state: view std.sync.Shared<std.sync.Mutex<ServerStat
 /// dropped, the session is removed so the client restarts the stream.
 pub fn webchannel_attach_back_channel(mut server: ServerState, sid: str, aid: Option<u64>) -> (u64, Vec<str>) {
     webchannel_sweep_abandoned(mut server, std.perf.now_ns())
+    // An acknowledgment beyond the last issued message is impossible.
+    if aid is .Some(a) {
+        if server.channels.lookup(sid.clone()) is .Some(c) {
+            if a > c.last_msg_id { return (0, Vec.new<str>()) }
+        }
+    }
     let lost: bool = match server.channels.lookup(sid.clone()) {
         .Some(c) => if c.closed { true } else { match aid {
             .Some(a) => a < c.history_base,
@@ -1233,7 +1239,15 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
     let target_id: u32 = 0
     match target_json.get_view("targetId") {
         .Some(tv) => {
-            let n: i64 = tv.as_i64() ?? 0
+            let n: i64 = tv.as_i64() ?? -1
+            if n < 0 || n > 2147483647 {
+                let deadline: u64 = std.perf.now_ns() + 10_000_000_000
+                let err_resp: HttpResponse = http_error(400, "target ID must be a positive int32 or zero")
+                err_resp.headers.insert("Access-Control-Allow-Origin", origin.clone())
+                err_resp.headers.insert("Access-Control-Allow-Credentials", "true")
+                let _ = try { http_send_all(fd, http_render(err_resp, false), deadline)?; true } catch { e => { let _ = e; false } }
+                return
+            }
             if n > 0 { target_id = n.to_u32() }
         }
         .None => {}

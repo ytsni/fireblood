@@ -2257,6 +2257,12 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
                             _ => { unknown = true }
                         }
                     }
+                    // Identical concrete branch results are definite even
+                    // when the condition is unknown.
+                    match (t_res, e_res) {
+                        (.Ok(tv), .Ok(ev)) => { if rval_strict_equal(tv, ev) { return tv } }
+                        _ => {}
+                    }
                     if unknown { fail .MissingResource }
                     if failed { fail .Failed }
                     RVal.Bool(false)

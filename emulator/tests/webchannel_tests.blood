@@ -461,3 +461,30 @@ test "webchannel listen dedupes document targets and treats zero target IDs as a
         assert st2 == 400
     }
 }
+
+test "webchannel closes a write stream after an empty request and rejects impossible AIDs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let wpath: str = "/google.firestore.v1.Firestore/Write/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let open_json: str = "{\"database\":\"projects/demo-project/databases/(default)\"}"
+        let (st, body) = wc_call(mut server, "POST", wpath, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${open_json}")
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames.len() == 2
+        // An AID beyond the last issued message is rejected without dropping
+        // the session.
+        let (seq, replay) = webchannel_attach_back_channel(mut server, sid.clone(), .Some(99))
+        assert seq == 0 && replay.len() == 0
+        assert server.channels.lookup(sid.clone()) is .Some(_)
+        // An empty post-handshake request closes the stream after its response.
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        let (st2, _) = wc_call(mut server, "POST", wpath, fwd_query, "count=1&ofs=1&req0___data__={\"streamToken\":\"MA==\"}")
+        assert st2 == 200
+        let (frames2, alive2) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert alive2 && frames2.len() == 1
+        let (frames3, alive3) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert !alive3 && frames3.len() == 0
+    }
+}

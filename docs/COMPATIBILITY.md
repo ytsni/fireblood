@@ -215,15 +215,18 @@ library. This page lists what is covered and what is not yet implemented.
   IDs once used, explicit zero treated as automatic, IDs must be positive
   int32), elides duplicate document targets and includes `readTime` on
   document deletions and removals. A failed channel delivers its queued error
-  and then stops polling and heartbeats. Verified with the browser build of
+  and then stops polling and heartbeats; an empty post-handshake Write request
+  closes the stream after its response, and an `AID` beyond the last issued
+  message is rejected. Verified with the browser build of
   `firebase` 13.5.1 (`setDoc`, `getDocs` including a 4,200-document initial
   snapshot, `onSnapshot` on documents and queries, concurrent listeners).
 - REST `documents:write` accepts `{streamId, writes, streamToken}` and returns
   a `WriteResponse` JSON object (`streamId`, `streamToken`, `writeResults`,
   `commitTime`); REST `documents:listen` streams newline-delimited
   `ListenResponse` JSON objects over chunked transfer encoding; malformed
-  requests and targets without a query or document list are rejected with
-  400 before a stream opens. Both are Fireblood extensions (the official
+  requests, targets without exactly one query or document list, and target
+  IDs outside positive int32 (zero means automatic) are rejected with 400
+  before a stream opens. Both are Fireblood extensions (the official
   emulator returns 404 for them).
 
 ### Composite indexes

@@ -2147,7 +2147,9 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
         }
         let read_time: Option<str> = match read_time {
             .Some(t) => .Some(t),
-            .None => {
+            // partitionQuery does not accept newTransaction, so only the
+            // actions that execute against it may authorize against it.
+            .None => if act == "partitionQuery" { .None } else {
                 let ro: std.json.Value = (json.get("newTransaction") ?? .Null).get("readOnly") ?? .Null
                 match ro.get_view("readTime") {
                     .Some(.Str { value }) => .Some(value.clone()),

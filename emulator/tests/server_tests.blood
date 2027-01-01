@@ -1581,3 +1581,36 @@ service cloud.firestore {
         assert st6 == 200
     }
 }
+
+test "emulator empty list probes keep definite ternary branch results" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // Both branches are true, so the negation is definitely false.
+        let deny_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if !(resource.data.public ? true : true);
+    }
+  }
+}
+"#
+        state.rules = rules_parse(deny_rules)?
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st == 403
+        // Identical string branches make the comparison definitely true.
+        let allow_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if (resource.data.public ? 'a' : 'a') == 'a';
+    }
+  }
+}
+"#
+        state.rules = rules_parse(allow_rules)?
+        let (st2, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st2 == 200
+    }
+}
