@@ -23,6 +23,10 @@ documents), 26 query shapes, `value_key` result digests and a JSON report.
   move with host load; the ratios compare runs taken back to back. The
   emulator runs were taken while the host load average was 38-58, which
   inflates its absolute numbers.
+- The emulator's wall time is the whole `firebase emulators:exec` invocation
+  (emulator startup, the Node harness, and shutdown); the harness alone took
+  169 s. Its peak RSS is the emulator JVM's resident size sampled every 200 ms
+  with `proc_pid_rusage` during the run.
 - Raw reports are in `bench/results/` (`fb20000_*.json` for fireblood,
   `rm20000_*.json` for Firenook memory, `rd20000_*.json` for Firenook disk,
   `fe20000_*.json` for the Firestore emulator).
@@ -64,8 +68,8 @@ documents), 26 query shapes, `value_key` result digests and a JSON report.
 | --- | ---: | ---: | ---: | ---: |
 | ingest (28,000 docs) | 74.6 ms | 313.3 ms | 3402.4 ms | 1804.4 ms |
 | ingest docs/s | 375,152 | 89,368 | 8,229 | 15,518 |
-| peak RSS | 94 MB | 118 MB | 175 MB | n/a (separate JVM) |
-| wall time (whole process) | 0.23-0.28 s | 5.1-6.5 s | 3.8-4.7 s | n/a |
+| peak RSS | 94 MB | 118 MB | 175 MB | 1,245 MB (JVM) |
+| wall time (whole process) | 0.23-0.28 s | 5.1-6.5 s | 3.8-4.7 s | 174 s (169 s harness) |
 
 ## Parity
 

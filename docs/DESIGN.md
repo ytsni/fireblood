@@ -1,7 +1,8 @@
 # Design
 
 Fireblood is a Firestore-compatible document store core written in Blood. It
-is a library (`package fireblood`) plus a benchmark CLI (`fireblood-bench`).
+is a library (`package fireblood`), a benchmark CLI (`fireblood-bench`) and a
+REST server (`fireblood-emulator`).
 
 ## Value model
 
@@ -107,6 +108,41 @@ truncates the WAL. Values are encoded as tagged JSON objects so every value
 kind (including NaN/Infinity doubles, bytes, timestamps, vectors and maps)
 round-trips exactly.
 
+## REST server
+
+`fireblood-emulator` (`emulator/`) is a single-threaded HTTP/1.1 server over
+`std.sys.Net` that translates Firestore REST `v1` requests into library calls:
+
+- `http.blood` parses request heads, `Content-Length` and chunked bodies,
+  decodes URL/query parameters and renders responses with CORS headers and
+  `Connection: close`. `http_recv` switches the socket to non-blocking and
+  polls with a 10 second deadline (`HttpError.Timeout` becomes `408`).
+- `codec.blood` converts between Firestore REST JSON values/documents/field
+  masks and the library's `Value`/`Document` types, formats and parses RFC 3339
+  timestamps, and builds the Google API error envelope.
+- `query_json.blood` decodes `StructuredQuery` (filters, ordering, cursors,
+  offset/limit, projection, collection groups, `findNearest`), aggregations
+  and partition requests.
+- `commit_json.blood` decodes REST `Write` objects (update/set/delete/
+  transform/verify, preconditions, field transforms).
+- `server.blood` holds `EmulatorState` (store, project, database, optional
+  disk directory, transaction table), routes requests, and implements the
+  document, commit, transaction, query, aggregation, partition, batch and
+  emulator-clear handlers. `state_commit` validates writes, appends the WAL
+  when disk-backed, then commits in memory and returns per-write outcomes
+  (`updateTime`, `transformResults`) from `Store.commit_with_outcomes`.
+  Document listing at a snapshot uses `Store.collection_paths_at`; clearing a
+  disk store writes a `clear.marker` first so an interrupted clear is finished
+  on the next `DiskStore.open`.
+- `main.blood` parses CLI flags and runs the accept loop.
+
+Transactions are stored in a map keyed by a base64 token (`tx-N`); the
+transaction is removed from the map around `execute`/`get`/`commit` calls and
+reinserted on success. Document timestamps are revision-based
+(`Timestamp { seconds: revision, nanos: 0 }`), so `readTime` and `updateTime`
+reflect the store revision. The emulator clear endpoint replaces the store
+(and resets the disk snapshot/WAL via `disk_clear`).
+
 ## Testing
 
 `tests/` covers value ordering and digests, store/MVCC/index/GC, query
@@ -114,3 +150,5 @@ semantics (including vector, aggregation, partition, plan and incremental
 queries), transforms, transactions, disk persistence and codecs, and
 randomized differential tests that compare the indexed engine against a
 brute-force scan/sort/slice implementation and MVCC history against a model.
+`emulator/tests/` covers HTTP plumbing, REST codecs, query/aggregation/vector
+endpoints, and server routing, transactions, batch operations and disk state.

@@ -60,15 +60,53 @@ library. This page lists what is covered and what is not yet implemented.
   (validate, append WAL, apply), recovery with torn-tail truncation,
   compaction, flush and close.
 
+### REST server front
+
+- `fireblood-emulator` serves Firestore REST `v1` over HTTP/1.1 with CORS
+  headers, `OPTIONS` preflight, `Expect: 100-continue` and chunked request
+  bodies.
+- Document endpoints: get, list, create (generated ID when `documentId` is
+  omitted), `PATCH` update (with `updateMask.fieldPaths`) or replace, delete,
+  with `mask.fieldPaths`, `currentDocument.exists` / `currentDocument.updateTime`
+  preconditions, and `transaction` / `readTime` read selectors. List and
+  `listCollectionIds` paginate with opaque `pageToken`s.
+- Database endpoints: `documents:commit`, `documents:batchGet`,
+  `documents:beginTransaction`, `documents:rollback`, `documents:runQuery`
+  (filters, ordering, cursors, offset/limit, projection, collection groups,
+  `findNearest`), `documents:runAggregationQuery` (count with `upTo`, sum,
+  average), `documents:partitionQuery`, `documents:listCollectionIds` and
+  `documents:batchWrite`. Reads accept `transaction`, `newTransaction` or
+  `readTime`; `newTransaction` defaults to read-only and returns its token in
+  the first response item. `batchWrite` rejects duplicate targets and reports
+  per-write `{code, message}` statuses.
+- Write results report per-write `updateTime` (omitted for deletes and
+  verifies, previous time for no-op sets) and `transformResults` (null for
+  array transforms).
+- Vectors use the Firestore map wire format
+  (`{"__type__":"__vector__","value":[...]}`); timestamps are formatted with
+  0, 3, 6 or 9 fractional digits and parsed with calendar and offset
+  validation.
+- Emulator control: `DELETE /emulator/v1/projects/{p}/databases/{d}/documents`
+  clears the store (and resets the disk snapshot/WAL when `--data` is set,
+  using a marker file so an interrupted clear finishes on reopen); `GET`
+  returns `{}`.
+- `--data DIR` persists commits through the snapshot + WAL `DiskStore`.
+- Errors use the Google API envelope `{"error":{"code","message","status"}}`.
+  Precondition failures map to `404 NOT_FOUND` (`exists: true` on a missing
+  document), `409 ALREADY_EXISTS` (`exists: false` on an existing document)
+  and `400 FAILED_PRECONDITION` (`updateTime` mismatch).
+- The server is single-threaded, one request per connection, with a 10 second
+  request read deadline (`408`) and a 64 MiB body limit (`413`).
+
 ## Not yet implemented
 
-- gRPC, REST and WebChannel protocol fronts.
-- Emulator control endpoints and the Emulator Hub.
-- Real-time listeners and watch streams.
-- Security rules evaluation.
+- gRPC and WebChannel protocol fronts.
+- Real-time listeners and watch streams (`documents:listen` and
+  `documents:write` return `501 UNIMPLEMENTED`).
+- Security rules evaluation and authentication enforcement.
 - Composite indexes and index merging.
-- Multi-database and multi-tenant stores.
-- Official import/export formats.
+- Multi-database and multi-tenant stores (one project/database per process).
+- Official import/export formats and the Emulator Hub.
 - Authentication, storage and other emulator services.
 - Persistence of MVCC history across compaction (a snapshot stores current
   documents; history is rebuilt only from WAL replay).

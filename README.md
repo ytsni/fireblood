@@ -6,7 +6,9 @@ written in Blood.
 Fireblood is an in-memory library with optional disk persistence (atomic
 snapshot plus write-ahead log), MVCC snapshots, server-side field transforms,
 transactions with read-set conflict detection, vector nearest-neighbor search,
-aggregations, query planning and incremental queries.
+aggregations, query planning and incremental queries. It also ships a
+Firestore-compatible REST server (`fireblood-emulator`) with the emulator
+control endpoint used to clear data between tests.
 
 Fireblood is not affiliated with or endorsed by Google; Firestore is a
 trademark of Google LLC.
@@ -24,7 +26,14 @@ trademark of Google LLC.
 | `src/disk.blood` | `DiskStore`: atomic snapshot plus append-only WAL, `open`, `commit`, `set`, `delete`, `flush`, `compact`, `close`, `file_bytes`, tagged JSON value/write codecs, WAL replay with torn-tail recovery |
 | `bench/workload.blood` | splitmix64 workload generator, FNV-1a digests, `value_key` document lines, timing (`median`/`p99`/`min`), JSON report |
 | `bench/main.blood` | CLI (`--docs`, `--queries`, `--store memory`, `--impl`) and the 26 query shapes |
+| `emulator/http.blood` | HTTP/1.1 request parsing, chunked bodies, URL/query decoding, response rendering with CORS |
+| `emulator/codec.blood` | Firestore REST JSON codecs: values, documents, field masks, RFC 3339 timestamps, API error envelope |
+| `emulator/query_json.blood` | `StructuredQuery`, filters, cursors, projections, `findNearest`, aggregations and partitions |
+| `emulator/commit_json.blood` | REST `Write` decoding: update/set/delete/transform/verify, preconditions, field transforms |
+| `emulator/server.blood` | routing, document/commit/transaction/query handlers, emulator clear endpoint |
+| `emulator/main.blood` | `fireblood-emulator` CLI (`--host`, `--port`, `--project`, `--database`, `--data`) |
 | `tests/*_tests.blood` | value ordering/digest, store/MVCC/index/GC, query semantics, transforms, transactions, disk persistence/codecs, randomized differential tests (indexed engine vs brute-force scan, MVCC history) |
+| `emulator/tests/*_tests.blood` | HTTP plumbing, REST codecs, query/aggregation/vector endpoints, server routing/transactions/disk state |
 | `docs/` | workload spec, benchmark results, design notes, compatibility matrix |
 
 ## Status
@@ -33,11 +42,13 @@ Implemented: in-memory MVCC store, ordered field index, query engine (filters,
 ordering, cursors, offset/limit, projection, count, vector nearest-neighbor,
 aggregations, partitioning, planning, incremental queries), server-side
 transforms, transactions, disk persistence (snapshot + WAL + recovery +
-compaction), change feeds with reset signalling, and a benchmark harness.
+compaction), change feeds with reset signalling, a Firestore-compatible REST
+server front with emulator control endpoints, and a benchmark harness.
 
-Not yet implemented: gRPC/REST/WebChannel fronts, real-time listeners, security
-rules, composite indexes, multi-database support, and import/export formats.
-See `docs/COMPATIBILITY.md` for the full matrix.
+Not yet implemented: gRPC and WebChannel fronts, real-time listeners, security
+rules, composite indexes, multi-database support, import/export formats, and
+the Emulator Hub / Auth / Storage emulators. See `docs/COMPATIBILITY.md` for
+the full matrix.
 
 ## Running
 
@@ -48,6 +59,68 @@ blood lint .
 blood build --release fireblood.main -o fireblood-bench
 ./fireblood-bench --docs 20000 --queries 25
 ```
+
+## Run as an emulator
+
+`fireblood-emulator` serves the Firestore REST API (`v1`) and the emulator
+control endpoint over HTTP/1.1:
+
+```sh
+blood build --release fireblood_emulator.main -o fireblood-emulator
+./fireblood-emulator --port 8080 --project demo-project
+```
+
+Flags: `--host HOST` (default `127.0.0.1`), `--port PORT` (default `8080`),
+`--project ID` (default `demo-project`), `--database ID` (default `(default)`),
+`--data DIR` (persist to a snapshot + WAL directory; omit for in-memory), and
+`--help`.
+
+The server accepts one project/database per process and exposes:
+
+| method | path | purpose |
+| --- | --- | --- |
+| `GET` | `/` or `/health` | status JSON |
+| `GET` | `/v1/projects/{p}/databases/{d}/documents/{collection}` | list documents (`pageSize`, `pageToken`, `mask.fieldPaths`, `transaction`, `readTime`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents/{collection}?documentId={id}` | create a document (generates an ID when `documentId` is omitted) |
+| `GET` | `/v1/projects/{p}/databases/{d}/documents/{path}` | get a document (`mask.fieldPaths`, `transaction`, `readTime`) |
+| `PATCH` | `/v1/projects/{p}/databases/{d}/documents/{path}` | update (`updateMask.fieldPaths`) or replace |
+| `DELETE` | `/v1/projects/{p}/databases/{d}/documents/{path}` | delete a document |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:commit` | commit writes, transforms and preconditions |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:batchGet` | batch get (`transaction`, `newTransaction`, `readTime`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:beginTransaction` | begin a read-write or read-only transaction |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:rollback` | roll back a transaction |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:runQuery` | structured query (filters, order, cursors, projection, `findNearest`; `transaction`, `newTransaction`, `readTime`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:runAggregationQuery` | count, sum and average (`transaction`, `newTransaction`, `readTime`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:partitionQuery` | partition cursors (`pageSize`, `pageToken`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:listCollectionIds` | direct collection ids (`pageSize`, `pageToken`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:batchWrite` | per-write status batch |
+| `DELETE` | `/emulator/v1/projects/{p}/databases/{d}/documents` | clear all documents (and reset disk state) |
+
+Example:
+
+```sh
+curl -X POST 'http://127.0.0.1:8080/v1/projects/demo-project/databases/(default)/documents/users?documentId=alice' \
+  -H 'Content-Type: application/json' \
+  -d '{"fields":{"name":{"stringValue":"Alice"},"age":{"integerValue":"30"}}}'
+
+curl -X POST 'http://127.0.0.1:8080/v1/projects/demo-project/databases/(default)/documents:runQuery' \
+  -H 'Content-Type: application/json' \
+  -d '{"structuredQuery":{"from":[{"collectionId":"users"}],"where":{"fieldFilter":{"field":{"fieldPath":"age"},"op":"GREATER_THAN_OR_EQUAL","value":{"integerValue":"18"}}}}}'
+
+curl -X DELETE 'http://127.0.0.1:8080/emulator/v1/projects/demo-project/databases/(default)/documents'
+```
+
+Limitations: REST only (no gRPC or WebChannel), no real-time listeners
+(`documents:listen` and `documents:write` return `501 UNIMPLEMENTED`), no
+security rules or authentication enforcement (any `Authorization` header is
+accepted), one project/database per process, no Emulator Hub or import/export,
+and one request per connection (`Connection: close`). The server is
+single-threaded, reads a request with a 10 second deadline (`408` on timeout)
+and rejects bodies over 64 MiB (`413`). Document timestamps are revision-based
+(`seconds = revision`, `nanos = 0`). A missing document with
+`currentDocument.exists: true` returns `404 NOT_FOUND`; an existing document
+with `exists: false` returns `409 ALREADY_EXISTS`; an `updateTime` mismatch
+returns `400 FAILED_PRECONDITION`.
 
 ## Benchmark
 
@@ -62,8 +135,8 @@ At 20,000 documents (median of 3 process runs, Apple Silicon macOS):
 | --- | ---: | ---: | ---: | ---: |
 | ingest (28,000 docs) | 74.6 ms | 313.3 ms | 3402.4 ms | 1804.4 ms |
 | ingest docs/s | 375,152 | 89,368 | 8,229 | 15,518 |
-| peak RSS | 94 MB | 118 MB | 175 MB | n/a (separate JVM) |
-| wall time (whole process) | 0.23-0.28 s | 5.1-6.5 s | 3.8-4.7 s | n/a |
+| peak RSS | 94 MB | 118 MB | 175 MB | 1,245 MB (JVM) |
+| wall time (whole process) | 0.23-0.28 s | 5.1-6.5 s | 3.8-4.7 s | 174 s (169 s harness) |
 
 All four runs agree on every digest and count: ingest digest
 `10d8a512e155bee5`, store digest `1e3bf028ee3795e2`, and all 26 shape digests
