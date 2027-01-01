@@ -919,11 +919,10 @@ priv fn trim_change_log(mut s: Store) {
     }
 }
 
-priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64) -> (bool, Vec<Value>) fails { CommitError } {
-    let next_fields: Map<str, Value> = match s.current_doc(path) {
-        .Some(doc) => doc.fields
-        .None => Map.new<str, Value>()
-    }
+/// The fields a patch produces from `current`: masked fields are replaced or
+/// deleted, unmasked fields are left alone.
+priv fn patch_result_fields(move current: Map<str, Value>, fields: Map<str, Value>, update_mask: Vec<Vec<str>>) -> Map<str, Value> {
+    let next_fields: Map<str, Value> = current
     for i in 0..update_mask.len() {
         let segments: Vec<str> = update_mask[i].clone()
         match nested_value(fields, segments) {
@@ -931,7 +930,15 @@ priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mas
             .None => delete_nested_value(mut next_fields, segments, 0)
         }
     }
-    apply_set(mut s, path, next_fields, transforms, rev, true)?
+    next_fields
+}
+
+priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64, noop_check: bool) -> (bool, Vec<Value>) fails { CommitError } {
+    let next_fields: Map<str, Value> = match s.current_doc(path) {
+        .Some(doc) => patch_result_fields(doc.fields, fields, update_mask)
+        .None => patch_result_fields(Map.new<str, Value>(), fields, update_mask)
+    }
+    apply_set(mut s, path, next_fields, transforms, rev, noop_check)?
 }
 
 priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
@@ -971,7 +978,18 @@ pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult fails
 /// `transform_results` holds one value per transform in write order; array
 /// transforms report null.
 pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
-    s.validate_writes(writes)?
+    commit_inner(mut s, writes, true)?
+}
+
+/// Replays a write set recorded by an older WAL format, where a no-op patch
+/// or set still advanced the document's update time.
+pub fn Store.commit_legacy(mut s: Store, move writes: Vec<Write>) -> CommitResult fails { CommitError } {
+    let (result, _outcomes) = commit_inner(mut s, writes, false)?
+    result
+}
+
+priv fn commit_inner(mut s: Store, move writes: Vec<Write>, noop_check: bool) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
+    validate_writes_inner(s, writes, noop_check)?
     let new_rev: u64 = s.revision + 1
     let changed: u64 = 0
     let outcomes: Vec<WriteOutcome> = Vec.new<WriteOutcome>()
@@ -983,7 +1001,7 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
                 outcomes.push(WriteOutcome { update_time: .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 }), transform_results: Vec.new<Value>() })
             }
             .Set { key, fields, transforms, .. } => {
-                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, true)?
+                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, noop_check)?
                 if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
@@ -993,7 +1011,7 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
                 outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Patch { key, fields, update_mask, transforms, .. } => {
-                let (did_change, results) = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
+                let (did_change, results) = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev, noop_check)?
                 if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
@@ -1022,6 +1040,10 @@ pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (Com
 
 /// Validates a write set against the store without mutating it.
 pub fn Store.validate_writes(s: Store, writes: Vec<Write>) -> () fails { CommitError } {
+    validate_writes_inner(s, writes, true)?
+}
+
+priv fn validate_writes_inner(s: Store, writes: Vec<Write>, noop_check: bool) -> () fails { CommitError } {
     if s.revision == 18446744073709551615 { fail CommitError.RevisionExhausted }
     let new_rev: u64 = s.revision + 1
     let commit_time: Timestamp = Timestamp { seconds: new_rev.to_i64(), nanos: 0 }
@@ -1041,7 +1063,7 @@ pub fn Store.validate_writes(s: Store, writes: Vec<Write>) -> () fails { CommitE
                 check_precondition(state is .Some(_), state, key.path, precondition)?
                 validate_transforms(transforms, key.path)?
                 // A no-op set leaves the stored update time in place.
-                let unchanged: bool = if transforms.len() > 0 {
+                let unchanged: bool = if !noop_check || transforms.len() > 0 {
                     false
                 } else {
                     match pending.lookup(key.path) {
@@ -1062,11 +1084,31 @@ pub fn Store.validate_writes(s: Store, writes: Vec<Write>) -> () fails { CommitE
                 }
                 if !unchanged { pending.insert(key.path.clone(), .Some(commit_time)) }
             }
-            .Patch { key, precondition, transforms, .. } => {
+            .Patch { key, fields, update_mask, precondition, transforms } => {
                 let state: Option<Timestamp> = pending_state(s, pending, key.path)
                 check_precondition(state is .Some(_), state, key.path, precondition)?
                 validate_transforms(transforms, key.path)?
-                pending.insert(key.path.clone(), .Some(commit_time))
+                // A no-op patch leaves the stored update time in place too.
+                let unchanged: bool = if !noop_check || transforms.len() > 0 {
+                    false
+                } else {
+                    match pending.lookup(key.path) {
+                        .Some(.None) => false,
+                        .Some(.Some(ts)) => {
+                            if ts == commit_time { false } else {
+                                match s.get_view_at(s.revision, key.path) {
+                                    .Some(doc) => maps_identical(doc.fields, patch_result_fields(doc.fields.clone(), fields, update_mask))
+                                    .None => false
+                                }
+                            }
+                        }
+                        .None => match s.get_view_at(s.revision, key.path) {
+                            .Some(doc) => maps_identical(doc.fields, patch_result_fields(doc.fields.clone(), fields, update_mask))
+                            .None => false
+                        }
+                    }
+                }
+                if !unchanged { pending.insert(key.path.clone(), .Some(commit_time)) }
             }
             .Delete { key, precondition } => {
                 let state: Option<Timestamp> = pending_state(s, pending, key.path)
@@ -1289,6 +1331,7 @@ priv fn children_from_paths(paths: Vec<str>, parent: Option<str>, collection_id:
         .None => 2
     }
     let out: Vec<ChildEntry> = Vec.new<ChildEntry>()
+    let index: Map<str, u64> = Map.new<str, u64>()
     for i in 0..paths.len() {
         let path: str = paths[i]
         if path.len() <= base.len() || !path.starts_with(base) { continue }
@@ -1306,15 +1349,15 @@ priv fn children_from_paths(paths: Vec<str>, parent: Option<str>, collection_id:
         let full: str = base.clone()
         full.push(child)
         let present: bool = parts.len() == depth
-        let found: bool = for j in 0..out.len() {
-            if out[j].path == full {
-                if present && !out[j].present { out[j].present = true }
-                break true
+        match index.lookup(full) {
+            .Some(at) => {
+                if present && !out[at].present { out[at].present = true }
             }
-        } else {
-            false
+            .None => {
+                index.insert(full.clone(), out.len())
+                out.push(ChildEntry { path: full, present })
+            }
         }
-        if !found { out.push(ChildEntry { path: full, present }) }
     }
     out.sort_by { a, b => compare_document_paths(a.path, b.path) }
     out

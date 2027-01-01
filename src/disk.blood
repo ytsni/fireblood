@@ -447,8 +447,13 @@ pub fn decode_write(v: std.json.Value) -> Write fails { DiskError } {
 }
 
 /// Encodes a WAL record for one commit.
+/// The current WAL record format. Records without a version field were written
+/// before no-op patches and sets preserved the stored update time.
+pub const WAL_VERSION: u64 = 2
+
 pub fn encode_wal_record(revision: u64, writes: Vec<Write>) -> str {
     let o = std.json.object()
+    o.push("v", json_str(json_utext(WAL_VERSION)))
     o.push("revision", json_str(json_utext(revision)))
     let list = std.buf.new<std.json.Value>()
     for i in 0..writes.len() { list.push(encode_write(writes[i])) }
@@ -456,14 +461,24 @@ pub fn encode_wal_record(revision: u64, writes: Vec<Write>) -> str {
     std.json.encode(json_obj(move o))
 }
 
-/// Decodes a WAL record into its revision and writes.
-pub fn decode_wal_record(text: str) -> (u64, Vec<Write>) fails { DiskError } {
+/// Decodes a WAL record into its revision, writes and format version.
+pub fn decode_wal_record_versioned(text: str) -> (u64, Vec<Write>, u64) fails { DiskError } {
     let raw: Vec<u8> = str_bytes(text)
     let v: std.json.Value = try { std.json.decode_value_bytes(raw.view_of(), 256)? } catch { std.json.Bad { .. } => fail DiskError.Corrupt { message: "bad wal json" } }
+    let version: u64 = match v.get_view("v") {
+        .Some(fv) => parse_u64_text(as_str(fv.clone())?)?,
+        .None => 1
+    }
     let revision: u64 = parse_u64_text(as_str(field_value(v, "revision")?)?)? 
     let items: buf<std.json.Value> = as_list(field_value(v, "writes")?)? 
     let writes: Vec<Write> = Vec.with_capacity<Write>(items.len())
     for i in 0..items.len() { writes.push(decode_write(items[i])?) }
+    (revision, writes, version)
+}
+
+/// Decodes a WAL record into its revision and writes.
+pub fn decode_wal_record(text: str) -> (u64, Vec<Write>) fails { DiskError } {
+    let (revision, writes, _version) = decode_wal_record_versioned(text)?
     (revision, writes)
 }
 
@@ -550,17 +565,25 @@ pub fn replay_wal(mut store: Store, text: str) -> WalReplay {
     for i in 0..lines.len() {
         let line: str = lines[i]
         if line.len() == 0 { continue }
-        let decoded: Option<(u64, Vec<Write>)> = try { .Some(decode_wal_record(line)?) } catch { DiskError.Corrupt { .. } => .None, DiskError.Io { .. } => .None }
+        let decoded: Option<(u64, Vec<Write>, u64)> = try { .Some(decode_wal_record_versioned(line)?) } catch { DiskError.Corrupt { .. } => .None, DiskError.Io { .. } => .None }
         if decoded is .None {
             truncated = true
             break
         }
-        let .Some((revision, writes)) = decoded else { break }
+        let .Some((revision, writes, version)) = decoded else { break }
         if revision != store.revision + 1 {
             truncated = true
             break
         }
-        let committed: bool = try { let _ = store.commit(writes)?; true } catch { CommitError.AlreadyExists { .. } => false, CommitError.ExistencePrecondition { .. } => false, CommitError.UpdateTimePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
+        let committed: bool = try {
+            if version >= WAL_VERSION {
+                let _ = store.commit(writes)?;
+                true
+            } else {
+                let _ = store.commit_legacy(writes)?;
+                true
+            }
+        } catch { CommitError.AlreadyExists { .. } => false, CommitError.ExistencePrecondition { .. } => false, CommitError.UpdateTimePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
         if !committed {
             truncated = true
             break
