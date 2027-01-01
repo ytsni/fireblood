@@ -63,7 +63,7 @@ priv fn persist_storage_state(state: EmulatorState) needs { std.sys.Fs } {
 }
 
 /// Creates an emulator state, opening the disk store when `disk_dir` is set.
-pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>) -> EmulatorState needs { std.sys.Fs } fails { DiskError } {
+pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>) -> EmulatorState needs { std.sys.Fs, std.sys.Clock } fails { DiskError } {
     let database: str = "${project}/${database_id}"
     let store: Store = Store.new(database)
     let auth: AuthState = auth_state_new(project)
@@ -109,7 +109,7 @@ pub struct ServerState {
 }
 
 /// Creates server state with the default tenant.
-pub fn server_state_new(project: str, database_id: str, disk_dir: Option<str>) -> ServerState needs { std.sys.Fs } fails { DiskError } {
+pub fn server_state_new(project: str, database_id: str, disk_dir: Option<str>) -> ServerState needs { std.sys.Fs, std.sys.Clock } fails { DiskError } {
     let tenant: EmulatorState = emulator_state_new(project, database_id, disk_dir)?
     let tenants: Map<str, EmulatorState> = Map.new<str, EmulatorState>()
     tenants.insert("${project}/${database_id}", tenant)
@@ -142,7 +142,7 @@ priv fn ensure_dir_tree(dir: str) needs { std.sys.Fs } {
 
 /// Loads the tenant for `project/database` and lends it the project's auth,
 /// storage and rules state. Pair with [[server_leave_tenant]].
-pub fn server_enter_tenant(mut server: ServerState, project: str, database: str) -> EmulatorState needs { std.sys.Fs } fails { ApiError } {
+pub fn server_enter_tenant(mut server: ServerState, project: str, database: str) -> EmulatorState needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let key: str = "${project}/${database}"
     let tenant_opt: Option<EmulatorState> = server.tenants.remove(key)
     let tenant: EmulatorState = match tenant_opt {
@@ -281,17 +281,18 @@ priv fn tx_put(mut state: EmulatorState, id: str, move tx: Transaction) {
 }
 
 /// Validates and commits a write set, appending the WAL first when disk-backed.
-pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Fs } fails { CommitError } {
+pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Fs, std.sys.Clock } fails { CommitError } {
     match s.disk_dir {
         .Some(dir) => {
             if s.wal_broken { fail CommitError.PersistenceUnavailable { message: "write-ahead log needs reconciliation after a failed append" } }
             if disk_clear_pending(dir) {
                 s.store = try { disk_clear(dir, s.store.database)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
             }
-            s.store.validate_writes(writes)?
+            let commit_time: Timestamp = s.store.next_commit_time()
+            s.store.validate_writes_at(writes, commit_time)?
             let new_rev: u64 = s.store.revision + 1
-            try { wal_append(dir, new_rev, writes)? } catch { e => { s.wal_broken = true; fail CommitError.PersistenceUnavailable { message: disk_message(e) } } }
-            s.store.commit_with_outcomes(writes)?
+            try { wal_append(dir, new_rev, commit_time, writes)? } catch { e => { s.wal_broken = true; fail CommitError.PersistenceUnavailable { message: disk_message(e) } } }
+            s.store.commit_with_outcomes_at(writes, commit_time)?
         }
         .None => s.store.commit_with_outcomes(writes)?
     }
@@ -483,13 +484,19 @@ priv fn decode_query_precondition(params: Map<str, Vec<str>>) -> Precondition fa
     .None
 }
 
-priv fn snapshot_for_read_time(state: EmulatorState, rt: str) -> Snapshot fails { ApiError } {
+priv fn read_time_is_future(state: EmulatorState, ts: Timestamp) -> bool needs { std.sys.Clock } {
+    let last: Timestamp = state.store.commit_time(state.store.revision)
+    if ts <= last { return false }
+    ts > rules_now()
+}
+
+priv fn snapshot_for_read_time(state: EmulatorState, rt: str) -> Snapshot needs { std.sys.Clock } fails { ApiError } {
     let ts: Timestamp = parse_timestamp(rt)?
-    if ts.seconds > state.store.revision.to_i64() { fail ApiError.InvalidArgument { message: "readTime cannot be in the future" } }
+    if read_time_is_future(state, ts) { fail ApiError.InvalidArgument { message: "readTime cannot be in the future" } }
     try { state.store.snapshot_at_time(ts)? } catch { e => fail snapshot_error_api(e) }
 }
 
-priv fn resolve_snapshot(mut state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot fails { ApiError } {
+priv fn resolve_snapshot(mut state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot needs { std.sys.Clock } fails { ApiError } {
     match tx_id {
         .Some(id) => {
             tx_evict_expired(mut state)
@@ -518,7 +525,7 @@ priv fn selector_count(tx_id: Option<str>, new_tx: Option<std.json.Value>, read_
     n
 }
 
-priv fn begin_tx_from_options(mut state: EmulatorState, options: std.json.Value, default_read_only: bool) -> (Transaction, str) fails { ApiError } {
+priv fn begin_tx_from_options(mut state: EmulatorState, options: std.json.Value, default_read_only: bool) -> (Transaction, str) needs { std.sys.Clock } fails { ApiError } {
     let has_read_only: bool = options.get_view("readOnly") is .Some(_)
     let has_read_write: bool = options.get_view("readWrite") is .Some(_)
     if has_read_only && has_read_write { fail ApiError.InvalidArgument { message: "transaction options cannot set both readOnly and readWrite" } }
@@ -536,7 +543,7 @@ priv fn begin_tx_from_options(mut state: EmulatorState, options: std.json.Value,
         match read_time {
             .Some(rt) => {
                 let ts: Timestamp = parse_timestamp(rt)?
-                if ts.seconds > state.store.revision.to_i64() { fail ApiError.InvalidArgument { message: "readTime cannot be in the future" } }
+                if read_time_is_future(state, ts) { fail ApiError.InvalidArgument { message: "readTime cannot be in the future" } }
                 try { state.store.begin_read_only_at(ts)? } catch { e => fail snapshot_error_api(e) }
             }
             .None => state.store.begin_transaction(true)
@@ -551,8 +558,8 @@ priv fn begin_tx_from_options(mut state: EmulatorState, options: std.json.Value,
     (tx, token)
 }
 
-priv fn read_time_text(snap: Snapshot) -> str {
-    format_timestamp(Timestamp { seconds: snap.revision.to_i64(), nanos: 0 })
+priv fn read_time_text(store: Store, snap: Snapshot) -> str {
+    format_timestamp(store.commit_time(snap.revision))
 }
 
 priv fn encode_page_token(text: str) -> str {
@@ -592,7 +599,7 @@ priv fn execute_query_in_tx(mut state: EmulatorState, id: str, query: Query) -> 
 
 // --- document handlers ---
 
-priv fn handle_get_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn handle_get_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let tx_id: Option<str> = http_query_first(params, "transaction")
     let read_time: Option<str> = http_query_first(params, "readTime")
     if tx_id is .Some(_) && read_time is .Some(_) { fail ApiError.InvalidArgument { message: "cannot set both transaction and readTime" } }
@@ -813,7 +820,7 @@ priv fn list_row_from_token(token: ListToken, orders: Vec<ListOrder>) -> ListRow
     ListRow { path: token.path.clone(), doc }
 }
 
-priv fn handle_list_documents(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn handle_list_documents(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let tx_id: Option<str> = http_query_first(params, "transaction")
     let read_time: Option<str> = http_query_first(params, "readTime")
     if tx_id is .Some(_) && read_time is .Some(_) { fail ApiError.InvalidArgument { message: "cannot set both transaction and readTime" } }
@@ -1033,7 +1040,7 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let doc_id: str = match http_query_first(params, "documentId") {
         .Some(v) => {
             if !valid_document_id(v) { fail ApiError.InvalidArgument { message: "invalid documentId: ${v}" } }
@@ -1054,7 +1061,7 @@ priv fn handle_create_document(mut state: EmulatorState, collection: str, params
 }
 
 /// Applies an UpdateDocument request with an explicit update mask (which may be empty).
-pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>, pre: Precondition, mask: Option<Vec<Vec<str>>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>, pre: Precondition, mask: Option<Vec<Vec<str>>>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let fields: Map<str, Value> = decode_document_fields(json)?
     let writes: Vec<Write> = match mask_paths {
@@ -1067,14 +1074,14 @@ pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u
     http_json(200, encode_document(state.store.database, path, doc, mask).encode())
 }
 
-priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let mask_paths: Option<Vec<Vec<str>>> = decode_update_mask(params)?
     let pre: Precondition = decode_query_precondition(params)?
     let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
     update_document_explicit(mut state, path, body, mask_paths, pre, mask)?
 }
 
-priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let pre: Precondition = decode_query_precondition(params)?
     let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: pre }]
     let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
@@ -1083,7 +1090,7 @@ priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<
 
 // --- database-level handlers ---
 
-priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
     let tx_id: Option<str> = optional_str(json, "transaction")?
@@ -1099,7 +1106,7 @@ priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse n
     }
     if pending.len() == 0 { return http_json(200, "{}") }
     let (result, outcomes) = try { state_commit(mut state, pending)? } catch { e => fail commit_error_api(e) }
-    let commit_time: Timestamp = Timestamp { seconds: result.revision.to_i64(), nanos: 0 }
+    let commit_time: Timestamp = state.store.commit_time(result.revision)
     let results: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..outcomes.len() {
         let wr = std.json.object()
@@ -1120,7 +1127,7 @@ priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse n
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_write_stream(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_write_stream(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let stream_id: str = optional_str(json, "streamId")? ?? ""
     let writes_val: std.json.Value = json.get("writes") ?? .Null
@@ -1155,7 +1162,7 @@ priv fn handle_write_stream(mut state: EmulatorState, body: Vec<u8>) -> HttpResp
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let names: Vec<str> = Vec.new<str>()
     match json.get_view("documents") {
@@ -1194,7 +1201,7 @@ priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpRespons
         .Some(token) => .Some(token.clone())
         .None => tx_id
     }
-    let rt: str = read_time_text(snap)
+    let rt: str = read_time_text(state.store, snap)
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     match new_token {
         .Some(token) => {
@@ -1230,7 +1237,7 @@ priv fn handle_batch_get(mut state: EmulatorState, body: Vec<u8>) -> HttpRespons
     http_json(200, std.json.Value.List { items: out }.encode())
 }
 
-priv fn handle_begin_transaction(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_begin_transaction(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let options: std.json.Value = json.get("options") ?? .Null
     let (tx, token) = begin_tx_from_options(mut state, options, false)?
@@ -1251,7 +1258,7 @@ priv fn handle_rollback(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse
     http_json(200, "{}")
 }
 
-priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let started: u64 = std.perf.now_ns()
     let json: std.json.Value = parse_body(body)?
     let sq: std.json.Value = json.get("structuredQuery") ?? .Null
@@ -1310,7 +1317,7 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
             .None => try { execute(state.store, snap, query)? } catch { e => fail query_error_api(e) }
         }
     }
-    let rt: str = read_time_text(snap)
+    let rt: str = read_time_text(state.store, snap)
     let elapsed: u64 = std.perf.now_ns() - started
     let explain_metrics: Option<std.json.Value> = match explain_analyze {
         .Some(analyze) => .Some(explain_metrics_json(analyze, docs.len(), docs.len(), elapsed)),
@@ -1362,7 +1369,7 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
     http_json(200, std.json.Value.List { items: out }.encode())
 }
 
-priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let started: u64 = std.perf.now_ns()
     let json: std.json.Value = parse_body(body)?
     let saq: std.json.Value = json.get("structuredAggregationQuery") ?? .Null
@@ -1439,7 +1446,7 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
     }
     let item = std.json.object()
     item.push("result", res.finish())
-    item.push("readTime", .Str { value: read_time_text(snap) })
+    item.push("readTime", .Str { value: read_time_text(state.store, snap) })
     item.push("done", .Bool { value: true })
     if explain_full { item.push("explainMetrics", explain_metrics ?? .Null) }
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1455,7 +1462,7 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
     http_json(200, std.json.Value.List { items }.encode())
 }
 
-priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let sq: std.json.Value = json.get("structuredQuery") ?? .Null
     let query: Query = decode_structured_query(parent, sq)?
@@ -1517,7 +1524,7 @@ priv fn handle_partition_query(mut state: EmulatorState, parent: str, body: Vec<
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let parent_opt: Option<str> = if parent.len() == 0 { .None } else { .Some(parent.clone()) }
     let read_time: Option<str> = optional_str(json, "readTime")?
@@ -1584,7 +1591,7 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>, headers: Map
         // authorized against its own resulting state and denied writes get a
         // per-write PERMISSION_DENIED status.
         let denied: bool = if !rules_is_empty(state.rules) && !rules_is_admin(headers) {
-            let commit_time: Timestamp = Timestamp { seconds: (state.store.revision + 1).to_i64(), nanos: 0 }
+            let commit_time: Timestamp = state.store.next_commit_time()
             let path: str = write_target(writes[i].clone())
             let cur: Option<Map<str, Value>> = rules_doc_fields(state, path.clone())
             let after: Option<Map<str, Value>> = rules_write_after(cur, writes[i].clone(), commit_time, path.clone())
@@ -1634,17 +1641,18 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>, headers: Map
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     // A clear counts as a new revision: listeners skip polling while the
     // revision is unchanged, so reusing the old one would hide the clear, and
     // resetting it would make revisions and read times go backwards.
     let keep_revision: u64 = state.store.revision + 1
+    let clear_time: Timestamp = state.store.next_commit_time()
     match state.disk_dir {
         .Some(dir) => {
             let cleared: std.Result<Store, DiskError> = try { .Ok(disk_clear(dir, state.store.database)?) } catch { e => .Err(e) }
             match cleared {
                 .Ok(fresh) => {
-                    fresh.revision = keep_revision
+                    fresh.set_revision(keep_revision, clear_time)
                     let rewritten: std.Result<(), DiskError> = try { .Ok(disk_rewrite_snapshot(dir, fresh)?) } catch { e => .Err(e) }
                     match rewritten {
                         .Ok(_) => {}
@@ -1667,7 +1675,7 @@ priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.F
                         // finish; keep memory in step and stop accepting writes
                         // until a clear succeeds so revisions stay monotonic.
                         state.store = Store.new(state.store.database)
-                        state.store.revision = keep_revision
+                        state.store.set_revision(keep_revision, clear_time)
                         state.wal_broken = true
                         state.transactions = Map.new<str, Transaction>()
                         state.tx_touched = Map.new<str, u64>()
@@ -1678,7 +1686,7 @@ priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.F
         }
         .None => {
             state.store = Store.new(state.store.database)
-            state.store.revision = keep_revision
+            state.store.set_revision(keep_revision, clear_time)
             state.wal_broken = false
         }
     }
@@ -1867,7 +1875,7 @@ priv fn rules_doc_fields(state: EmulatorState, path: str) -> Option<Map<str, Val
     rules_doc_fields_at(state, state.store.snapshot(), path)
 }
 
-priv fn rules_snapshot_for(state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot {
+priv fn rules_snapshot_for(state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot needs { std.sys.Clock } {
     match tx_id {
         .Some(id) => match state.transactions.get_view(id) {
             .Some(tx) => tx.snapshot
@@ -1966,7 +1974,7 @@ priv fn rules_write_decision(state: EmulatorState, headers: Map<str, str>, w: Wr
 }
 
 priv fn rules_writes_decision(state: EmulatorState, headers: Map<str, str>, writes: Vec<Write>) -> RulesDecision needs { std.sys.Clock } {
-    let commit_time: Timestamp = Timestamp { seconds: (state.store.revision + 1).to_i64(), nanos: 0 }
+    let commit_time: Timestamp = state.store.next_commit_time()
     let pending: Map<str, Option<Map<str, Value>>> = Map.new<str, Option<Map<str, Value>>>()
     let befores: Vec<Option<Map<str, Value>>> = Vec.new<Option<Map<str, Value>>>()
     let afters: Vec<Option<Map<str, Value>>> = Vec.new<Option<Map<str, Value>>>()

@@ -206,10 +206,12 @@ priv fn webchannel_resume_token(revision: u64) -> str {
     std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)
 }
 
-/// A listen read time that is never the SDK's sentinel epoch timestamp and
-/// sorts after revision `revision` but before the next document version.
-pub fn webchannel_read_time(revision: u64) -> Timestamp {
-    Timestamp { seconds: revision.to_i64(), nanos: 1000 }
+/// A listen read time for `revision` that is never the SDK's sentinel epoch
+/// timestamp.
+pub fn webchannel_read_time(store: Store, revision: u64) -> Timestamp {
+    let t: Timestamp = store.commit_time(revision)
+    if t.seconds == 0 && t.nanos == 0 { return Timestamp { seconds: 0, nanos: 1 } }
+    t
 }
 
 /// Maps a REST error response to its google.rpc.Code number.
@@ -259,7 +261,7 @@ priv fn webchannel_remove_payload(target_id: u32, cause: Option<std.json.Value>)
 priv fn webchannel_listen_snapshot(mut tenant: EmulatorState, database: str, target: std.json.Value, auth: str, revision: u64) -> (Vec<str>, Vec<std.json.Value>, u64, Option<(i64, str)>) needs { std.sys.Fs, std.sys.Clock } {
     let paths: Vec<str> = Vec.new<str>()
     let docs: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
+    let read_time: str = format_timestamp(tenant.store.commit_time(revision))
     match target.get_view("query") {
         .Some(q) => {
             let sq: std.json.Value = (q.get("structuredQuery") ?? .Null).clone()
@@ -577,7 +579,7 @@ priv fn webchannel_listen_request(mut tenant: EmulatorState, mut server: ServerS
         resp.push("documentChange", dc.finish())
         webchannel_queue_to(mut server, sid, resp.finish().encode())
     }
-    let read_time: str = format_timestamp(webchannel_read_time(revision))
+    let read_time: str = format_timestamp(webchannel_read_time(tenant.store, revision))
     let cur_resp = std.json.object()
     let cur_tc = std.json.object()
     cur_tc.push("targetChangeType", .Str { value: "CURRENT" })
@@ -661,10 +663,10 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
                 // is reported as documentDelete even when rules read resource.data,
                 // pinned to the poll revision so the classification matches the
                 // snapshot the document left.
-                let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
+                let read_time: str = format_timestamp(tenant.store.commit_time(revision))
                 let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "readTime=${read_time}", body: "", auth: "Bearer owner" })
                 let resp = std.json.object()
-                let obs_time: str = format_timestamp(webchannel_read_time(revision))
+                let obs_time: str = format_timestamp(webchannel_read_time(tenant.store, revision))
                 if st == 404 {
                     let dd = std.json.object()
                     dd.push("document", .Str { value: path.clone() })
@@ -695,7 +697,7 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
         let resp = std.json.object()
         let tc = std.json.object()
         tc.push("resumeToken", .Str { value: webchannel_resume_token(revision) })
-        tc.push("readTime", .Str { value: format_timestamp(webchannel_read_time(revision)) })
+        tc.push("readTime", .Str { value: format_timestamp(webchannel_read_time(tenant.store, revision)) })
         resp.push("targetChange", tc.finish())
         webchannel_queue_to(mut server, sid, resp.finish().encode())
     }
@@ -1285,7 +1287,7 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                             resp.push("documentChange", dc.finish())
                             initial.push(resp.finish().encode())
                         }
-                        let read_time: str = format_timestamp(webchannel_read_time(revision))
+                        let read_time: str = format_timestamp(webchannel_read_time(tenant.store, revision))
                         let cur_resp = std.json.object()
                         let cur_tc = std.json.object()
                         cur_tc.push("targetChangeType", .Str { value: "CURRENT" })
@@ -1394,10 +1396,10 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                     let still: bool = new_index.lookup(path.clone()) is .Some(_)
                     if !still {
                         changed = true
-                        let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
+                        let read_time: str = format_timestamp(tenant.store.commit_time(revision))
                         let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "readTime=${read_time}", body: "", auth: "Bearer owner" })
                         let resp = std.json.object()
-                        let obs_time: str = format_timestamp(webchannel_read_time(revision))
+                        let obs_time: str = format_timestamp(webchannel_read_time(tenant.store, revision))
                         if st == 404 {
                             let dd = std.json.object()
                             dd.push("document", .Str { value: path.clone() })
@@ -1422,7 +1424,7 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                     let resp = std.json.object()
                     let tc = std.json.object()
                     tc.push("resumeToken", .Str { value: webchannel_resume_token(revision) })
-                    tc.push("readTime", .Str { value: format_timestamp(webchannel_read_time(revision)) })
+                    tc.push("readTime", .Str { value: format_timestamp(webchannel_read_time(tenant.store, revision)) })
                     resp.push("targetChange", tc.finish())
                     lines.push("${resp.finish().encode()}\n")
                 }

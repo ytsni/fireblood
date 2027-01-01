@@ -531,7 +531,7 @@ test "emulator colon collections, readTime listing, aliases and query completion
         assert ids.len() == 1 && ((ids.at(0) ?? .Null).as_str() ?? "") == "team:users"
         let (st4, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
         assert st4 == 200
-        let (st5, earlier) = emu_call(mut state, "POST", "${root}/documents:listCollectionIds", "{\"readTime\":\"1970-01-01T00:00:01Z\"}")
+        let (st5, earlier) = emu_call(mut state, "POST", "${root}/documents:listCollectionIds", "{\"readTime\":\"1970-01-01T00:00:00.000000001Z\"}")
         assert st5 == 200
         let earlier_ids: std.json.Value = earlier.get("collectionIds") ?? .Null
         assert earlier_ids.len() == 1 && ((earlier_ids.at(0) ?? .Null).as_str() ?? "") == "team:users"

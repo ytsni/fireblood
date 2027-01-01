@@ -272,4 +272,3 @@ library. This page lists what is covered and what is not yet implemented.
 - Official emulator LevelDB export format (Fireblood exports are JSON) and
   Emulator Hub registration (the Hub is CLI-side; the export endpoint and
   `--seed_from_export` are implemented).
-- Document timestamps are revision-based (`seconds = revision`, `nanos = 0`).

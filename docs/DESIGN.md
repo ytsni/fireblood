@@ -219,10 +219,11 @@ streams:
 
 Transactions are stored in a map keyed by a base64 token (`tx-N`); the
 transaction is removed from the map around `execute`/`get`/`commit` calls and
-reinserted on success. Document timestamps are revision-based
-(`Timestamp { seconds: revision, nanos: 0 }`), so `readTime` and `updateTime`
-reflect the store revision. The emulator clear endpoint replaces the store
-(and resets the disk snapshot/WAL via `disk_clear`).
+reinserted on success. Each commit records a wall-clock commit timestamp
+(kept strictly increasing) alongside the revision, so `readTime` and
+`updateTime` are real timestamps while MVCC snapshots stay revision-based.
+The emulator clear endpoint replaces the store (and resets the disk
+snapshot/WAL via `disk_clear`).
 
 ## Testing
 

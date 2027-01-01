@@ -9,7 +9,7 @@ priv fn doc_fields(n: i64, status: str, active: bool, move tags: Vec<Value>) -> 
     m
 }
 
-priv fn seeded() -> Store fails { CommitError } {
+priv fn seeded() -> Store needs { std.sys.Clock } fails { CommitError } {
     let s: Store = Store.new("demo/(default)")
     let _ = s.set("orders/a", doc_fields(3, "paid", true, [.String("x"), .String("y")]))?
     let _ = s.set("orders/b", doc_fields(1, "pending", false, [.String("y")]))?
@@ -28,616 +28,670 @@ priv fn paths_of(store: Store, q: Query) -> Vec<str> {
 }
 
 test "collection scan limit and offset" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.limit_first(2)
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 2 && p[0] == "orders/a" && p[1] == "orders/b"
-    let q2: Query = Query.collection("orders")?
-    q2.skip(2)
-    q2.limit_first(2)
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 2 && p2[0] == "orders/c" && p2[1] == "orders/d"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.limit_first(2)
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 2 && p[0] == "orders/a" && p[1] == "orders/b"
+        let q2: Query = Query.collection("orders")?
+        q2.skip(2)
+        q2.limit_first(2)
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 2 && p2[0] == "orders/c" && p2[1] == "orders/d"
+    }
 }
 
 test "equality and range filters" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 3 && p[0] == "orders/a" && p[1] == "orders/c" && p[2] == "orders/e"
-    let q2: Query = Query.collection("orders")?
-    q2.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
-    q2.where(range_filter("n", .LessThan, .Integer(5)))
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 3 && p2[0] == "orders/c" && p2[1] == "orders/d" && p2[2] == "orders/a"
-    let q3: Query = Query.collection("orders")?
-    q3.where(eq_filter("active", .Boolean(true)))
-    assert paths_of(s, q3).len() == 3
-    let q4: Query = Query.collection("orders")?
-    q4.where(eq_filter("status", .String("paid")))
-    q4.where(range_filter("status", .NotEqual, .String("paid")))
-    assert paths_of(s, q4).len() == 0
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 3 && p[0] == "orders/a" && p[1] == "orders/c" && p[2] == "orders/e"
+        let q2: Query = Query.collection("orders")?
+        q2.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
+        q2.where(range_filter("n", .LessThan, .Integer(5)))
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 3 && p2[0] == "orders/c" && p2[1] == "orders/d" && p2[2] == "orders/a"
+        let q3: Query = Query.collection("orders")?
+        q3.where(eq_filter("active", .Boolean(true)))
+        assert paths_of(s, q3).len() == 3
+        let q4: Query = Query.collection("orders")?
+        q4.where(eq_filter("status", .String("paid")))
+        q4.where(range_filter("status", .NotEqual, .String("paid")))
+        assert paths_of(s, q4).len() == 0
+    }
 }
 
 test "in, not-in, array-contains and array-contains-any" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(in_filter("status", [.String("pending"), .String("shipped")]))
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 2 && p[0] == "orders/b" && p[1] == "orders/d"
-    let q2: Query = Query.collection("orders")?
-    q2.where(array_contains_filter("tags", .String("x")))
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 3 && p2[0] == "orders/a" && p2[1] == "orders/d" && p2[2] == "orders/e"
-    let q3: Query = Query.collection("orders")?
-    q3.where(array_contains_any_filter("tags", [.String("y"), .String("z")]))
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 4 && p3[0] == "orders/a" && p3[1] == "orders/b" && p3[2] == "orders/c" && p3[3] == "orders/e"
-    let q4: Query = Query.collection("orders")?
-    q4.where(eq_filter("status", .String("paid")))
-    q4.where(range_filter("status", .NotEqual, .String("paid")))
-    assert paths_of(s, q4).len() == 0
-    let q5: Query = Query.collection("orders")?
-    q5.where(range_filter("status", .NotEqual, .String("paid")))
-    let p5: Vec<str> = paths_of(s, q5)
-    assert p5.len() == 2 && p5[0] == "orders/b" && p5[1] == "orders/d"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(in_filter("status", [.String("pending"), .String("shipped")]))
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 2 && p[0] == "orders/b" && p[1] == "orders/d"
+        let q2: Query = Query.collection("orders")?
+        q2.where(array_contains_filter("tags", .String("x")))
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 3 && p2[0] == "orders/a" && p2[1] == "orders/d" && p2[2] == "orders/e"
+        let q3: Query = Query.collection("orders")?
+        q3.where(array_contains_any_filter("tags", [.String("y"), .String("z")]))
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 4 && p3[0] == "orders/a" && p3[1] == "orders/b" && p3[2] == "orders/c" && p3[3] == "orders/e"
+        let q4: Query = Query.collection("orders")?
+        q4.where(eq_filter("status", .String("paid")))
+        q4.where(range_filter("status", .NotEqual, .String("paid")))
+        assert paths_of(s, q4).len() == 0
+        let q5: Query = Query.collection("orders")?
+        q5.where(range_filter("status", .NotEqual, .String("paid")))
+        let p5: Vec<str> = paths_of(s, q5)
+        assert p5.len() == 2 && p5[0] == "orders/b" && p5[1] == "orders/d"
+    }
 }
 
 test "order by ascending and descending with limit" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.order_by(field("n"), .Ascending)
-    q.limit_first(3)
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 3 && p[0] == "orders/b" && p[1] == "orders/c" && p[2] == "orders/d"
-    let q2: Query = Query.collection("orders")?
-    q2.order_by(field("n"), .Descending)
-    q2.limit_first(2)
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 2 && p2[0] == "orders/e" && p2[1] == "orders/a"
-    // Equality plus orderBy on another field.
-    let q3: Query = Query.collection("orders")?
-    q3.where(eq_filter("status", .String("paid")))
-    q3.order_by(field("n"), .Descending)
-    q3.limit_first(2)
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 2 && p3[0] == "orders/e" && p3[1] == "orders/a"
-    // Range plus orderBy.
-    let q4: Query = Query.collection("orders")?
-    q4.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
-    q4.order_by(field("n"), .Ascending)
-    q4.limit_first(2)
-    let p4: Vec<str> = paths_of(s, q4)
-    assert p4.len() == 2 && p4[0] == "orders/c" && p4[1] == "orders/d"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.order_by(field("n"), .Ascending)
+        q.limit_first(3)
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 3 && p[0] == "orders/b" && p[1] == "orders/c" && p[2] == "orders/d"
+        let q2: Query = Query.collection("orders")?
+        q2.order_by(field("n"), .Descending)
+        q2.limit_first(2)
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 2 && p2[0] == "orders/e" && p2[1] == "orders/a"
+        // Equality plus orderBy on another field.
+        let q3: Query = Query.collection("orders")?
+        q3.where(eq_filter("status", .String("paid")))
+        q3.order_by(field("n"), .Descending)
+        q3.limit_first(2)
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 2 && p3[0] == "orders/e" && p3[1] == "orders/a"
+        // Range plus orderBy.
+        let q4: Query = Query.collection("orders")?
+        q4.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
+        q4.order_by(field("n"), .Ascending)
+        q4.limit_first(2)
+        let p4: Vec<str> = paths_of(s, q4)
+        assert p4.len() == 2 && p4[0] == "orders/c" && p4[1] == "orders/d"
+    }
 }
 
 test "cursors and limit last" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.order_by(field("n"), .Ascending)
-    q.start_after([.Integer(2)])
-    q.limit_first(2)
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 2 && p[0] == "orders/a" && p[1] == "orders/e"
-    let q2: Query = Query.collection("orders")?
-    q2.order_by(field("n"), .Ascending)
-    q2.end_at([.Integer(2)])
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 3 && p2[0] == "orders/b" && p2[1] == "orders/c" && p2[2] == "orders/d"
-    let q3: Query = Query.collection("orders")?
-    q3.order_by(field("n"), .Ascending)
-    q3.limit_last(2)
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 2 && p3[0] == "orders/a" && p3[1] == "orders/e"
-    // Cursor with a tie on the order field uses the document name as tiebreaker.
-    let q4: Query = Query.collection("orders")?
-    q4.order_by(field("n"), .Ascending)
-    q4.start_after([.Integer(2), .Reference(resource_name("demo/(default)", "orders/c"))])
-    q4.limit_first(2)
-    let p4: Vec<str> = paths_of(s, q4)
-    assert p4.len() == 2 && p4[0] == "orders/d" && p4[1] == "orders/a"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.order_by(field("n"), .Ascending)
+        q.start_after([.Integer(2)])
+        q.limit_first(2)
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 2 && p[0] == "orders/a" && p[1] == "orders/e"
+        let q2: Query = Query.collection("orders")?
+        q2.order_by(field("n"), .Ascending)
+        q2.end_at([.Integer(2)])
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 3 && p2[0] == "orders/b" && p2[1] == "orders/c" && p2[2] == "orders/d"
+        let q3: Query = Query.collection("orders")?
+        q3.order_by(field("n"), .Ascending)
+        q3.limit_last(2)
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 2 && p3[0] == "orders/a" && p3[1] == "orders/e"
+        // Cursor with a tie on the order field uses the document name as tiebreaker.
+        let q4: Query = Query.collection("orders")?
+        q4.order_by(field("n"), .Ascending)
+        q4.start_after([.Integer(2), .Reference(resource_name("demo/(default)", "orders/c"))])
+        q4.limit_first(2)
+        let p4: Vec<str> = paths_of(s, q4)
+        assert p4.len() == 2 && p4[0] == "orders/d" && p4[1] == "orders/a"
+    }
 }
 
 test "count and collection group and named candidates" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    assert count(s, s.snapshot(), q)? == 5
-    let q2: Query = Query.collection("orders")?
-    q2.where(eq_filter("active", .Boolean(true)))
-    assert count(s, s.snapshot(), q2)? == 3
-    let q3: Query = Query.collection_group("items")?
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 2 && p3[0] == "orders/a/items/i1" && p3[1] == "orders/b/items/i2"
-    let q4: Query = Query.collection("orders")?
-    q4.where(name_in_filter("demo/(default)", ["orders/e", "orders/b", "orders/a"]))
-    let p4: Vec<str> = paths_of(s, q4)
-    assert p4.len() == 3 && p4[0] == "orders/a" && p4[1] == "orders/b" && p4[2] == "orders/e"
-    let q5: Query = Query.collection("orders")?
-    q5.where(name_filter("demo/(default)", "orders/c"))
-    let p5: Vec<str> = paths_of(s, q5)
-    assert p5.len() == 1 && p5[0] == "orders/c"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        assert count(s, s.snapshot(), q)? == 5
+        let q2: Query = Query.collection("orders")?
+        q2.where(eq_filter("active", .Boolean(true)))
+        assert count(s, s.snapshot(), q2)? == 3
+        let q3: Query = Query.collection_group("items")?
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 2 && p3[0] == "orders/a/items/i1" && p3[1] == "orders/b/items/i2"
+        let q4: Query = Query.collection("orders")?
+        q4.where(name_in_filter("demo/(default)", ["orders/e", "orders/b", "orders/a"]))
+        let p4: Vec<str> = paths_of(s, q4)
+        assert p4.len() == 3 && p4[0] == "orders/a" && p4[1] == "orders/b" && p4[2] == "orders/e"
+        let q5: Query = Query.collection("orders")?
+        q5.where(name_filter("demo/(default)", "orders/c"))
+        let p5: Vec<str> = paths_of(s, q5)
+        assert p5.len() == 1 && p5[0] == "orders/c"
+    }
 }
 
 test "projection and execute return documents" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    q.order_by(field("n"), .Ascending)
-    q.select([.DocumentId, field("n")])
-    let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
-    assert docs.len() == 3
-    assert docs[0].path == "orders/c"
-    let proj: Map<str, Value> = docs[0].projected ?? Map.new<str, Value>()
-    assert proj.len() == 1 && proj.get("n")? == .Integer(2)
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        q.order_by(field("n"), .Ascending)
+        q.select([.DocumentId, field("n")])
+        let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
+        assert docs.len() == 3
+        assert docs[0].path == "orders/c"
+        let proj: Map<str, Value> = docs[0].projected ?? Map.new<str, Value>()
+        assert proj.len() == 1 && proj.get("n")? == .Integer(2)
+    }
 }
 
 test "missing order field excludes documents" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/a", doc_fields(1, "paid", true, []))?
-    let m: Map<str, Value> = Map.new<str, Value>()
-    m.insert("status", .String("paid"))
-    let _ = s.set("orders/b", m)?
-    let q: Query = Query.collection("orders")?
-    q.order_by(field("n"), .Ascending)
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 1 && p[0] == "orders/a"
-    let q2: Query = Query.collection("orders")?
-    q2.where(eq_filter("status", .String("paid")))
-    assert paths_of(s, q2).len() == 2
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/a", doc_fields(1, "paid", true, []))?
+        let m: Map<str, Value> = Map.new<str, Value>()
+        m.insert("status", .String("paid"))
+        let _ = s.set("orders/b", m)?
+        let q: Query = Query.collection("orders")?
+        q.order_by(field("n"), .Ascending)
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 1 && p[0] == "orders/a"
+        let q2: Query = Query.collection("orders")?
+        q2.where(eq_filter("status", .String("paid")))
+        assert paths_of(s, q2).len() == 2
+    }
 }
 
 test "null and NaN filters match nothing" {
-    let s: Store = Store.new("demo/(default)")
-    let m: Map<str, Value> = Map.new<str, Value>()
-    m.insert("v", .Null)
-    let _ = s.set("orders/a", m)?
-    let m2: Map<str, Value> = Map.new<str, Value>()
-    m2.insert("v", .Integer(1))
-    let _ = s.set("orders/b", m2)?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("v", .Null))
-    assert paths_of(s, q).len() == 0
-    let q2: Query = Query.collection("orders")?
-    q2.where(range_filter("v", .NotEqual, .Null))
-    assert paths_of(s, q2).len() == 0
-    let nan: f64 = 0.0 / 0.0
-    let q2b: Query = Query.collection("orders")?
-    q2b.where(range_filter("v", .NotEqual, .Double(nan)))
-    let p2b: Vec<str> = paths_of(s, q2b)
-    assert p2b.len() == 1 && p2b[0] == "orders/b"
-    let q3: Query = Query.collection("orders")?
-    q3.where(range_filter("v", .GreaterThan, .Integer(0)))
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 1 && p3[0] == "orders/b"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let m: Map<str, Value> = Map.new<str, Value>()
+        m.insert("v", .Null)
+        let _ = s.set("orders/a", m)?
+        let m2: Map<str, Value> = Map.new<str, Value>()
+        m2.insert("v", .Integer(1))
+        let _ = s.set("orders/b", m2)?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("v", .Null))
+        assert paths_of(s, q).len() == 0
+        let q2: Query = Query.collection("orders")?
+        q2.where(range_filter("v", .NotEqual, .Null))
+        assert paths_of(s, q2).len() == 0
+        let nan: f64 = 0.0 / 0.0
+        let q2b: Query = Query.collection("orders")?
+        q2b.where(range_filter("v", .NotEqual, .Double(nan)))
+        let p2b: Vec<str> = paths_of(s, q2b)
+        assert p2b.len() == 1 && p2b[0] == "orders/b"
+        let q3: Query = Query.collection("orders")?
+        q3.where(range_filter("v", .GreaterThan, .Integer(0)))
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 1 && p3[0] == "orders/b"
+    }
 }
 
 test "index walk matches brute force scan" {
-    let s: Store = Store.new("demo/(default)")
-    for i in 0..300u64 {
-        let path = "orders/"
-        path.push_u64(i)
-        let n: i64 = ((i * 37) % 300).to_i64()
-        let status: str = if i % 3 == 0 { "paid" } else if i % 3 == 1 { "pending" } else { "shipped" }
-        let _ = s.set(path, doc_fields(n, status, i % 2 == 0, [.String("x")]))?
-    }
-    // orderBy n asc, limit 20
-    let q: Query = Query.collection("orders")?
-    q.order_by(field("n"), .Ascending)
-    q.limit_first(20)
-    let fast: Vec<str> = paths_of(s, q)
-    // Brute force: scan all docs, sort by (n, path).
-    let all: Vec<str> = s.collection_paths("orders")
-    let cands: Vec<Candidate> = Vec.new<Candidate>()
-    let orders: Vec<Order> = [Order { path: field("n"), direction: .Ascending }, Order { path: .DocumentId, direction: .Ascending }]
-    for i in 0..all.len() {
-        let .Some(doc) = s.current_doc(all[i]) else { continue }
-        let .Some(keys) = order_keys(s.database, all[i], doc, orders) else { continue }
-        cands.push(Candidate { path: all[i].clone(), keys })
-    }
-    cands.sort_by { a, b => compare_candidates(a, b, orders) }
-    assert fast.len() == 20
-    for i in 0..20 {
-        assert fast[i] == cands[i].path
-    }
-    // Range + orderBy desc.
-    let q2: Query = Query.collection("orders")?
-    q2.where(range_filter("n", .GreaterThanOrEqual, .Integer(100)))
-    q2.order_by(field("n"), .Descending)
-    q2.limit_first(15)
-    let fast2: Vec<str> = paths_of(s, q2)
-    let cands2: Vec<Candidate> = Vec.new<Candidate>()
-    let orders2: Vec<Order> = [Order { path: field("n"), direction: .Descending }, Order { path: .DocumentId, direction: .Descending }]
-    for i in 0..all.len() {
-        let .Some(doc) = s.current_doc(all[i]) else { continue }
-        let .Some(keys) = order_keys(s.database, all[i], doc, orders2) else { continue }
-        let n: i64 = match keys[0] { .Value(.Integer(x)) => x, _ => 0 }
-        if n < 100 { continue }
-        cands2.push(Candidate { path: all[i].clone(), keys })
-    }
-    cands2.sort_by { a, b => compare_candidates(a, b, orders2) }
-    assert fast2.len() == 15
-    for i in 0..15 {
-        assert fast2[i] == cands2[i].path
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        for i in 0..300u64 {
+            let path = "orders/"
+            path.push_u64(i)
+            let n: i64 = ((i * 37) % 300).to_i64()
+            let status: str = if i % 3 == 0 { "paid" } else if i % 3 == 1 { "pending" } else { "shipped" }
+            let _ = s.set(path, doc_fields(n, status, i % 2 == 0, [.String("x")]))?
+        }
+        // orderBy n asc, limit 20
+        let q: Query = Query.collection("orders")?
+        q.order_by(field("n"), .Ascending)
+        q.limit_first(20)
+        let fast: Vec<str> = paths_of(s, q)
+        // Brute force: scan all docs, sort by (n, path).
+        let all: Vec<str> = s.collection_paths("orders")
+        let cands: Vec<Candidate> = Vec.new<Candidate>()
+        let orders: Vec<Order> = [Order { path: field("n"), direction: .Ascending }, Order { path: .DocumentId, direction: .Ascending }]
+        for i in 0..all.len() {
+            let .Some(doc) = s.current_doc(all[i]) else { continue }
+            let .Some(keys) = order_keys(s.database, all[i], doc, orders) else { continue }
+            cands.push(Candidate { path: all[i].clone(), keys })
+        }
+        cands.sort_by { a, b => compare_candidates(a, b, orders) }
+        assert fast.len() == 20
+        for i in 0..20 {
+            assert fast[i] == cands[i].path
+        }
+        // Range + orderBy desc.
+        let q2: Query = Query.collection("orders")?
+        q2.where(range_filter("n", .GreaterThanOrEqual, .Integer(100)))
+        q2.order_by(field("n"), .Descending)
+        q2.limit_first(15)
+        let fast2: Vec<str> = paths_of(s, q2)
+        let cands2: Vec<Candidate> = Vec.new<Candidate>()
+        let orders2: Vec<Order> = [Order { path: field("n"), direction: .Descending }, Order { path: .DocumentId, direction: .Descending }]
+        for i in 0..all.len() {
+            let .Some(doc) = s.current_doc(all[i]) else { continue }
+            let .Some(keys) = order_keys(s.database, all[i], doc, orders2) else { continue }
+            let n: i64 = match keys[0] { .Value(.Integer(x)) => x, _ => 0 }
+            if n < 100 { continue }
+            cands2.push(Candidate { path: all[i].clone(), keys })
+        }
+        cands2.sort_by { a, b => compare_candidates(a, b, orders2) }
+        assert fast2.len() == 15
+        for i in 0..15 {
+            assert fast2[i] == cands2[i].path
+        }
     }
 }
 
 test "ordered walk keeps walking past filtered candidates" {
-    let s: Store = Store.new("demo/(default)")
-    for i in 0..300u64 {
-        let path = "orders/"
-        path.push_u64(i)
-        let m: Map<str, Value> = Map.new<str, Value>()
-        m.insert("n", .Integer((i % 300).to_i64()))
-        m.insert("status", .String(if i % 3 == 0 { "paid" } else { "pending" }))
-        let tags: Vec<Value> = if i % 5 == 0 { [.String("x")] } else { [.String("y")] }
-        m.insert("tags", .Array(tags))
-        let _ = s.set(path, m)?
-    }
-    // Equality filter on another field: the walk must skip non-paid docs.
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    q.order_by(field("n"), .Descending)
-    q.limit_first(20)
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 20
-    for i in 0..p.len() {
-        let .Some(doc) = s.current_doc(p[i]) else { assert false }
-        assert doc.fields.get("status")? == .String("paid")
-    }
-    // array-contains filter: the walk must keep walking until 5 matches.
-    let q2: Query = Query.collection("orders")?
-    q2.where(array_contains_filter("tags", .String("x")))
-    q2.order_by(field("n"), .Descending)
-    q2.limit_first(5)
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 5
-    for i in 0..p2.len() {
-        let .Some(doc) = s.current_doc(p2[i]) else { assert false }
-        assert doc.fields.get("tags")? == .Array([.String("x")])
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        for i in 0..300u64 {
+            let path = "orders/"
+            path.push_u64(i)
+            let m: Map<str, Value> = Map.new<str, Value>()
+            m.insert("n", .Integer((i % 300).to_i64()))
+            m.insert("status", .String(if i % 3 == 0 { "paid" } else { "pending" }))
+            let tags: Vec<Value> = if i % 5 == 0 { [.String("x")] } else { [.String("y")] }
+            m.insert("tags", .Array(tags))
+            let _ = s.set(path, m)?
+        }
+        // Equality filter on another field: the walk must skip non-paid docs.
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        q.order_by(field("n"), .Descending)
+        q.limit_first(20)
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 20
+        for i in 0..p.len() {
+            let .Some(doc) = s.current_doc(p[i]) else { assert false }
+            assert doc.fields.get("status")? == .String("paid")
+        }
+        // array-contains filter: the walk must keep walking until 5 matches.
+        let q2: Query = Query.collection("orders")?
+        q2.where(array_contains_filter("tags", .String("x")))
+        q2.order_by(field("n"), .Descending)
+        q2.limit_first(5)
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 5
+        for i in 0..p2.len() {
+            let .Some(doc) = s.current_doc(p2[i]) else { assert false }
+            assert doc.fields.get("tags")? == .Array([.String("x")])
+        }
     }
 }
 
 test "older snapshot queries use snapshot state" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/b", doc_fields(2, "paid", true, [.String("x")]))?
-    let snap: Snapshot = s.snapshot()
-    let _ = s.set("orders/a", doc_fields(9, "paid", true, [.String("x")]))?
-    let _ = s.delete("orders/b")?
-    let _ = s.set("orders/c", doc_fields(0, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/d", doc_fields(5, "paid", true, [.String("x")]))?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("n", .Integer(1)))
-    let p: Vec<str> = execute_paths(s, snap, q)?
-    assert p.len() == 1 && p[0] == "orders/a"
-    let q2: Query = Query.collection("orders")?
-    q2.order_by(field("n"), .Ascending)
-    let p2: Vec<str> = execute_paths(s, snap, q2)?
-    assert p2.len() == 2 && p2[0] == "orders/a" && p2[1] == "orders/b"
-    assert count(s, snap, q2)? == 2
-    let q3: Query = Query.collection("orders")?
-    assert count(s, snap, q3)? == 2
-    let q4: Query = Query.collection("orders")?
-    assert count(s, s.snapshot(), q4)? == 3
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/b", doc_fields(2, "paid", true, [.String("x")]))?
+        let snap: Snapshot = s.snapshot()
+        let _ = s.set("orders/a", doc_fields(9, "paid", true, [.String("x")]))?
+        let _ = s.delete("orders/b")?
+        let _ = s.set("orders/c", doc_fields(0, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/d", doc_fields(5, "paid", true, [.String("x")]))?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("n", .Integer(1)))
+        let p: Vec<str> = execute_paths(s, snap, q)?
+        assert p.len() == 1 && p[0] == "orders/a"
+        let q2: Query = Query.collection("orders")?
+        q2.order_by(field("n"), .Ascending)
+        let p2: Vec<str> = execute_paths(s, snap, q2)?
+        assert p2.len() == 2 && p2[0] == "orders/a" && p2[1] == "orders/b"
+        assert count(s, snap, q2)? == 2
+        let q3: Query = Query.collection("orders")?
+        assert count(s, snap, q3)? == 2
+        let q4: Query = Query.collection("orders")?
+        assert count(s, s.snapshot(), q4)? == 3
+    }
 }
 
 test "count with order excludes documents missing the order field" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
-    let missing: Map<str, Value> = Map.new<str, Value>()
-    missing.insert("status", .String("paid"))
-    let _ = s.set("orders/b", missing)?
-    let q: Query = Query.collection("orders")?
-    q.order_by(field("n"), .Ascending)
-    assert execute_paths(s, s.snapshot(), q)?.len() == 1
-    assert count(s, s.snapshot(), q)? == 1
-    let q2: Query = Query.collection("orders")?
-    assert count(s, s.snapshot(), q2)? == 2
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
+        let missing: Map<str, Value> = Map.new<str, Value>()
+        missing.insert("status", .String("paid"))
+        let _ = s.set("orders/b", missing)?
+        let q: Query = Query.collection("orders")?
+        q.order_by(field("n"), .Ascending)
+        assert execute_paths(s, s.snapshot(), q)?.len() == 1
+        assert count(s, s.snapshot(), q)? == 1
+        let q2: Query = Query.collection("orders")?
+        assert count(s, s.snapshot(), q2)? == 2
+    }
 }
 
 test "implicit inequality orders sort by field name" {
-    let s: Store = Store.new("demo/(default)")
-    let f1: Map<str, Value> = Map.new<str, Value>()
-    f1.insert("a", .Integer(1))
-    f1.insert("b", .Integer(2))
-    let _ = s.set("orders/x", f1)?
-    let f2: Map<str, Value> = Map.new<str, Value>()
-    f2.insert("a", .Integer(2))
-    f2.insert("b", .Integer(1))
-    let _ = s.set("orders/y", f2)?
-    let q: Query = Query.collection("orders")?
-    q.where(range_filter("b", .GreaterThan, .Integer(0)))
-    q.where(range_filter("a", .GreaterThan, .Integer(0)))
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 2 && p[0] == "orders/x" && p[1] == "orders/y"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f1: Map<str, Value> = Map.new<str, Value>()
+        f1.insert("a", .Integer(1))
+        f1.insert("b", .Integer(2))
+        let _ = s.set("orders/x", f1)?
+        let f2: Map<str, Value> = Map.new<str, Value>()
+        f2.insert("a", .Integer(2))
+        f2.insert("b", .Integer(1))
+        let _ = s.set("orders/y", f2)?
+        let q: Query = Query.collection("orders")?
+        q.where(range_filter("b", .GreaterThan, .Integer(0)))
+        q.where(range_filter("a", .GreaterThan, .Integer(0)))
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 2 && p[0] == "orders/x" && p[1] == "orders/y"
+    }
 }
 
 test "null and NaN filters follow the emulator" {
-    let s: Store = Store.new("demo/(default)")
-    let f1: Map<str, Value> = Map.new<str, Value>()
-    f1.insert("v", .Null)
-    let _ = s.set("orders/null", f1)?
-    let f2: Map<str, Value> = Map.new<str, Value>()
-    f2.insert("v", .Integer(1))
-    let _ = s.set("orders/one", f2)?
-    let nan: f64 = 0.0 / 0.0
-    let f3: Map<str, Value> = Map.new<str, Value>()
-    f3.insert("v", .Double(nan))
-    let _ = s.set("orders/nan", f3)?
-    let f4: Map<str, Value> = Map.new<str, Value>()
-    f4.insert("v", .String("s"))
-    let _ = s.set("orders/str", f4)?
-    // SDK `== null` and `!= null` match nothing.
-    let q_eq_null: Query = Query.collection("orders")?
-    q_eq_null.where(eq_filter("v", .Null))
-    assert paths_of(s, q_eq_null).len() == 0
-    let q_neq_null: Query = Query.collection("orders")?
-    q_neq_null.where(range_filter("v", .NotEqual, .Null))
-    assert paths_of(s, q_neq_null).len() == 0
-    // Unary IS_NULL matches null values only.
-    let q_is_null: Query = Query.collection("orders")?
-    q_is_null.where(.Field(FieldFilter { path: field("v"), operator: .Equal, value: .Null }))
-    let p_null: Vec<str> = paths_of(s, q_is_null)
-    assert p_null.len() == 1 && p_null[0] == "orders/null"
-    // Unary IS_NOT_NULL matches every non-null value.
-    let q_is_not_null: Query = Query.collection("orders")?
-    q_is_not_null.where(.Field(FieldFilter { path: field("v"), operator: .NotEqual, value: .Null }))
-    assert paths_of(s, q_is_not_null).len() == 3
-    // `== NaN` matches nothing; `!= NaN` matches every value but null.
-    let q_eq_nan: Query = Query.collection("orders")?
-    q_eq_nan.where(eq_filter("v", .Double(nan)))
-    assert paths_of(s, q_eq_nan).len() == 0
-    let q_neq_nan: Query = Query.collection("orders")?
-    q_neq_nan.where(range_filter("v", .NotEqual, .Double(nan)))
-    assert paths_of(s, q_neq_nan).len() == 3
-    // Unary IS_NAN matches NaN values only.
-    let q_is_nan: Query = Query.collection("orders")?
-    q_is_nan.where(.Field(FieldFilter { path: field("v"), operator: .Equal, value: .Double(nan) }))
-    let p_nan: Vec<str> = paths_of(s, q_is_nan)
-    assert p_nan.len() == 1 && p_nan[0] == "orders/nan"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f1: Map<str, Value> = Map.new<str, Value>()
+        f1.insert("v", .Null)
+        let _ = s.set("orders/null", f1)?
+        let f2: Map<str, Value> = Map.new<str, Value>()
+        f2.insert("v", .Integer(1))
+        let _ = s.set("orders/one", f2)?
+        let nan: f64 = 0.0 / 0.0
+        let f3: Map<str, Value> = Map.new<str, Value>()
+        f3.insert("v", .Double(nan))
+        let _ = s.set("orders/nan", f3)?
+        let f4: Map<str, Value> = Map.new<str, Value>()
+        f4.insert("v", .String("s"))
+        let _ = s.set("orders/str", f4)?
+        // SDK `== null` and `!= null` match nothing.
+        let q_eq_null: Query = Query.collection("orders")?
+        q_eq_null.where(eq_filter("v", .Null))
+        assert paths_of(s, q_eq_null).len() == 0
+        let q_neq_null: Query = Query.collection("orders")?
+        q_neq_null.where(range_filter("v", .NotEqual, .Null))
+        assert paths_of(s, q_neq_null).len() == 0
+        // Unary IS_NULL matches null values only.
+        let q_is_null: Query = Query.collection("orders")?
+        q_is_null.where(.Field(FieldFilter { path: field("v"), operator: .Equal, value: .Null }))
+        let p_null: Vec<str> = paths_of(s, q_is_null)
+        assert p_null.len() == 1 && p_null[0] == "orders/null"
+        // Unary IS_NOT_NULL matches every non-null value.
+        let q_is_not_null: Query = Query.collection("orders")?
+        q_is_not_null.where(.Field(FieldFilter { path: field("v"), operator: .NotEqual, value: .Null }))
+        assert paths_of(s, q_is_not_null).len() == 3
+        // `== NaN` matches nothing; `!= NaN` matches every value but null.
+        let q_eq_nan: Query = Query.collection("orders")?
+        q_eq_nan.where(eq_filter("v", .Double(nan)))
+        assert paths_of(s, q_eq_nan).len() == 0
+        let q_neq_nan: Query = Query.collection("orders")?
+        q_neq_nan.where(range_filter("v", .NotEqual, .Double(nan)))
+        assert paths_of(s, q_neq_nan).len() == 3
+        // Unary IS_NAN matches NaN values only.
+        let q_is_nan: Query = Query.collection("orders")?
+        q_is_nan.where(.Field(FieldFilter { path: field("v"), operator: .Equal, value: .Double(nan) }))
+        let p_nan: Vec<str> = paths_of(s, q_is_nan)
+        assert p_nan.len() == 1 && p_nan[0] == "orders/nan"
+    }
 }
 
 test "three where calls keep name and range filters" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    q.where(eq_filter("active", .Boolean(true)))
-    q.where(name_filter("demo/(default)", "orders/e"))
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 1 && p[0] == "orders/e"
-    let q2: Query = Query.collection("orders")?
-    q2.where(eq_filter("status", .String("paid")))
-    q2.where(eq_filter("active", .Boolean(true)))
-    q2.where(range_filter("n", .GreaterThan, .Integer(2)))
-    q2.order_by(field("n"), .Ascending)
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 2 && p2[0] == "orders/a" && p2[1] == "orders/e"
-    let q3: Query = Query.collection("orders")?
-    q3.where(eq_filter("status", .String("paid")))
-    q3.where(eq_filter("active", .Boolean(true)))
-    q3.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
-    q3.where(range_filter("n", .LessThanOrEqual, .Integer(4)))
-    q3.order_by(field("n"), .Ascending)
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 2 && p3[0] == "orders/c" && p3[1] == "orders/a"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        q.where(eq_filter("active", .Boolean(true)))
+        q.where(name_filter("demo/(default)", "orders/e"))
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 1 && p[0] == "orders/e"
+        let q2: Query = Query.collection("orders")?
+        q2.where(eq_filter("status", .String("paid")))
+        q2.where(eq_filter("active", .Boolean(true)))
+        q2.where(range_filter("n", .GreaterThan, .Integer(2)))
+        q2.order_by(field("n"), .Ascending)
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 2 && p2[0] == "orders/a" && p2[1] == "orders/e"
+        let q3: Query = Query.collection("orders")?
+        q3.where(eq_filter("status", .String("paid")))
+        q3.where(eq_filter("active", .Boolean(true)))
+        q3.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
+        q3.where(range_filter("n", .LessThanOrEqual, .Integer(4)))
+        q3.order_by(field("n"), .Ascending)
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 2 && p3[0] == "orders/c" && p3[1] == "orders/a"
+    }
 }
 
 test "count equality fast path matches scan" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    assert count(s, s.snapshot(), q)? == 3
-    let q2: Query = Query.collection("orders")?
-    q2.where(eq_filter("status", .String("paid")))
-    q2.where(eq_filter("active", .Boolean(true)))
-    assert count(s, s.snapshot(), q2)? == 3
-    let q3: Query = Query.collection("orders")?
-    q3.where(eq_filter("status", .String("paid")))
-    q3.where(eq_filter("active", .Boolean(false)))
-    assert count(s, s.snapshot(), q3)? == 0
-    let q4: Query = Query.collection("orders")?
-    q4.where(eq_filter("status", .String("paid")))
-    q4.limit_first(2)
-    assert count(s, s.snapshot(), q4)? == 2
-    let q5: Query = Query.collection("orders")?
-    q5.where(eq_filter("status", .String("paid")))
-    q5.skip(1)
-    q5.limit_first(1)
-    assert count(s, s.snapshot(), q5)? == 1
-    // Older snapshots still count from the snapshot state.
-    let snap: Snapshot = s.snapshot()
-    let _ = s.set("orders/f", doc_fields(9, "paid", true, [.String("x")]))?
-    assert count(s, snap, q)? == 3
-    assert count(s, s.snapshot(), q)? == 4
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        assert count(s, s.snapshot(), q)? == 3
+        let q2: Query = Query.collection("orders")?
+        q2.where(eq_filter("status", .String("paid")))
+        q2.where(eq_filter("active", .Boolean(true)))
+        assert count(s, s.snapshot(), q2)? == 3
+        let q3: Query = Query.collection("orders")?
+        q3.where(eq_filter("status", .String("paid")))
+        q3.where(eq_filter("active", .Boolean(false)))
+        assert count(s, s.snapshot(), q3)? == 0
+        let q4: Query = Query.collection("orders")?
+        q4.where(eq_filter("status", .String("paid")))
+        q4.limit_first(2)
+        assert count(s, s.snapshot(), q4)? == 2
+        let q5: Query = Query.collection("orders")?
+        q5.where(eq_filter("status", .String("paid")))
+        q5.skip(1)
+        q5.limit_first(1)
+        assert count(s, s.snapshot(), q5)? == 1
+        // Older snapshots still count from the snapshot state.
+        let snap: Snapshot = s.snapshot()
+        let _ = s.set("orders/f", doc_fields(9, "paid", true, [.String("x")]))?
+        assert count(s, snap, q)? == 3
+        assert count(s, s.snapshot(), q)? == 4
+    }
 }
 
 test "limit last respects offset" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.skip(4)
-    q.limit_last(2)
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 1 && p[0] == "orders/e"
-    assert count(s, s.snapshot(), q)? == 1
-    let q2: Query = Query.collection("orders")?
-    q2.skip(10)
-    q2.limit_last(2)
-    assert paths_of(s, q2).len() == 0
-    assert count(s, s.snapshot(), q2)? == 0
-    let q3: Query = Query.collection("orders")?
-    q3.skip(1)
-    q3.limit_last(2)
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 2 && p3[0] == "orders/d" && p3[1] == "orders/e"
-    assert count(s, s.snapshot(), q3)? == 2
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.skip(4)
+        q.limit_last(2)
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 1 && p[0] == "orders/e"
+        assert count(s, s.snapshot(), q)? == 1
+        let q2: Query = Query.collection("orders")?
+        q2.skip(10)
+        q2.limit_last(2)
+        assert paths_of(s, q2).len() == 0
+        assert count(s, s.snapshot(), q2)? == 0
+        let q3: Query = Query.collection("orders")?
+        q3.skip(1)
+        q3.limit_last(2)
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 2 && p3[0] == "orders/d" && p3[1] == "orders/e"
+        assert count(s, s.snapshot(), q3)? == 2
+    }
 }
 
 test "empty field path segments are rejected" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("", .Integer(1)))
-    let bad: bool = try { let _ = execute_paths(s, s.snapshot(), q)?; false } catch { QueryError.InvalidFieldPath => true, _ => ? }
-    assert bad
-    let q2: Query = Query.collection("orders")?
-    q2.order_by(field_path(Vec.new<str>()), .Ascending)
-    let bad2: bool = try { let _ = count(s, s.snapshot(), q2)?; false } catch { QueryError.InvalidFieldPath => true, _ => ? }
-    assert bad2
-    let q3: Query = Query.collection("orders")?
-    q3.select([field("")])
-    let bad3: bool = try { let _ = execute(s, s.snapshot(), q3)?; false } catch { QueryError.InvalidFieldPath => true, _ => ? }
-    assert bad3
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("", .Integer(1)))
+        let bad: bool = try { let _ = execute_paths(s, s.snapshot(), q)?; false } catch { QueryError.InvalidFieldPath => true, _ => ? }
+        assert bad
+        let q2: Query = Query.collection("orders")?
+        q2.order_by(field_path(Vec.new<str>()), .Ascending)
+        let bad2: bool = try { let _ = count(s, s.snapshot(), q2)?; false } catch { QueryError.InvalidFieldPath => true, _ => ? }
+        assert bad2
+        let q3: Query = Query.collection("orders")?
+        q3.select([field("")])
+        let bad3: bool = try { let _ = execute(s, s.snapshot(), q3)?; false } catch { QueryError.InvalidFieldPath => true, _ => ? }
+        assert bad3
+    }
 }
 
 test "under ancestor restricts collection group and all descendants" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection_group("items")?
-    q.under_ancestor("orders/a")?
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 1 && p[0] == "orders/a/items/i1"
-    let q2: Query = Query.collection_group("items")?
-    q2.under_ancestor("orders/b")?
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 1 && p2[0] == "orders/b/items/i2"
-    let bad0: bool = try { let q7: Query = Query.collection_group("items")?; q7.under_ancestor("orders")?; false } catch { QueryError.InvalidScope { .. } => true, _ => ? }
-    assert bad0
-    let q3: Query = Query.all_descendants()
-    q3.under_ancestor("orders/a")?
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 1 && p3[0] == "orders/a/items/i1"
-    let q4: Query = Query.collection_group("items")?
-    q4.under_ancestor("orders/a")?
-    q4.where(eq_filter("n", .Integer(1)))
-    assert paths_of(s, q4).len() == 1
-    let bad: bool = try { let q5: Query = Query.collection("orders")?; q5.under_ancestor("orders/a")?; false } catch { QueryError.InvalidScope { .. } => true, _ => ? }
-    assert bad
-    let bad2: bool = try { let q6: Query = Query.collection_group("items")?; q6.under_ancestor("orders/a/")?; false } catch { QueryError.InvalidScope { .. } => true, _ => ? }
-    assert bad2
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection_group("items")?
+        q.under_ancestor("orders/a")?
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 1 && p[0] == "orders/a/items/i1"
+        let q2: Query = Query.collection_group("items")?
+        q2.under_ancestor("orders/b")?
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 1 && p2[0] == "orders/b/items/i2"
+        let bad0: bool = try { let q7: Query = Query.collection_group("items")?; q7.under_ancestor("orders")?; false } catch { QueryError.InvalidScope { .. } => true, _ => ? }
+        assert bad0
+        let q3: Query = Query.all_descendants()
+        q3.under_ancestor("orders/a")?
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 1 && p3[0] == "orders/a/items/i1"
+        let q4: Query = Query.collection_group("items")?
+        q4.under_ancestor("orders/a")?
+        q4.where(eq_filter("n", .Integer(1)))
+        assert paths_of(s, q4).len() == 1
+        let bad: bool = try { let q5: Query = Query.collection("orders")?; q5.under_ancestor("orders/a")?; false } catch { QueryError.InvalidScope { .. } => true, _ => ? }
+        assert bad
+        let bad2: bool = try { let q6: Query = Query.collection_group("items")?; q6.under_ancestor("orders/a/")?; false } catch { QueryError.InvalidScope { .. } => true, _ => ? }
+        assert bad2
+    }
 }
 
 test "kindless queries cover direct children and descendants" {
-    let s: Store = seeded()?
-    let q: Query = Query.kindless()
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 6
-    let q2: Query = Query.kindless()
-    q2.under_ancestor("orders/a")?
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 1 && p2[0] == "orders/a/items/i1"
-    let q3: Query = Query.all_descendants()
-    q3.under_ancestor("orders/a")?
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 1 && p3[0] == "orders/a/items/i1"
-    let q4: Query = Query.kindless()
-    q4.where(Filter.Field(FieldFilter { path: .DocumentId, operator: .GreaterThanOrEqual, value: .Reference(resource_name("demo/(default)", "orders/d")) }))
-    let p4: Vec<str> = paths_of(s, q4)
-    assert p4.len() == 2 && p4[0] == "orders/d" && p4[1] == "orders/e"
-    let bad: bool = try { let q5: Query = Query.kindless(); q5.where(eq_filter("n", .Integer(1))); let _ = execute_paths(s, s.snapshot(), q5)?; false } catch { QueryError.KindRequiredForFilter { .. } => true, _ => ? }
-    assert bad
-    let bad2: bool = try { let q6: Query = Query.kindless(); q6.order_by(.Field(["n"]), .Ascending); let _ = execute_paths(s, s.snapshot(), q6)?; false } catch { QueryError.KindRequiredForOrder => true, _ => ? }
-    assert bad2
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.kindless()
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 6
+        let q2: Query = Query.kindless()
+        q2.under_ancestor("orders/a")?
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 1 && p2[0] == "orders/a/items/i1"
+        let q3: Query = Query.all_descendants()
+        q3.under_ancestor("orders/a")?
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 1 && p3[0] == "orders/a/items/i1"
+        let q4: Query = Query.kindless()
+        q4.where(Filter.Field(FieldFilter { path: .DocumentId, operator: .GreaterThanOrEqual, value: .Reference(resource_name("demo/(default)", "orders/d")) }))
+        let p4: Vec<str> = paths_of(s, q4)
+        assert p4.len() == 2 && p4[0] == "orders/d" && p4[1] == "orders/e"
+        let bad: bool = try { let q5: Query = Query.kindless(); q5.where(eq_filter("n", .Integer(1))); let _ = execute_paths(s, s.snapshot(), q5)?; false } catch { QueryError.KindRequiredForFilter { .. } => true, _ => ? }
+        assert bad
+        let bad2: bool = try { let q6: Query = Query.kindless(); q6.order_by(.Field(["n"]), .Ascending); let _ = execute_paths(s, s.snapshot(), q6)?; false } catch { QueryError.KindRequiredForOrder => true, _ => ? }
+        assert bad2
+    }
 }
 
 test "distinct numeric id paths stay distinct" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/__id05__", doc_fields(2, "paid", true, [.String("x")]))?
-    assert s.collection_paths("orders").len() == 2
-    let q: Query = Query.collection("orders")?
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 2
-    let q2: Query = Query.collection("orders")?
-    q2.where(eq_filter("n", .Integer(1)))
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 1 && p2[0] == "orders/__id5__"
-    let q3: Query = Query.collection("orders")?
-    q3.where(eq_filter("n", .Integer(2)))
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 1 && p3[0] == "orders/__id05__"
-    let _ = s.delete("orders/__id5__")?
-    assert s.exists("orders/__id05__")
-    assert s.collection_paths("orders").len() == 1
-    let q4: Query = Query.collection("orders")?
-    q4.where(eq_filter("n", .Integer(2)))
-    assert paths_of(s, q4).len() == 1
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/__id05__", doc_fields(2, "paid", true, [.String("x")]))?
+        assert s.collection_paths("orders").len() == 2
+        let q: Query = Query.collection("orders")?
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 2
+        let q2: Query = Query.collection("orders")?
+        q2.where(eq_filter("n", .Integer(1)))
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 1 && p2[0] == "orders/__id5__"
+        let q3: Query = Query.collection("orders")?
+        q3.where(eq_filter("n", .Integer(2)))
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 1 && p3[0] == "orders/__id05__"
+        let _ = s.delete("orders/__id5__")?
+        assert s.exists("orders/__id05__")
+        assert s.collection_paths("orders").len() == 1
+        let q4: Query = Query.collection("orders")?
+        q4.where(eq_filter("n", .Integer(2)))
+        assert paths_of(s, q4).len() == 1
+    }
 }
 
 test "count equality fast path ignores mixed filters" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    q.where(range_filter("n", .GreaterThan, .Integer(2)))
-    assert count(s, s.snapshot(), q)? == 2
-    let q2: Query = Query.collection("orders")?
-    q2.where(eq_filter("status", .String("paid")))
-    q2.where(array_contains_filter("tags", .String("x")))
-    assert count(s, s.snapshot(), q2)? == 2
-    let q3: Query = Query.collection("orders")?
-    q3.where(in_filter("status", [.String("paid"), .String("paid")]))
-    assert count(s, s.snapshot(), q3)? == 3
-    let q4: Query = Query.collection("orders")?
-    q4.where(eq_filter("status", .String("paid")))
-    q4.where(eq_filter("active", .Boolean(true)))
-    assert count(s, s.snapshot(), q4)? == 3
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        q.where(range_filter("n", .GreaterThan, .Integer(2)))
+        assert count(s, s.snapshot(), q)? == 2
+        let q2: Query = Query.collection("orders")?
+        q2.where(eq_filter("status", .String("paid")))
+        q2.where(array_contains_filter("tags", .String("x")))
+        assert count(s, s.snapshot(), q2)? == 2
+        let q3: Query = Query.collection("orders")?
+        q3.where(in_filter("status", [.String("paid"), .String("paid")]))
+        assert count(s, s.snapshot(), q3)? == 3
+        let q4: Query = Query.collection("orders")?
+        q4.where(eq_filter("status", .String("paid")))
+        q4.where(eq_filter("active", .Boolean(true)))
+        assert count(s, s.snapshot(), q4)? == 3
+    }
 }
 
 test "cursor pagination keeps distinct numeric id paths" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/__id05__", doc_fields(1, "paid", true, [.String("x")]))?
-    let q: Query = Query.collection("orders")?
-    q.limit_first(1)
-    let p1: Vec<str> = paths_of(s, q)
-    assert p1.len() == 1
-    let q2: Query = Query.collection("orders")?
-    q2.start_after([.Reference(resource_name("demo/(default)", p1[0]))])
-    q2.limit_first(1)
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 1 && p2[0] != p1[0]
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/__id05__", doc_fields(1, "paid", true, [.String("x")]))?
+        let q: Query = Query.collection("orders")?
+        q.limit_first(1)
+        let p1: Vec<str> = paths_of(s, q)
+        assert p1.len() == 1
+        let q2: Query = Query.collection("orders")?
+        q2.start_after([.Reference(resource_name("demo/(default)", p1[0]))])
+        q2.limit_first(1)
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 1 && p2[0] != p1[0]
+    }
 }
 
 test "duplicate in values return each document once" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/__id05__", doc_fields(1, "paid", true, [.String("x")]))?
-    let q: Query = Query.collection("orders")?
-    q.where(in_filter("status", [.String("paid"), .String("paid")]))
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 2
-    assert count(s, s.snapshot(), q)? == 2
-    let q2: Query = Query.collection("orders")?
-    q2.where(name_in_filter("demo/(default)", ["orders/__id5__", "orders/__id05__", "orders/__id5__"]))
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 2
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/__id05__", doc_fields(1, "paid", true, [.String("x")]))?
+        let q: Query = Query.collection("orders")?
+        q.where(in_filter("status", [.String("paid"), .String("paid")]))
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 2
+        assert count(s, s.snapshot(), q)? == 2
+        let q2: Query = Query.collection("orders")?
+        q2.where(name_in_filter("demo/(default)", ["orders/__id5__", "orders/__id05__", "orders/__id5__"]))
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 2
+    }
 }
 
 test "name equality matches resource-path order" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
-    let q: Query = Query.collection("orders")?
-    q.where(name_filter("demo/(default)", "orders/__id05__"))
-    assert paths_of(s, q).len() == 1
-    let q2: Query = Query.collection("orders")?
-    q2.where(any_of([name_filter("demo/(default)", "orders/__id05__")]))
-    assert paths_of(s, q2).len() == 1
-    // The reverse direction: a canonical request matches a stored non-canonical id.
-    let s2: Store = Store.new("demo/(default)")
-    let _ = s2.set("orders/__id05__", doc_fields(1, "paid", true, [.String("x")]))?
-    let q3: Query = Query.collection("orders")?
-    q3.where(name_filter("demo/(default)", "orders/__id5__"))
-    assert paths_of(s2, q3).len() == 1
-    let q4: Query = Query.collection("orders")?
-    q4.where(any_of([name_filter("demo/(default)", "orders/__id5__")]))
-    assert paths_of(s2, q4).len() == 1
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
+        let q: Query = Query.collection("orders")?
+        q.where(name_filter("demo/(default)", "orders/__id05__"))
+        assert paths_of(s, q).len() == 1
+        let q2: Query = Query.collection("orders")?
+        q2.where(any_of([name_filter("demo/(default)", "orders/__id05__")]))
+        assert paths_of(s, q2).len() == 1
+        // The reverse direction: a canonical request matches a stored non-canonical id.
+        let s2: Store = Store.new("demo/(default)")
+        let _ = s2.set("orders/__id05__", doc_fields(1, "paid", true, [.String("x")]))?
+        let q3: Query = Query.collection("orders")?
+        q3.where(name_filter("demo/(default)", "orders/__id5__"))
+        assert paths_of(s2, q3).len() == 1
+        let q4: Query = Query.collection("orders")?
+        q4.where(any_of([name_filter("demo/(default)", "orders/__id5__")]))
+        assert paths_of(s2, q4).len() == 1
+    }
 }
 
 test "non-array in filter is not counted from indexes" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("status", .String("paid")))
-    q.where(range_filter("n", .In, .Integer(1)))
-    assert paths_of(s, q).len() == 0
-    assert count(s, s.snapshot(), q)? == 0
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("status", .String("paid")))
+        q.where(range_filter("n", .In, .Integer(1)))
+        assert paths_of(s, q).len() == 0
+        assert count(s, s.snapshot(), q)? == 0
+    }
 }
 
 test "parse field path handles bare and quoted segments" {
@@ -666,39 +720,41 @@ test "parse field path handles bare and quoted segments" {
 }
 
 test "map values are found by equality, in and count" {
-    let s: Store = Store.new("demo/(default)")
-    let m1: Map<str, Value> = Map.new<str, Value>()
-    m1.insert("tier", .Integer(1))
-    let m2: Map<str, Value> = Map.new<str, Value>()
-    m2.insert("tier", .Integer(2))
-    let f1: Map<str, Value> = doc_fields(1, "paid", true, [.String("x")])
-    f1.insert("nested", .Map(Box.new(m1)))
-    let f2: Map<str, Value> = doc_fields(2, "paid", true, [.String("x")])
-    f2.insert("nested", .Map(Box.new(m2)))
-    let f3: Map<str, Value> = doc_fields(3, "paid", true, [.String("x")])
-    f3.insert("nested", .Integer(7))
-    let _ = s.set("orders/a", f1)?
-    let _ = s.set("orders/b", f2)?
-    let _ = s.set("orders/c", f3)?
-    let target: Map<str, Value> = Map.new<str, Value>()
-    target.insert("tier", .Integer(1))
-    let q: Query = Query.collection("orders")?
-    q.where(eq_filter("nested", .Map(Box.new(target.clone()))))
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 1 && p[0] == "orders/a"
-    assert count(s, s.snapshot(), q)? == 1
-    let q2: Query = Query.collection("orders")?
-    q2.where(in_filter("nested", [.Map(Box.new(target.clone())), .Integer(7)]))
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 2
-    assert count(s, s.snapshot(), q2)? == 2
-    // Ordering by a field that holds a map in some documents still returns every document.
-    let q3: Query = Query.collection("orders")?
-    q3.order_by(field("nested"), .Ascending)
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 3
-    // Map values sort after numbers in Firestore type order.
-    assert p3[0] == "orders/c" && p3[1] == "orders/a" && p3[2] == "orders/b"
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let m1: Map<str, Value> = Map.new<str, Value>()
+        m1.insert("tier", .Integer(1))
+        let m2: Map<str, Value> = Map.new<str, Value>()
+        m2.insert("tier", .Integer(2))
+        let f1: Map<str, Value> = doc_fields(1, "paid", true, [.String("x")])
+        f1.insert("nested", .Map(Box.new(m1)))
+        let f2: Map<str, Value> = doc_fields(2, "paid", true, [.String("x")])
+        f2.insert("nested", .Map(Box.new(m2)))
+        let f3: Map<str, Value> = doc_fields(3, "paid", true, [.String("x")])
+        f3.insert("nested", .Integer(7))
+        let _ = s.set("orders/a", f1)?
+        let _ = s.set("orders/b", f2)?
+        let _ = s.set("orders/c", f3)?
+        let target: Map<str, Value> = Map.new<str, Value>()
+        target.insert("tier", .Integer(1))
+        let q: Query = Query.collection("orders")?
+        q.where(eq_filter("nested", .Map(Box.new(target.clone()))))
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 1 && p[0] == "orders/a"
+        assert count(s, s.snapshot(), q)? == 1
+        let q2: Query = Query.collection("orders")?
+        q2.where(in_filter("nested", [.Map(Box.new(target.clone())), .Integer(7)]))
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 2
+        assert count(s, s.snapshot(), q2)? == 2
+        // Ordering by a field that holds a map in some documents still returns every document.
+        let q3: Query = Query.collection("orders")?
+        q3.order_by(field("nested"), .Ascending)
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 3
+        // Map values sort after numbers in Firestore type order.
+        assert p3[0] == "orders/c" && p3[1] == "orders/a" && p3[2] == "orders/b"
+    }
 }
 
 priv fn vec_doc(status: str, embedding: Vec<f64>) -> Map<str, Value> {
@@ -709,320 +765,334 @@ priv fn vec_doc(status: str, embedding: Vec<f64>) -> Map<str, Value> {
 }
 
 test "vector nearest orders by distance measure" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("runs/a", vec_doc("paid", [1.0, 0.0]))?
-    let _ = s.set("runs/b", vec_doc("paid", [0.0, 1.0]))?
-    let _ = s.set("runs/c", vec_doc("pending", [1.0, 1.0]))?
-    let _ = s.set("runs/d", vec_doc("paid", [2.0, 0.0]))?
-    let _ = s.set("runs/e", vec_doc("paid", [1.0, 0.0, 0.0]))?
-    let _ = s.set("runs/f", vec_doc("paid", [0.0, 0.0]))?
-    let g: Map<str, Value> = Map.new<str, Value>()
-    g.insert("embedding", .String("not a vector"))
-    let _ = s.set("runs/g", g)?
-    let h: Map<str, Value> = Map.new<str, Value>()
-    let _ = s.set("runs/h", h)?
-    // Euclidean: a=0, c=1, d=1, f=1, b=sqrt(2); ties break by resource path.
-    let q: Query = Query.collection("runs")?
-    q.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 3, .None, .None)?
-    let p: Vec<str> = paths_of(s, q)
-    assert p.len() == 3 && p[0] == "runs/a" && p[1] == "runs/c" && p[2] == "runs/d"
-    // Dot product: larger is closer; d=2, a=1, c=1.
-    let q2: Query = Query.collection("runs")?
-    q2.find_nearest(field("embedding"), [1.0, 0.0], .DotProduct, 3, .None, .None)?
-    let p2: Vec<str> = paths_of(s, q2)
-    assert p2.len() == 3 && p2[0] == "runs/d" && p2[1] == "runs/a" && p2[2] == "runs/c"
-    // Cosine: a=0, d=0, c=1-1/sqrt(2); the zero vector has no direction.
-    let q3: Query = Query.collection("runs")?
-    q3.find_nearest(field("embedding"), [1.0, 0.0], .Cosine, 3, .None, .None)?
-    let p3: Vec<str> = paths_of(s, q3)
-    assert p3.len() == 3 && p3[0] == "runs/a" && p3[1] == "runs/d" && p3[2] == "runs/c"
-    // Thresholds: Euclidean keeps distance <= 0.5, dot product keeps >= 1.5.
-    let q4: Query = Query.collection("runs")?
-    q4.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 10, .None, .Some(0.5))?
-    let p4: Vec<str> = paths_of(s, q4)
-    assert p4.len() == 1 && p4[0] == "runs/a"
-    let q5: Query = Query.collection("runs")?
-    q5.find_nearest(field("embedding"), [1.0, 0.0], .DotProduct, 10, .None, .Some(1.5))?
-    let p5: Vec<str> = paths_of(s, q5)
-    assert p5.len() == 1 && p5[0] == "runs/d"
-    // Filters restrict candidates before ranking.
-    let q6: Query = Query.collection("runs")?
-    q6.where(eq_filter("status", .String("paid")))
-    q6.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 2, .None, .None)?
-    let p6: Vec<str> = paths_of(s, q6)
-    assert p6.len() == 2 && p6[0] == "runs/a" && p6[1] == "runs/d"
-    // Offset and limit window the ranked list; count follows the same window.
-    let q7: Query = Query.collection("runs")?
-    q7.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 5, .None, .None)?
-    q7.skip(1)
-    q7.limit_first(2)
-    let p7: Vec<str> = paths_of(s, q7)
-    assert p7.len() == 2 && p7[0] == "runs/c" && p7[1] == "runs/d"
-    assert count(s, s.snapshot(), q7)? == 2
-    // A query limit smaller than the nearest limit wins.
-    let q8: Query = Query.collection("runs")?
-    q8.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 5, .None, .None)?
-    q8.limit_first(1)
-    assert paths_of(s, q8).len() == 1
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("runs/a", vec_doc("paid", [1.0, 0.0]))?
+        let _ = s.set("runs/b", vec_doc("paid", [0.0, 1.0]))?
+        let _ = s.set("runs/c", vec_doc("pending", [1.0, 1.0]))?
+        let _ = s.set("runs/d", vec_doc("paid", [2.0, 0.0]))?
+        let _ = s.set("runs/e", vec_doc("paid", [1.0, 0.0, 0.0]))?
+        let _ = s.set("runs/f", vec_doc("paid", [0.0, 0.0]))?
+        let g: Map<str, Value> = Map.new<str, Value>()
+        g.insert("embedding", .String("not a vector"))
+        let _ = s.set("runs/g", g)?
+        let h: Map<str, Value> = Map.new<str, Value>()
+        let _ = s.set("runs/h", h)?
+        // Euclidean: a=0, c=1, d=1, f=1, b=sqrt(2); ties break by resource path.
+        let q: Query = Query.collection("runs")?
+        q.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 3, .None, .None)?
+        let p: Vec<str> = paths_of(s, q)
+        assert p.len() == 3 && p[0] == "runs/a" && p[1] == "runs/c" && p[2] == "runs/d"
+        // Dot product: larger is closer; d=2, a=1, c=1.
+        let q2: Query = Query.collection("runs")?
+        q2.find_nearest(field("embedding"), [1.0, 0.0], .DotProduct, 3, .None, .None)?
+        let p2: Vec<str> = paths_of(s, q2)
+        assert p2.len() == 3 && p2[0] == "runs/d" && p2[1] == "runs/a" && p2[2] == "runs/c"
+        // Cosine: a=0, d=0, c=1-1/sqrt(2); the zero vector has no direction.
+        let q3: Query = Query.collection("runs")?
+        q3.find_nearest(field("embedding"), [1.0, 0.0], .Cosine, 3, .None, .None)?
+        let p3: Vec<str> = paths_of(s, q3)
+        assert p3.len() == 3 && p3[0] == "runs/a" && p3[1] == "runs/d" && p3[2] == "runs/c"
+        // Thresholds: Euclidean keeps distance <= 0.5, dot product keeps >= 1.5.
+        let q4: Query = Query.collection("runs")?
+        q4.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 10, .None, .Some(0.5))?
+        let p4: Vec<str> = paths_of(s, q4)
+        assert p4.len() == 1 && p4[0] == "runs/a"
+        let q5: Query = Query.collection("runs")?
+        q5.find_nearest(field("embedding"), [1.0, 0.0], .DotProduct, 10, .None, .Some(1.5))?
+        let p5: Vec<str> = paths_of(s, q5)
+        assert p5.len() == 1 && p5[0] == "runs/d"
+        // Filters restrict candidates before ranking.
+        let q6: Query = Query.collection("runs")?
+        q6.where(eq_filter("status", .String("paid")))
+        q6.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 2, .None, .None)?
+        let p6: Vec<str> = paths_of(s, q6)
+        assert p6.len() == 2 && p6[0] == "runs/a" && p6[1] == "runs/d"
+        // Offset and limit window the ranked list; count follows the same window.
+        let q7: Query = Query.collection("runs")?
+        q7.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 5, .None, .None)?
+        q7.skip(1)
+        q7.limit_first(2)
+        let p7: Vec<str> = paths_of(s, q7)
+        assert p7.len() == 2 && p7[0] == "runs/c" && p7[1] == "runs/d"
+        assert count(s, s.snapshot(), q7)? == 2
+        // A query limit smaller than the nearest limit wins.
+        let q8: Query = Query.collection("runs")?
+        q8.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 5, .None, .None)?
+        q8.limit_first(1)
+        assert paths_of(s, q8).len() == 1
+    }
 }
 
 test "vector nearest projects distance fields" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("runs/a", vec_doc("paid", [1.0, 0.0]))?
-    let _ = s.set("runs/b", vec_doc("paid", [0.0, 1.0]))?
-    let q: Query = Query.collection("runs")?
-    q.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .Some(field("distance")), .None)?
-    let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
-    assert docs.len() == 1 && docs[0].path == "runs/a"
-    let .Some(projected) = docs[0].projected else { assert false }
-    assert projected.lookup("distance") == .Some(.Double(0.0))
-    assert projected.lookup("embedding") == .Some(.Vector([1.0, 0.0]))
-    // Projection plus a nested distance field.
-    let q2: Query = Query.collection("runs")?
-    q2.select([field("status")])
-    q2.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .Some(field_path(["meta", "distance"])), .None)?
-    let docs2: Vec<QueryDocument> = execute(s, s.snapshot(), q2)?
-    let .Some(projected2) = docs2[0].projected else { assert false }
-    assert projected2.lookup("status") == .Some(.String("paid"))
-    assert projected2.lookup("embedding") is .None
-    let .Some(.Map(meta)) = projected2.lookup("meta") else { assert false }
-    assert meta.view().lookup("distance") == .Some(.Double(0.0))
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("runs/a", vec_doc("paid", [1.0, 0.0]))?
+        let _ = s.set("runs/b", vec_doc("paid", [0.0, 1.0]))?
+        let q: Query = Query.collection("runs")?
+        q.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .Some(field("distance")), .None)?
+        let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
+        assert docs.len() == 1 && docs[0].path == "runs/a"
+        let .Some(projected) = docs[0].projected else { assert false }
+        assert projected.lookup("distance") == .Some(.Double(0.0))
+        assert projected.lookup("embedding") == .Some(.Vector([1.0, 0.0]))
+        // Projection plus a nested distance field.
+        let q2: Query = Query.collection("runs")?
+        q2.select([field("status")])
+        q2.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .Some(field_path(["meta", "distance"])), .None)?
+        let docs2: Vec<QueryDocument> = execute(s, s.snapshot(), q2)?
+        let .Some(projected2) = docs2[0].projected else { assert false }
+        assert projected2.lookup("status") == .Some(.String("paid"))
+        assert projected2.lookup("embedding") is .None
+        let .Some(.Map(meta)) = projected2.lookup("meta") else { assert false }
+        assert meta.view().lookup("distance") == .Some(.Double(0.0))
+    }
 }
 
 test "vector nearest rejects invalid shapes" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("runs/a", vec_doc("paid", [1.0, 0.0]))?
-    let q: Query = Query.collection("runs")?
-    let bad_field: bool = try { q.find_nearest(.DocumentId, [1.0], .Euclidean, 1, .None, .None)?; false } catch { QueryError.InvalidVectorField => true, _ => ? }
-    assert bad_field
-    let q2: Query = Query.collection("runs")?
-    let bad_result: bool = try { q2.find_nearest(field("embedding"), [1.0], .Euclidean, 1, .Some(.DocumentId), .None)?; false } catch { QueryError.InvalidVectorField => true, _ => ? }
-    assert bad_result
-    let q3: Query = Query.collection("runs")?
-    let bad_dim: bool = try { q3.find_nearest(field("embedding"), Vec.new<f64>(), .Euclidean, 1, .None, .None)?; false } catch { QueryError.InvalidQueryVectorDimension => true, _ => ? }
-    assert bad_dim
-    let big: Vec<f64> = Vec.new<f64>()
-    for _ in 0..2049 { big.push(0.5) }
-    let q4: Query = Query.collection("runs")?
-    let bad_dim2: bool = try { q4.find_nearest(field("embedding"), big, .Euclidean, 1, .None, .None)?; false } catch { QueryError.InvalidQueryVectorDimension => true, _ => ? }
-    assert bad_dim2
-    let q5: Query = Query.collection("runs")?
-    let bad_limit: bool = try { q5.find_nearest(field("embedding"), [1.0], .Euclidean, 0, .None, .None)?; false } catch { QueryError.InvalidVectorLimit => true, _ => ? }
-    assert bad_limit
-    let q6: Query = Query.collection("runs")?
-    let bad_limit2: bool = try { q6.find_nearest(field("embedding"), [1.0], .Euclidean, 1001, .None, .None)?; false } catch { QueryError.InvalidVectorLimit => true, _ => ? }
-    assert bad_limit2
-    let q7: Query = Query.collection("runs")?
-    q7.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .None, .None)?
-    q7.start_after([.Double(0.0)])
-    let bad_cursor: bool = try { let _ = execute_paths(s, s.snapshot(), q7)?; false } catch { QueryError.UnsupportedVectorShape => true, _ => ? }
-    assert bad_cursor
-    let q8: Query = Query.collection("runs")?
-    q8.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .None, .None)?
-    q8.limit_last(1)
-    let bad_last: bool = try { let _ = execute(s, s.snapshot(), q8)?; false } catch { QueryError.UnsupportedVectorShape => true, _ => ? }
-    assert bad_last
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("runs/a", vec_doc("paid", [1.0, 0.0]))?
+        let q: Query = Query.collection("runs")?
+        let bad_field: bool = try { q.find_nearest(.DocumentId, [1.0], .Euclidean, 1, .None, .None)?; false } catch { QueryError.InvalidVectorField => true, _ => ? }
+        assert bad_field
+        let q2: Query = Query.collection("runs")?
+        let bad_result: bool = try { q2.find_nearest(field("embedding"), [1.0], .Euclidean, 1, .Some(.DocumentId), .None)?; false } catch { QueryError.InvalidVectorField => true, _ => ? }
+        assert bad_result
+        let q3: Query = Query.collection("runs")?
+        let bad_dim: bool = try { q3.find_nearest(field("embedding"), Vec.new<f64>(), .Euclidean, 1, .None, .None)?; false } catch { QueryError.InvalidQueryVectorDimension => true, _ => ? }
+        assert bad_dim
+        let big: Vec<f64> = Vec.new<f64>()
+        for _ in 0..2049 { big.push(0.5) }
+        let q4: Query = Query.collection("runs")?
+        let bad_dim2: bool = try { q4.find_nearest(field("embedding"), big, .Euclidean, 1, .None, .None)?; false } catch { QueryError.InvalidQueryVectorDimension => true, _ => ? }
+        assert bad_dim2
+        let q5: Query = Query.collection("runs")?
+        let bad_limit: bool = try { q5.find_nearest(field("embedding"), [1.0], .Euclidean, 0, .None, .None)?; false } catch { QueryError.InvalidVectorLimit => true, _ => ? }
+        assert bad_limit
+        let q6: Query = Query.collection("runs")?
+        let bad_limit2: bool = try { q6.find_nearest(field("embedding"), [1.0], .Euclidean, 1001, .None, .None)?; false } catch { QueryError.InvalidVectorLimit => true, _ => ? }
+        assert bad_limit2
+        let q7: Query = Query.collection("runs")?
+        q7.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .None, .None)?
+        q7.start_after([.Double(0.0)])
+        let bad_cursor: bool = try { let _ = execute_paths(s, s.snapshot(), q7)?; false } catch { QueryError.UnsupportedVectorShape => true, _ => ? }
+        assert bad_cursor
+        let q8: Query = Query.collection("runs")?
+        q8.find_nearest(field("embedding"), [1.0, 0.0], .Euclidean, 1, .None, .None)?
+        q8.limit_last(1)
+        let bad_last: bool = try { let _ = execute(s, s.snapshot(), q8)?; false } catch { QueryError.UnsupportedVectorShape => true, _ => ? }
+        assert bad_last
+    }
 }
 
 test "aggregations count sum and average" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/b", doc_fields(2, "paid", true, [.String("x")]))?
-    let _ = s.set("orders/c", doc_fields(3, "paid", true, [.String("x")]))?
-    let d: Map<str, Value> = doc_fields(0, "paid", true, [.String("x")])
-    d.insert("n", .Double(4.5))
-    let _ = s.set("orders/d", d)?
-    let e: Map<str, Value> = doc_fields(0, "paid", true, [.String("x")])
-    e.insert("n", .String("text"))
-    let _ = s.set("orders/e", e)?
-    let f: Map<str, Value> = Map.new<str, Value>()
-    let _ = s.set("orders/f", f)?
-    let q: Query = Query.collection("orders")?
-    let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
-    let aggs: Vec<Aggregation> = [
-        Aggregation.Count { alias: "total", up_to: .None },
-        Aggregation.Sum { alias: "sum_n", field: field("n") },
-        Aggregation.Average { alias: "avg_n", field: field("n") },
-    ]
-    let result: Map<str, Value> = aggregate(docs, aggs)
-    assert result.lookup("total") == .Some(.Integer(6))
-    assert result.lookup("sum_n") == .Some(.Double(10.5))
-    assert result.lookup("avg_n") == .Some(.Double(2.625))
-    // Integer-only sums stay integers; overflow switches to double.
-    let s2: Store = Store.new("demo/(default)")
-    let _ = s2.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
-    let _ = s2.set("orders/b", doc_fields(2, "paid", true, [.String("x")]))?
-    let q2: Query = Query.collection("orders")?
-    let docs2: Vec<QueryDocument> = execute(s2, s2.snapshot(), q2)?
-    let r2: Map<str, Value> = aggregate(docs2, [Aggregation.Sum { alias: "s", field: field("n") }, Aggregation.Average { alias: "a", field: field("n") }])
-    assert r2.lookup("s") == .Some(.Integer(3))
-    assert r2.lookup("a") == .Some(.Double(1.5))
-    let s3: Store = Store.new("demo/(default)")
-    let _ = s3.set("orders/a", doc_fields(9223372036854775807, "paid", true, [.String("x")]))?
-    let _ = s3.set("orders/b", doc_fields(1, "paid", true, [.String("x")]))?
-    let q3: Query = Query.collection("orders")?
-    let docs3: Vec<QueryDocument> = execute(s3, s3.snapshot(), q3)?
-    let r3: Map<str, Value> = aggregate(docs3, [Aggregation.Sum { alias: "s", field: field("n") }])
-    assert r3.lookup("s") == .Some(.Double(9223372036854775808.0))
-    // No numeric values: sum is 0, average is null.
-    let s4: Store = Store.new("demo/(default)")
-    let _ = s4.set("orders/a", doc_fields(0, "paid", true, [.String("x")]))?
-    let q4: Query = Query.collection("orders")?
-    q4.where(eq_filter("status", .String("missing")))
-    let docs4: Vec<QueryDocument> = execute(s4, s4.snapshot(), q4)?
-    let r4: Map<str, Value> = aggregate(docs4, [Aggregation.Sum { alias: "s", field: field("n") }, Aggregation.Average { alias: "a", field: field("n") }])
-    assert r4.lookup("s") == .Some(.Integer(0))
-    assert r4.lookup("a") == .Some(.Null)
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/b", doc_fields(2, "paid", true, [.String("x")]))?
+        let _ = s.set("orders/c", doc_fields(3, "paid", true, [.String("x")]))?
+        let d: Map<str, Value> = doc_fields(0, "paid", true, [.String("x")])
+        d.insert("n", .Double(4.5))
+        let _ = s.set("orders/d", d)?
+        let e: Map<str, Value> = doc_fields(0, "paid", true, [.String("x")])
+        e.insert("n", .String("text"))
+        let _ = s.set("orders/e", e)?
+        let f: Map<str, Value> = Map.new<str, Value>()
+        let _ = s.set("orders/f", f)?
+        let q: Query = Query.collection("orders")?
+        let docs: Vec<QueryDocument> = execute(s, s.snapshot(), q)?
+        let aggs: Vec<Aggregation> = [
+            Aggregation.Count { alias: "total", up_to: .None },
+            Aggregation.Sum { alias: "sum_n", field: field("n") },
+            Aggregation.Average { alias: "avg_n", field: field("n") },
+        ]
+        let result: Map<str, Value> = aggregate(docs, aggs)
+        assert result.lookup("total") == .Some(.Integer(6))
+        assert result.lookup("sum_n") == .Some(.Double(10.5))
+        assert result.lookup("avg_n") == .Some(.Double(2.625))
+        // Integer-only sums stay integers; overflow switches to double.
+        let s2: Store = Store.new("demo/(default)")
+        let _ = s2.set("orders/a", doc_fields(1, "paid", true, [.String("x")]))?
+        let _ = s2.set("orders/b", doc_fields(2, "paid", true, [.String("x")]))?
+        let q2: Query = Query.collection("orders")?
+        let docs2: Vec<QueryDocument> = execute(s2, s2.snapshot(), q2)?
+        let r2: Map<str, Value> = aggregate(docs2, [Aggregation.Sum { alias: "s", field: field("n") }, Aggregation.Average { alias: "a", field: field("n") }])
+        assert r2.lookup("s") == .Some(.Integer(3))
+        assert r2.lookup("a") == .Some(.Double(1.5))
+        let s3: Store = Store.new("demo/(default)")
+        let _ = s3.set("orders/a", doc_fields(9223372036854775807, "paid", true, [.String("x")]))?
+        let _ = s3.set("orders/b", doc_fields(1, "paid", true, [.String("x")]))?
+        let q3: Query = Query.collection("orders")?
+        let docs3: Vec<QueryDocument> = execute(s3, s3.snapshot(), q3)?
+        let r3: Map<str, Value> = aggregate(docs3, [Aggregation.Sum { alias: "s", field: field("n") }])
+        assert r3.lookup("s") == .Some(.Double(9223372036854775808.0))
+        // No numeric values: sum is 0, average is null.
+        let s4: Store = Store.new("demo/(default)")
+        let _ = s4.set("orders/a", doc_fields(0, "paid", true, [.String("x")]))?
+        let q4: Query = Query.collection("orders")?
+        q4.where(eq_filter("status", .String("missing")))
+        let docs4: Vec<QueryDocument> = execute(s4, s4.snapshot(), q4)?
+        let r4: Map<str, Value> = aggregate(docs4, [Aggregation.Sum { alias: "s", field: field("n") }, Aggregation.Average { alias: "a", field: field("n") }])
+        assert r4.lookup("s") == .Some(.Integer(0))
+        assert r4.lookup("a") == .Some(.Null)
+    }
 }
 
 test "partition splits a collection group evenly" {
-    let s: Store = Store.new("demo/(default)")
-    for i in 0..10 {
-        let path: str = "orders/o"
-        path.push_u64(i)
-        let item: str = path.clone()
-        item.push("/items/i")
-        item.push_u64(i)
-        let _ = s.set(item, doc_fields(i.to_i64(), "paid", true, [.String("x")]))?
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        for i in 0..10 {
+            let path: str = "orders/o"
+            path.push_u64(i)
+            let item: str = path.clone()
+            item.push("/items/i")
+            item.push_u64(i)
+            let _ = s.set(item, doc_fields(i.to_i64(), "paid", true, [.String("x")]))?
+        }
+        let q: Query = Query.collection_group("items")?
+        q.order_by(.DocumentId, .Ascending)
+        let cursors: Vec<PartitionCursor> = partition(s, s.snapshot(), q, 3)?
+        assert cursors.len() == 3
+        let all: Vec<str> = paths_of(s, q)
+        assert all.len() == 10
+        assert cursors[0].values.len() == 1 && !cursors[0].before
+        assert cursors[0].values[0] == .Reference(resource_name("demo/(default)", all[3]))
+        assert cursors[1].values[0] == .Reference(resource_name("demo/(default)", all[6]))
+        assert cursors[2].values[0] == .Reference(resource_name("demo/(default)", all[8]))
+        // Fewer documents than points: one cursor per split.
+        let q2: Query = Query.collection_group("items")?
+        q2.order_by(.DocumentId, .Ascending)
+        q2.limit_first(2)
+        let bad_limit: bool = try { let _ = partition(s, s.snapshot(), q2, 3)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
+        assert bad_limit
+        let q3: Query = Query.collection_group("items")?
+        q3.order_by(.DocumentId, .Ascending)
+        let zero: bool = try { let _ = partition(s, s.snapshot(), q3, 0)?; false } catch { QueryError.InvalidPartitionCount => true, _ => ? }
+        assert zero
+        let q4: Query = Query.collection("orders")?
+        let bad_scope: bool = try { let _ = partition(s, s.snapshot(), q4, 2)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
+        assert bad_scope
+        let q5: Query = Query.collection_group("items")?
+        q5.order_by(.DocumentId, .Ascending)
+        q5.where(eq_filter("status", .String("paid")))
+        let bad_filter: bool = try { let _ = partition(s, s.snapshot(), q5, 2)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
+        assert bad_filter
+        let q6: Query = Query.collection_group("items")?
+        q6.order_by(.DocumentId, .Ascending)
+        q6.under_ancestor("orders/o0")?
+        let bad_ancestor: bool = try { let _ = partition(s, s.snapshot(), q6, 2)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
+        assert bad_ancestor
     }
-    let q: Query = Query.collection_group("items")?
-    q.order_by(.DocumentId, .Ascending)
-    let cursors: Vec<PartitionCursor> = partition(s, s.snapshot(), q, 3)?
-    assert cursors.len() == 3
-    let all: Vec<str> = paths_of(s, q)
-    assert all.len() == 10
-    assert cursors[0].values.len() == 1 && !cursors[0].before
-    assert cursors[0].values[0] == .Reference(resource_name("demo/(default)", all[3]))
-    assert cursors[1].values[0] == .Reference(resource_name("demo/(default)", all[6]))
-    assert cursors[2].values[0] == .Reference(resource_name("demo/(default)", all[8]))
-    // Fewer documents than points: one cursor per split.
-    let q2: Query = Query.collection_group("items")?
-    q2.order_by(.DocumentId, .Ascending)
-    q2.limit_first(2)
-    let bad_limit: bool = try { let _ = partition(s, s.snapshot(), q2, 3)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
-    assert bad_limit
-    let q3: Query = Query.collection_group("items")?
-    q3.order_by(.DocumentId, .Ascending)
-    let zero: bool = try { let _ = partition(s, s.snapshot(), q3, 0)?; false } catch { QueryError.InvalidPartitionCount => true, _ => ? }
-    assert zero
-    let q4: Query = Query.collection("orders")?
-    let bad_scope: bool = try { let _ = partition(s, s.snapshot(), q4, 2)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
-    assert bad_scope
-    let q5: Query = Query.collection_group("items")?
-    q5.order_by(.DocumentId, .Ascending)
-    q5.where(eq_filter("status", .String("paid")))
-    let bad_filter: bool = try { let _ = partition(s, s.snapshot(), q5, 2)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
-    assert bad_filter
-    let q6: Query = Query.collection_group("items")?
-    q6.order_by(.DocumentId, .Ascending)
-    q6.under_ancestor("orders/o0")?
-    let bad_ancestor: bool = try { let _ = partition(s, s.snapshot(), q6, 2)?; false } catch { QueryError.UnsupportedPartitionQuery => true, _ => ? }
-    assert bad_ancestor
 }
 
 test "plan names the candidate source and strategy" {
-    let s: Store = seeded()?
-    let snap: Snapshot = s.snapshot()
-    let q: Query = Query.collection("orders")?
-    let p: QueryPlan = plan(s, snap, q)?
-    assert p.target == "orders" && p.scope == .Collection && p.strategy == .Streaming
-    match p.candidates {
-        .CollectionScan => {}
-        _ => assert false
-    }
-    let q2: Query = Query.collection("orders")?
-    q2.where(name_filter("demo/(default)", "orders/a"))
-    let p2: QueryPlan = plan(s, snap, q2)?
-    match p2.candidates {
-        .DocumentNames { names } => assert names == 1
-        _ => assert false
-    }
-    let q3: Query = Query.collection("orders")?
-    q3.where(eq_filter("status", .String("paid")))
-    let p3: QueryPlan = plan(s, snap, q3)?
-    match p3.candidates {
-        .EqualityIndex { fields } => assert fields.len() == 1 && fields[0] == "status"
-        _ => assert false
-    }
-    let q4: Query = Query.collection("orders")?
-    q4.order_by(field("n"), .Ascending)
-    let p4: QueryPlan = plan(s, snap, q4)?
-    assert p4.strategy == .IndexOrder
-    match p4.candidates {
-        .OrderIndex { field, lookups } => assert field == "n" && lookups.len() == 0
-        _ => assert false
-    }
-    let q5: Query = Query.collection("orders")?
-    q5.where(eq_filter("status", .String("paid")))
-    q5.order_by(field("n"), .Ascending)
-    let p5: QueryPlan = plan(s, snap, q5)?
-    match p5.candidates {
-        .OrderIndex { field, lookups } => assert field == "n" && lookups.len() == 1 && lookups[0] == "status"
-        _ => assert false
-    }
-    let q6: Query = Query.collection_group("items")?
-    let p6: QueryPlan = plan(s, snap, q6)?
-    assert p6.target == "items" && p6.scope == .CollectionGroup
-    match p6.candidates {
-        .CollectionGroupScan { ancestor } => assert ancestor is .None
-        _ => assert false
-    }
-    let q7: Query = Query.all_descendants()
-    let p7: QueryPlan = plan(s, snap, q7)?
-    match p7.candidates {
-        .DescendantKeys { ancestor } => assert ancestor is .None
-        _ => assert false
-    }
-    let q8: Query = Query.collection("orders")?
-    q8.limit_last(2)
-    let p8: QueryPlan = plan(s, snap, q8)?
-    assert p8.strategy == .Buffered
-    let q9: Query = Query.collection("orders")?
-    q9.find_nearest(field("n"), [1.0], .Euclidean, 1, .None, .None)?
-    let p9: QueryPlan = plan(s, snap, q9)?
-    assert p9.strategy == .Buffered
-    // Older snapshots cannot use the latest-only index.
-    let _ = s.set("orders/z", doc_fields(9, "paid", true, [.String("x")]))?
-    let p10: QueryPlan = plan(s, snap, q4)?
-    assert p10.strategy == .Buffered
-    match p10.candidates {
-        .CollectionScan => {}
-        _ => assert false
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let snap: Snapshot = s.snapshot()
+        let q: Query = Query.collection("orders")?
+        let p: QueryPlan = plan(s, snap, q)?
+        assert p.target == "orders" && p.scope == .Collection && p.strategy == .Streaming
+        match p.candidates {
+            .CollectionScan => {}
+            _ => assert false
+        }
+        let q2: Query = Query.collection("orders")?
+        q2.where(name_filter("demo/(default)", "orders/a"))
+        let p2: QueryPlan = plan(s, snap, q2)?
+        match p2.candidates {
+            .DocumentNames { names } => assert names == 1
+            _ => assert false
+        }
+        let q3: Query = Query.collection("orders")?
+        q3.where(eq_filter("status", .String("paid")))
+        let p3: QueryPlan = plan(s, snap, q3)?
+        match p3.candidates {
+            .EqualityIndex { fields } => assert fields.len() == 1 && fields[0] == "status"
+            _ => assert false
+        }
+        let q4: Query = Query.collection("orders")?
+        q4.order_by(field("n"), .Ascending)
+        let p4: QueryPlan = plan(s, snap, q4)?
+        assert p4.strategy == .IndexOrder
+        match p4.candidates {
+            .OrderIndex { field, lookups } => assert field == "n" && lookups.len() == 0
+            _ => assert false
+        }
+        let q5: Query = Query.collection("orders")?
+        q5.where(eq_filter("status", .String("paid")))
+        q5.order_by(field("n"), .Ascending)
+        let p5: QueryPlan = plan(s, snap, q5)?
+        match p5.candidates {
+            .OrderIndex { field, lookups } => assert field == "n" && lookups.len() == 1 && lookups[0] == "status"
+            _ => assert false
+        }
+        let q6: Query = Query.collection_group("items")?
+        let p6: QueryPlan = plan(s, snap, q6)?
+        assert p6.target == "items" && p6.scope == .CollectionGroup
+        match p6.candidates {
+            .CollectionGroupScan { ancestor } => assert ancestor is .None
+            _ => assert false
+        }
+        let q7: Query = Query.all_descendants()
+        let p7: QueryPlan = plan(s, snap, q7)?
+        match p7.candidates {
+            .DescendantKeys { ancestor } => assert ancestor is .None
+            _ => assert false
+        }
+        let q8: Query = Query.collection("orders")?
+        q8.limit_last(2)
+        let p8: QueryPlan = plan(s, snap, q8)?
+        assert p8.strategy == .Buffered
+        let q9: Query = Query.collection("orders")?
+        q9.find_nearest(field("n"), [1.0], .Euclidean, 1, .None, .None)?
+        let p9: QueryPlan = plan(s, snap, q9)?
+        assert p9.strategy == .Buffered
+        // Older snapshots cannot use the latest-only index.
+        let _ = s.set("orders/z", doc_fields(9, "paid", true, [.String("x")]))?
+        let p10: QueryPlan = plan(s, snap, q4)?
+        assert p10.strategy == .Buffered
+        match p10.candidates {
+            .CollectionScan => {}
+            _ => assert false
+        }
     }
 }
 
 test "incremental query maintains a listener view" {
-    let s: Store = seeded()?
-    let q: Query = Query.collection("orders")?
-    q.order_by(field("n"), .Ascending)
-    q.limit_first(2)
-    let iq: Option<IncrementalQuery> = IncrementalQuery.new(q)?
-    let .Some(inc) = iq else { assert false }
-    assert inc.window() == .Some(2)
-    assert inc.in_scope("orders/a") && !inc.in_scope("customers/c1")
-    let .Some(a) = s.current_doc("orders/a") else { assert false }
-    let .Some(b) = s.current_doc("orders/b") else { assert false }
-    assert inc.matches(s, "orders/a", a) && inc.matches(s, "orders/b", b)
-    let ka: Vec<OrderKeyPart> = inc.order_key(s, "orders/a", a)
-    let kb: Vec<OrderKeyPart> = inc.order_key(s, "orders/b", b)
-    // b has n=1, a has n=3.
-    assert inc.compare("orders/b", kb, "orders/a", ka) == .Less
-    assert inc.project(a) is .None
-    // Offset, limit-to-last and nearest need full re-evaluation.
-    let q2: Query = Query.collection("orders")?
-    q2.skip(1)
-    assert IncrementalQuery.new(q2)? is .None
-    let q3: Query = Query.collection("orders")?
-    q3.limit_last(2)
-    assert IncrementalQuery.new(q3)? is .None
-    let q4: Query = Query.collection("orders")?
-    q4.find_nearest(field("n"), [1.0], .Euclidean, 1, .None, .None)?
-    assert IncrementalQuery.new(q4)? is .None
-    // Projection is exposed through project().
-    let q5: Query = Query.collection("orders")?
-    q5.select([field("n")])
-    let .Some(inc5) = IncrementalQuery.new(q5)? else { assert false }
-    let .Some(projected) = inc5.project(a) else { assert false }
-    assert projected.lookup("n") == .Some(.Integer(3))
-    assert projected.lookup("status") is .None
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = seeded()?
+        let q: Query = Query.collection("orders")?
+        q.order_by(field("n"), .Ascending)
+        q.limit_first(2)
+        let iq: Option<IncrementalQuery> = IncrementalQuery.new(q)?
+        let .Some(inc) = iq else { assert false }
+        assert inc.window() == .Some(2)
+        assert inc.in_scope("orders/a") && !inc.in_scope("customers/c1")
+        let .Some(a) = s.current_doc("orders/a") else { assert false }
+        let .Some(b) = s.current_doc("orders/b") else { assert false }
+        assert inc.matches(s, "orders/a", a) && inc.matches(s, "orders/b", b)
+        let ka: Vec<OrderKeyPart> = inc.order_key(s, "orders/a", a)
+        let kb: Vec<OrderKeyPart> = inc.order_key(s, "orders/b", b)
+        // b has n=1, a has n=3.
+        assert inc.compare("orders/b", kb, "orders/a", ka) == .Less
+        assert inc.project(a) is .None
+        // Offset, limit-to-last and nearest need full re-evaluation.
+        let q2: Query = Query.collection("orders")?
+        q2.skip(1)
+        assert IncrementalQuery.new(q2)? is .None
+        let q3: Query = Query.collection("orders")?
+        q3.limit_last(2)
+        assert IncrementalQuery.new(q3)? is .None
+        let q4: Query = Query.collection("orders")?
+        q4.find_nearest(field("n"), [1.0], .Euclidean, 1, .None, .None)?
+        assert IncrementalQuery.new(q4)? is .None
+        // Projection is exposed through project().
+        let q5: Query = Query.collection("orders")?
+        q5.select([field("n")])
+        let .Some(inc5) = IncrementalQuery.new(q5)? else { assert false }
+        let .Some(projected) = inc5.project(a) else { assert false }
+        assert projected.lookup("n") == .Some(.Integer(3))
+        assert projected.lookup("status") is .None
+    }
 }

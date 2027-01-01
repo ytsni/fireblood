@@ -4,7 +4,7 @@ priv fn empty_fields() -> Map<str, Value> {
     Map.new<str, Value>()
 }
 
-priv fn set_with(mut store: Store, path: str, move fields: Map<str, Value>, move transforms: Vec<FieldTransform>) -> CommitResult fails { CommitError } {
+priv fn set_with(mut store: Store, path: str, move fields: Map<str, Value>, move transforms: Vec<FieldTransform>) -> CommitResult needs { std.sys.Clock } fails { CommitError } {
     let writes: Vec<Write> = [Write.Set { key: DocumentKey { path: path.clone() }, fields, transforms, precondition: .None }]
     store.commit(writes)?
 }
@@ -15,237 +15,255 @@ priv fn field_of(store: Store, path: str, name: str) -> Value {
 }
 
 test "increment adds numbers and replaces missing or non-numeric fields" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("n", .Integer(10))
-    f.insert("d", .Double(1.5))
-    f.insert("text", .String("x"))
-    let ts: Vec<FieldTransform> = [
-        transform("n", .Increment(.Integer(5))),
-        transform("d", .Increment(.Integer(2))),
-        transform("missing", .Increment(.Integer(7))),
-        transform("text", .Increment(.Integer(3))),
-        transform("mixed", .Increment(.Double(2.5))),
-    ]
-    let _ = set_with(mut s, "orders/a", f, ts)?
-    assert field_of(s, "orders/a", "n") == .Integer(15)
-    assert field_of(s, "orders/a", "d") == .Double(3.5)
-    assert field_of(s, "orders/a", "missing") == .Integer(7)
-    assert field_of(s, "orders/a", "text") == .Integer(3)
-    assert field_of(s, "orders/a", "mixed") == .Double(2.5)
-    // Integer overflow saturates.
-    let f2: Map<str, Value> = empty_fields()
-    f2.insert("n", .Integer(9223372036854775807))
-    let _ = set_with(mut s, "orders/b", f2, [transform("n", .Increment(.Integer(1)))])?
-    assert field_of(s, "orders/b", "n") == .Integer(9223372036854775807)
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("n", .Integer(10))
+        f.insert("d", .Double(1.5))
+        f.insert("text", .String("x"))
+        let ts: Vec<FieldTransform> = [
+            transform("n", .Increment(.Integer(5))),
+            transform("d", .Increment(.Integer(2))),
+            transform("missing", .Increment(.Integer(7))),
+            transform("text", .Increment(.Integer(3))),
+            transform("mixed", .Increment(.Double(2.5))),
+        ]
+        let _ = set_with(mut s, "orders/a", f, ts)?
+        assert field_of(s, "orders/a", "n") == .Integer(15)
+        assert field_of(s, "orders/a", "d") == .Double(3.5)
+        assert field_of(s, "orders/a", "missing") == .Integer(7)
+        assert field_of(s, "orders/a", "text") == .Integer(3)
+        assert field_of(s, "orders/a", "mixed") == .Double(2.5)
+        // Integer overflow saturates.
+        let f2: Map<str, Value> = empty_fields()
+        f2.insert("n", .Integer(9223372036854775807))
+        let _ = set_with(mut s, "orders/b", f2, [transform("n", .Increment(.Integer(1)))])?
+        assert field_of(s, "orders/b", "n") == .Integer(9223372036854775807)
+    }
 }
 
 test "invalid numeric transform operand fails the whole batch" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("n", .Integer(1))
-    let writes: Vec<Write> = [
-        Write.Set { key: DocumentKey { path: "orders/a" }, fields: f, transforms: Vec.new<FieldTransform>(), precondition: .None },
-        Write.Set { key: DocumentKey { path: "orders/b" }, fields: empty_fields(), transforms: [transform("n", .Increment(.String("bad")))], precondition: .None },
-    ]
-    let bad: bool = try { let _ = s.commit(writes)?; false } catch {
-        CommitError.InvalidNumericTransformOperand { .. } => true,
-        CommitError.AlreadyExists { .. } => false,
-        CommitError.ExistencePrecondition { .. } => false,
-        CommitError.UpdateTimePrecondition { .. } => false,
-        CommitError.InvalidPath { .. } => false,
-        CommitError.RevisionExhausted => false,
-        CommitError.PersistenceUnavailable { .. } => false,
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("n", .Integer(1))
+        let writes: Vec<Write> = [
+            Write.Set { key: DocumentKey { path: "orders/a" }, fields: f, transforms: Vec.new<FieldTransform>(), precondition: .None },
+            Write.Set { key: DocumentKey { path: "orders/b" }, fields: empty_fields(), transforms: [transform("n", .Increment(.String("bad")))], precondition: .None },
+        ]
+        let bad: bool = try { let _ = s.commit(writes)?; false } catch {
+            CommitError.InvalidNumericTransformOperand { .. } => true,
+            CommitError.AlreadyExists { .. } => false,
+            CommitError.ExistencePrecondition { .. } => false,
+            CommitError.UpdateTimePrecondition { .. } => false,
+            CommitError.InvalidPath { .. } => false,
+            CommitError.RevisionExhausted => false,
+            CommitError.PersistenceUnavailable { .. } => false,
+        }
+        assert bad
+        assert !s.exists("orders/a")
+        assert !s.exists("orders/b")
     }
-    assert bad
-    assert !s.exists("orders/a")
-    assert !s.exists("orders/b")
 }
 
-test "server timestamp uses the commit revision" {
-    let s: Store = Store.new("demo/(default)")
-    let _ = set_with(mut s, "orders/a", empty_fields(), [transform("at", .ServerTimestamp)])?
-    let r1: CommitResult = set_with(mut s, "orders/a", empty_fields(), [transform("at", .ServerTimestamp)])?
-    assert field_of(s, "orders/a", "at") == .Timestamp(Timestamp { seconds: r1.revision.to_i64(), nanos: 0 })
+test "server timestamp uses the commit time" {
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let _ = set_with(mut s, "orders/a", empty_fields(), [transform("at", .ServerTimestamp)])?
+        let r1: CommitResult = set_with(mut s, "orders/a", empty_fields(), [transform("at", .ServerTimestamp)])?
+        assert field_of(s, "orders/a", "at") == .Timestamp(s.commit_time(r1.revision))
+    }
 }
 
 test "array union and remove use value equality" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("tags", .Array([.String("a"), .String("b")]))
-    f.insert("nums", .Array([.Integer(1), .Double(2.0)]))
-    let ts: Vec<FieldTransform> = [
-        transform("tags", .ArrayUnion([.String("b"), .String("c")])),
-        transform("nums", .ArrayUnion([.Double(1.0), .Integer(3)])),
-        transform("fresh", .ArrayUnion([.String("x"), .String("x")])),
-    ]
-    let _ = set_with(mut s, "orders/a", f, ts)?
-    assert field_of(s, "orders/a", "tags") == .Array([.String("a"), .String("b"), .String("c")])
-    assert field_of(s, "orders/a", "nums") == .Array([.Integer(1), .Double(2.0), .Integer(3)])
-    assert field_of(s, "orders/a", "fresh") == .Array([.String("x")])
-    let f2: Map<str, Value> = empty_fields()
-    f2.insert("tags", .Array([.String("a"), .String("b"), .String("c")]))
-    f2.insert("nums", .Array([.Integer(1), .Double(2.0), .Integer(3)]))
-    let ts2: Vec<FieldTransform> = [
-        transform("tags", .ArrayRemove([.String("a"), .String("z")])),
-        transform("nums", .ArrayRemove([.Double(1.0)])),
-        transform("missing", .ArrayRemove([.String("q")])),
-    ]
-    let _ = set_with(mut s, "orders/a", f2, ts2)?
-    assert field_of(s, "orders/a", "tags") == .Array([.String("b"), .String("c")])
-    assert field_of(s, "orders/a", "nums") == .Array([.Double(2.0), .Integer(3)])
-    assert field_of(s, "orders/a", "missing") == .Array(Vec.new<Value>())
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("tags", .Array([.String("a"), .String("b")]))
+        f.insert("nums", .Array([.Integer(1), .Double(2.0)]))
+        let ts: Vec<FieldTransform> = [
+            transform("tags", .ArrayUnion([.String("b"), .String("c")])),
+            transform("nums", .ArrayUnion([.Double(1.0), .Integer(3)])),
+            transform("fresh", .ArrayUnion([.String("x"), .String("x")])),
+        ]
+        let _ = set_with(mut s, "orders/a", f, ts)?
+        assert field_of(s, "orders/a", "tags") == .Array([.String("a"), .String("b"), .String("c")])
+        assert field_of(s, "orders/a", "nums") == .Array([.Integer(1), .Double(2.0), .Integer(3)])
+        assert field_of(s, "orders/a", "fresh") == .Array([.String("x")])
+        let f2: Map<str, Value> = empty_fields()
+        f2.insert("tags", .Array([.String("a"), .String("b"), .String("c")]))
+        f2.insert("nums", .Array([.Integer(1), .Double(2.0), .Integer(3)]))
+        let ts2: Vec<FieldTransform> = [
+            transform("tags", .ArrayRemove([.String("a"), .String("z")])),
+            transform("nums", .ArrayRemove([.Double(1.0)])),
+            transform("missing", .ArrayRemove([.String("q")])),
+        ]
+        let _ = set_with(mut s, "orders/a", f2, ts2)?
+        assert field_of(s, "orders/a", "tags") == .Array([.String("b"), .String("c")])
+        assert field_of(s, "orders/a", "nums") == .Array([.Double(2.0), .Integer(3)])
+        assert field_of(s, "orders/a", "missing") == .Array(Vec.new<Value>())
+    }
 }
 
 test "maximum and minimum bound numeric fields" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("hi", .Integer(5))
-    f.insert("lo", .Integer(5))
-    f.insert("text", .String("x"))
-    let ts: Vec<FieldTransform> = [
-        transform("hi", .Maximum(.Integer(9))),
-        transform("lo", .Minimum(.Integer(2))),
-        transform("text", .Maximum(.Integer(4))),
-        transform("fresh", .Minimum(.Double(1.5))),
-    ]
-    let _ = set_with(mut s, "orders/a", f, ts)?
-    assert field_of(s, "orders/a", "hi") == .Integer(9)
-    assert field_of(s, "orders/a", "lo") == .Integer(2)
-    assert field_of(s, "orders/a", "text") == .Integer(4)
-    assert field_of(s, "orders/a", "fresh") == .Double(1.5)
-    // NaN keeps the current value for maximum and the operand for minimum.
-    let nan: f64 = 0.0 / 0.0
-    let f2: Map<str, Value> = empty_fields()
-    f2.insert("v", .Double(nan))
-    let _ = set_with(mut s, "orders/b", f2, [transform("v", .Maximum(.Integer(1)))])?
-    let v: Value = field_of(s, "orders/b", "v")
-    let v_nan: bool = match v { .Double(d) => d.is_nan(), _ => false }
-    assert v_nan
-    let f3: Map<str, Value> = empty_fields()
-    f3.insert("v", .Integer(1))
-    let _ = set_with(mut s, "orders/c", f3, [transform("v", .Minimum(.Double(nan)))])?
-    let v3: Value = field_of(s, "orders/c", "v")
-    let v3_nan: bool = match v3 { .Double(d) => d.is_nan(), _ => false }
-    assert v3_nan
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("hi", .Integer(5))
+        f.insert("lo", .Integer(5))
+        f.insert("text", .String("x"))
+        let ts: Vec<FieldTransform> = [
+            transform("hi", .Maximum(.Integer(9))),
+            transform("lo", .Minimum(.Integer(2))),
+            transform("text", .Maximum(.Integer(4))),
+            transform("fresh", .Minimum(.Double(1.5))),
+        ]
+        let _ = set_with(mut s, "orders/a", f, ts)?
+        assert field_of(s, "orders/a", "hi") == .Integer(9)
+        assert field_of(s, "orders/a", "lo") == .Integer(2)
+        assert field_of(s, "orders/a", "text") == .Integer(4)
+        assert field_of(s, "orders/a", "fresh") == .Double(1.5)
+        // NaN keeps the current value for maximum and the operand for minimum.
+        let nan: f64 = 0.0 / 0.0
+        let f2: Map<str, Value> = empty_fields()
+        f2.insert("v", .Double(nan))
+        let _ = set_with(mut s, "orders/b", f2, [transform("v", .Maximum(.Integer(1)))])?
+        let v: Value = field_of(s, "orders/b", "v")
+        let v_nan: bool = match v { .Double(d) => d.is_nan(), _ => false }
+        assert v_nan
+        let f3: Map<str, Value> = empty_fields()
+        f3.insert("v", .Integer(1))
+        let _ = set_with(mut s, "orders/c", f3, [transform("v", .Minimum(.Double(nan)))])?
+        let v3: Value = field_of(s, "orders/c", "v")
+        let v3_nan: bool = match v3 { .Double(d) => d.is_nan(), _ => false }
+        assert v3_nan
+    }
 }
 
 test "patch applies the update mask then transforms" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("a", .Integer(1))
-    f.insert("b", .Integer(2))
-    let nested: Map<str, Value> = empty_fields()
-    nested.insert("x", .Integer(10))
-    nested.insert("y", .Integer(20))
-    f.insert("m", .Map(Box.new(nested)))
-    let _ = s.set("orders/a", f)?
-    let patch: Map<str, Value> = empty_fields()
-    patch.insert("a", .Integer(100))
-    let nested_patch: Map<str, Value> = empty_fields()
-    nested_patch.insert("x", .Integer(11))
-    patch.insert("m", .Map(Box.new(nested_patch)))
-    let writes: Vec<Write> = [Write.Patch {
-        key: DocumentKey { path: "orders/a" }
-        fields: patch
-        update_mask: [["a"], ["b"], ["m", "x"], ["m", "y"]]
-        transforms: [transform("a", .Increment(.Integer(1)))]
-        precondition: .None
-    }]
-    let _ = s.commit(writes)?
-    let .Some(doc) = s.current_doc("orders/a") else { assert false }
-    assert doc.fields.get("a")? == .Integer(101)
-    assert doc.fields.lookup("b") is .None
-    let .Some(.Map(m)) = doc.fields.lookup("m") else { assert false }
-    assert m.view().get("x")? == .Integer(11)
-    assert m.view().lookup("y") is .None
-    // Patch creates a missing document.
-    let create: Map<str, Value> = empty_fields()
-    create.insert("v", .Integer(7))
-    let w2: Vec<Write> = [Write.Patch {
-        key: DocumentKey { path: "orders/new" }
-        fields: create
-        update_mask: [["v"]]
-        transforms: Vec.new<FieldTransform>()
-        precondition: .None
-    }]
-    let _ = s.commit(w2)?
-    assert field_of(s, "orders/new", "v") == .Integer(7)
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("a", .Integer(1))
+        f.insert("b", .Integer(2))
+        let nested: Map<str, Value> = empty_fields()
+        nested.insert("x", .Integer(10))
+        nested.insert("y", .Integer(20))
+        f.insert("m", .Map(Box.new(nested)))
+        let _ = s.set("orders/a", f)?
+        let patch: Map<str, Value> = empty_fields()
+        patch.insert("a", .Integer(100))
+        let nested_patch: Map<str, Value> = empty_fields()
+        nested_patch.insert("x", .Integer(11))
+        patch.insert("m", .Map(Box.new(nested_patch)))
+        let writes: Vec<Write> = [Write.Patch {
+            key: DocumentKey { path: "orders/a" }
+            fields: patch
+            update_mask: [["a"], ["b"], ["m", "x"], ["m", "y"]]
+            transforms: [transform("a", .Increment(.Integer(1)))]
+            precondition: .None
+        }]
+        let _ = s.commit(writes)?
+        let .Some(doc) = s.current_doc("orders/a") else { assert false }
+        assert doc.fields.get("a")? == .Integer(101)
+        assert doc.fields.lookup("b") is .None
+        let .Some(.Map(m)) = doc.fields.lookup("m") else { assert false }
+        assert m.view().get("x")? == .Integer(11)
+        assert m.view().lookup("y") is .None
+        // Patch creates a missing document.
+        let create: Map<str, Value> = empty_fields()
+        create.insert("v", .Integer(7))
+        let w2: Vec<Write> = [Write.Patch {
+            key: DocumentKey { path: "orders/new" }
+            fields: create
+            update_mask: [["v"]]
+            transforms: Vec.new<FieldTransform>()
+            precondition: .None
+        }]
+        let _ = s.commit(w2)?
+        assert field_of(s, "orders/new", "v") == .Integer(7)
+    }
 }
 
 test "verify checks a precondition without mutating" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("n", .Integer(1))
-    let _ = s.set("orders/a", f)?
-    let before: Document = s.current_doc("orders/a") ?? Document { fields: empty_fields(), create_time: Timestamp { seconds: 0, nanos: 0 }, update_time: Timestamp { seconds: 0, nanos: 0 } }
-    let ok: Vec<Write> = [Write.Verify { key: DocumentKey { path: "orders/a" }, precondition: .Exists(true) }]
-    let r: CommitResult = s.commit(ok)?
-    assert r.changed == 0
-    let after: Document = s.current_doc("orders/a") ?? before
-    assert after.update_time == before.update_time
-    let bad: Vec<Write> = [Write.Verify { key: DocumentKey { path: "orders/missing" }, precondition: .Exists(true) }]
-    let missing: bool = try { let _ = s.commit(bad)?; false } catch {
-        CommitError.ExistencePrecondition { .. } => true,
-        CommitError.AlreadyExists { .. } => false,
-        CommitError.UpdateTimePrecondition { .. } => false,
-        CommitError.InvalidNumericTransformOperand { .. } => false,
-        CommitError.InvalidPath { .. } => false,
-        CommitError.RevisionExhausted => false,
-        CommitError.PersistenceUnavailable { .. } => false,
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("n", .Integer(1))
+        let _ = s.set("orders/a", f)?
+        let before: Document = s.current_doc("orders/a") ?? Document { fields: empty_fields(), create_time: Timestamp { seconds: 0, nanos: 0 }, update_time: Timestamp { seconds: 0, nanos: 0 } }
+        let ok: Vec<Write> = [Write.Verify { key: DocumentKey { path: "orders/a" }, precondition: .Exists(true) }]
+        let r: CommitResult = s.commit(ok)?
+        assert r.changed == 0
+        let after: Document = s.current_doc("orders/a") ?? before
+        assert after.update_time == before.update_time
+        let bad: Vec<Write> = [Write.Verify { key: DocumentKey { path: "orders/missing" }, precondition: .Exists(true) }]
+        let missing: bool = try { let _ = s.commit(bad)?; false } catch {
+            CommitError.ExistencePrecondition { .. } => true,
+            CommitError.AlreadyExists { .. } => false,
+            CommitError.UpdateTimePrecondition { .. } => false,
+            CommitError.InvalidNumericTransformOperand { .. } => false,
+            CommitError.InvalidPath { .. } => false,
+            CommitError.RevisionExhausted => false,
+            CommitError.PersistenceUnavailable { .. } => false,
+        }
+        assert missing
     }
-    assert missing
 }
 
 test "array union and remove use exact value equality" {
-    let s: Store = Store.new("demo/(default)")
-    let long_a: str = "x"
-    for _ in 0..1500 { long_a.push("x") }
-    let long_b: str = long_a.clone()
-    long_b.push("b")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("tags", .Array([.String(long_a.clone())]))
-    let _ = set_with(mut s, "orders/a", f, [transform("tags", .ArrayUnion([.String(long_b.clone())]))])?
-    let .Some(doc) = s.current_doc("orders/a") else { assert false }
-    let .Some(.Array(tags)) = doc.fields.lookup("tags") else { assert false }
-    assert tags.len() == 2
-    // References compare byte for byte, not by numeric id value.
-    let f2: Map<str, Value> = empty_fields()
-    f2.insert("refs", .Array([.Reference("orders/__id5__")]))
-    let _ = set_with(mut s, "orders/b", f2, [transform("refs", .ArrayUnion([.Reference("orders/__id05__")]))])?
-    let .Some(doc2) = s.current_doc("orders/b") else { assert false }
-    let .Some(.Array(refs)) = doc2.fields.lookup("refs") else { assert false }
-    assert refs.len() == 2
-    // ArrayRemove removes only exact matches.
-    let f3: Map<str, Value> = empty_fields()
-    f3.insert("tags", .Array([.String(long_a.clone()), .String(long_b.clone())]))
-    let _ = set_with(mut s, "orders/a", f3, [transform("tags", .ArrayRemove([.String(long_b.clone())]))])?
-    let .Some(doc3) = s.current_doc("orders/a") else { assert false }
-    let .Some(.Array(tags3)) = doc3.fields.lookup("tags") else { assert false }
-    assert tags3.len() == 1
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let long_a: str = "x"
+        for _ in 0..1500 { long_a.push("x") }
+        let long_b: str = long_a.clone()
+        long_b.push("b")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("tags", .Array([.String(long_a.clone())]))
+        let _ = set_with(mut s, "orders/a", f, [transform("tags", .ArrayUnion([.String(long_b.clone())]))])?
+        let .Some(doc) = s.current_doc("orders/a") else { assert false }
+        let .Some(.Array(tags)) = doc.fields.lookup("tags") else { assert false }
+        assert tags.len() == 2
+        // References compare byte for byte, not by numeric id value.
+        let f2: Map<str, Value> = empty_fields()
+        f2.insert("refs", .Array([.Reference("orders/__id5__")]))
+        let _ = set_with(mut s, "orders/b", f2, [transform("refs", .ArrayUnion([.Reference("orders/__id05__")]))])?
+        let .Some(doc2) = s.current_doc("orders/b") else { assert false }
+        let .Some(.Array(refs)) = doc2.fields.lookup("refs") else { assert false }
+        assert refs.len() == 2
+        // ArrayRemove removes only exact matches.
+        let f3: Map<str, Value> = empty_fields()
+        f3.insert("tags", .Array([.String(long_a.clone()), .String(long_b.clone())]))
+        let _ = set_with(mut s, "orders/a", f3, [transform("tags", .ArrayRemove([.String(long_b.clone())]))])?
+        let .Some(doc3) = s.current_doc("orders/a") else { assert false }
+        let .Some(.Array(tags3)) = doc3.fields.lookup("tags") else { assert false }
+        assert tags3.len() == 1
+    }
 }
 
 test "transform results capture each operation in order" {
-    let s: Store = Store.new("demo/(default)")
-    let f: Map<str, Value> = empty_fields()
-    f.insert("n", .Integer(0))
-    let writes: Vec<Write> = [Write.Set {
-        key: DocumentKey { path: "orders/a" }
-        fields: f
-        transforms: [
-            transform("n", .Increment(.Integer(1))),
-            transform("n", .Increment(.Integer(1))),
-            transform("tags", .ArrayUnion([.String("x")])),
-        ]
-        precondition: .None
-    }]
-    let (result, outcomes) = s.commit_with_outcomes(writes)?
-    assert result.changed == 1
-    assert outcomes.len() == 1
-    let tr: Vec<Value> = outcomes[0].transform_results
-    assert tr.len() == 3
-    assert tr[0] == .Integer(1)
-    assert tr[1] == .Integer(2)
-    assert tr[2] == .Null
-    assert field_of(s, "orders/a", "n") == .Integer(2)
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let f: Map<str, Value> = empty_fields()
+        f.insert("n", .Integer(0))
+        let writes: Vec<Write> = [Write.Set {
+            key: DocumentKey { path: "orders/a" }
+            fields: f
+            transforms: [
+                transform("n", .Increment(.Integer(1))),
+                transform("n", .Increment(.Integer(1))),
+                transform("tags", .ArrayUnion([.String("x")])),
+            ]
+            precondition: .None
+        }]
+        let (result, outcomes) = s.commit_with_outcomes(writes)?
+        assert result.changed == 1
+        assert outcomes.len() == 1
+        let tr: Vec<Value> = outcomes[0].transform_results
+        assert tr.len() == 3
+        assert tr[0] == .Integer(1)
+        assert tr[1] == .Integer(2)
+        assert tr[2] == .Null
+        assert field_of(s, "orders/a", "n") == .Integer(2)
+    }
 }

@@ -1715,6 +1715,36 @@ priv fn grpc_current_revision(state: view std.sync.Shared<std.sync.Mutex<ServerS
     rev
 }
 
+priv fn grpc_commit_time(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str, revision: u64, call_deadline: Option<u64>) -> Option<Timestamp> needs { std.sys.Fs, std.sys.Clock } {
+    let (project, db) = grpc_database_target(database)
+    if project.len() == 0 { return .None }
+    let mut_deadline: u64 = std.perf.now_ns() + 10_000_000_000
+    let deadline: u64 = match call_deadline {
+        .Some(at) => if at < mut_deadline { at } else { mut_deadline },
+        .None => mut_deadline
+    }
+    let out: Option<Timestamp> = .None
+    while std.perf.now_ns() < deadline {
+        let attempt: Option<Option<Timestamp>> = std.sync.Shared.try_with_mutex(state, { mut server =>
+            let tenant: EmulatorState = try { server_enter_tenant(mut server, project, db)? } catch { e => { let _ = e; return .None } }
+            let t: Timestamp = tenant.store.commit_time(revision)
+            server_leave_tenant(mut server, project, db, move tenant)
+            .Some(t)
+        })
+        match attempt {
+            .Some(t) => { out = t; break }
+            .None => std.time.sleep(std.time.millis(1))
+        }
+    }
+    out
+}
+
+priv fn grpc_read_time(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str, revision: u64, call_deadline: Option<u64>) -> Timestamp needs { std.sys.Fs, std.sys.Clock } {
+    let t: Timestamp = grpc_commit_time(state, database, revision, call_deadline) ?? Timestamp { seconds: revision.to_i64(), nanos: 0 }
+    if t.seconds == 0 && t.nanos == 0 { return Timestamp { seconds: 0, nanos: 1 } }
+    t
+}
+
 priv fn grpc_resume_token(revision: u64) -> str {
     let text: str = "fb-"
     text.push_u64(revision)
@@ -1724,7 +1754,7 @@ priv fn grpc_resume_token(revision: u64) -> str {
 priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str, target: std.json.Value, call: GrpcCall, revision: u64) -> (Vec<str>, Vec<std.json.Value>, u64, Option<(i64, str)>) needs { std.sys.Fs, std.sys.Clock } {
     let paths: Vec<str> = Vec.new<str>()
     let docs: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
+    let read_time: str = format_timestamp(grpc_commit_time(state, database, revision, call.deadline) ?? Timestamp { seconds: revision.to_i64(), nanos: 0 })
     match target.get_view("query") {
         .Some(q) => {
             let sq: std.json.Value = (q.get("structuredQuery") ?? .Null).clone()
@@ -2106,7 +2136,7 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
         let b: Vec<u8> = try { pb_encode_listen_response(resp.finish())? } catch { e => { let _ = e; continue } }
         grpc_stream_send(mut conn, stream, mut output, mut calls, b)
     }
-    let read_time: str = format_timestamp(webchannel_read_time(revision))
+    let read_time: str = format_timestamp(grpc_read_time(state, database, revision, call.deadline))
     let cur_resp = std.json.object()
     let cur_tc = std.json.object()
     cur_tc.push("targetChangeType", .Str { value: "CURRENT" })
@@ -2218,10 +2248,10 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
                     // Internal existence check: admin bypass so a deleted document
                     // is reported as documentDelete even when rules read resource.data.
                     let admin_ctx: GrpcCall = GrpcCall { deadline: ctx.deadline, auth: "Bearer owner", encoding: ctx.encoding }
-                    let read_time: str = format_timestamp(Timestamp { seconds: current_rev.to_i64(), nanos: 0 })
+                    let read_time: str = format_timestamp(grpc_commit_time(state, database, current_rev, call_state.deadline) ?? Timestamp { seconds: current_rev.to_i64(), nanos: 0 })
                     let (st, _) = grpc_rest_call(state, "GET", "/v1/${path}", "readTime=${read_time}", Vec.new<u8>(), admin_ctx)
                     let resp = std.json.object()
-                    let obs_time: str = format_timestamp(webchannel_read_time(revision))
+                    let obs_time: str = format_timestamp(grpc_read_time(state, database, revision, call_state.deadline))
                     if st == 404 {
                         let dd = std.json.object()
                         dd.push("document", .Str { value: path.clone() })
@@ -2253,7 +2283,7 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
             let resp = std.json.object()
             let tc = std.json.object()
             tc.push("resumeToken", .Str { value: grpc_resume_token(revision) })
-            tc.push("readTime", .Str { value: format_timestamp(webchannel_read_time(revision)) })
+            tc.push("readTime", .Str { value: format_timestamp(grpc_read_time(state, database, revision, call_state.deadline)) })
             resp.push("targetChange", tc.finish())
             let b: Vec<u8> = try { pb_encode_listen_response(resp.finish())? } catch { e => { let _ = e; Vec.new<u8>() } }
             if b.len() > 0 { grpc_stream_send(mut conn, stream, mut output, mut calls, b) }

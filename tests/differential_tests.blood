@@ -195,7 +195,7 @@ priv fn brute_force_paths(store: Store, snapshot: Snapshot, query: Query) -> Vec
     out
 }
 
-priv fn random_write(mut rng: DiffRng, mut store: Store) -> () fails { CommitError } {
+priv fn random_write(mut rng: DiffRng, mut store: Store) -> () needs { std.sys.Clock } fails { CommitError } {
     let op: u64 = below(mut rng, 10)
     let idx: u64 = below(mut rng, 14)
     let path: str = "orders/d"
@@ -219,42 +219,44 @@ priv fn random_write(mut rng: DiffRng, mut store: Store) -> () fails { CommitErr
 }
 
 test "randomized queries match brute force scan" {
-    let store: Store = Store.new("demo/(default)")
-    let rng: DiffRng = DiffRng.new(0x0f1e2d3c4b5a6978)
-    for i in 0..12 {
-        let path: str = "orders/d"
-        path.push_u64(i)
-        let _ = store.set(path, rand_fields(mut rng))?
-    }
-    for _ in 0..40 {
-        random_write(mut rng, mut store)?
-        for _ in 0..8 {
-            let snap: Snapshot = store.snapshot()
-            let q: Query = Query.collection("orders")?
-            add_random_filter(mut rng, mut q, store)
-            add_random_orders(mut rng, mut q)
-            add_random_cursor(mut rng, mut q, store, snap)
-            add_random_window(mut rng, mut q)
-            let got_opt: Option<Vec<str>> = try { .Some(execute_paths(store, snap, q)?) } catch { e => { let _ = e; .None } }
-            let want_opt: Option<Vec<str>> = try { .Some(brute_force_paths(store, snap, q)?) } catch { e => { let _ = e; .None } }
-            if got_opt is .None || want_opt is .None {
-                // Invalid queries (such as a name order with an inequality) must be
-                // rejected by both paths.
-                assert got_opt is .None && want_opt is .None
-                continue
-            }
-            let .Some(got) = got_opt else { continue }
-            let .Some(want) = want_opt else { continue }
-            assert got.len() == want.len()
-            for i in 0..got.len() {
-                assert got[i] == want[i]
-            }
-            let c: u64 = count(store, snap, q)?
-            assert c == want.len()
-            let docs: Vec<QueryDocument> = execute(store, snap, q)?
-            assert docs.len() == got.len()
-            for i in 0..docs.len() {
-                assert docs[i].path == got[i]
+    provide { std.sys.Clock.Fixed } {
+        let store: Store = Store.new("demo/(default)")
+        let rng: DiffRng = DiffRng.new(0x0f1e2d3c4b5a6978)
+        for i in 0..12 {
+            let path: str = "orders/d"
+            path.push_u64(i)
+            let _ = store.set(path, rand_fields(mut rng))?
+        }
+        for _ in 0..40 {
+            random_write(mut rng, mut store)?
+            for _ in 0..8 {
+                let snap: Snapshot = store.snapshot()
+                let q: Query = Query.collection("orders")?
+                add_random_filter(mut rng, mut q, store)
+                add_random_orders(mut rng, mut q)
+                add_random_cursor(mut rng, mut q, store, snap)
+                add_random_window(mut rng, mut q)
+                let got_opt: Option<Vec<str>> = try { .Some(execute_paths(store, snap, q)?) } catch { e => { let _ = e; .None } }
+                let want_opt: Option<Vec<str>> = try { .Some(brute_force_paths(store, snap, q)?) } catch { e => { let _ = e; .None } }
+                if got_opt is .None || want_opt is .None {
+                    // Invalid queries (such as a name order with an inequality) must be
+                    // rejected by both paths.
+                    assert got_opt is .None && want_opt is .None
+                    continue
+                }
+                let .Some(got) = got_opt else { continue }
+                let .Some(want) = want_opt else { continue }
+                assert got.len() == want.len()
+                for i in 0..got.len() {
+                    assert got[i] == want[i]
+                }
+                let c: u64 = count(store, snap, q)?
+                assert c == want.len()
+                let docs: Vec<QueryDocument> = execute(store, snap, q)?
+                assert docs.len() == got.len()
+                for i in 0..docs.len() {
+                    assert docs[i].path == got[i]
+                }
             }
         }
     }
@@ -274,40 +276,42 @@ priv fn record_state(store: Store) -> Map<str, Option<Map<str, Value>>> {
 }
 
 test "randomized writes keep MVCC history consistent" {
-    let store: Store = Store.new("demo/(default)")
-    let rng: DiffRng = DiffRng.new(0x1122334455667788)
-    let states: Vec<Map<str, Option<Map<str, Value>>>> = Vec.new<Map<str, Option<Map<str, Value>>>>()
-    let revisions: Vec<u64> = Vec.new<u64>()
-    states.push(record_state(store))
-    revisions.push(store.revision)
-    for _ in 0..60 {
-        random_write(mut rng, mut store)?
+    provide { std.sys.Clock.Fixed } {
+        let store: Store = Store.new("demo/(default)")
+        let rng: DiffRng = DiffRng.new(0x1122334455667788)
+        let states: Vec<Map<str, Option<Map<str, Value>>>> = Vec.new<Map<str, Option<Map<str, Value>>>>()
+        let revisions: Vec<u64> = Vec.new<u64>()
         states.push(record_state(store))
         revisions.push(store.revision)
-    }
-    for _ in 0..200 {
-        let si: u64 = below(mut rng, states.len())
-        let pi: u64 = below(mut rng, 14)
-        let path: str = "orders/d"
-        path.push_u64(pi)
-        let rev: u64 = revisions[si]
-        let expected: Option<Map<str, Value>> = states[si].lookup(path) ?? .None
-        let actual: Option<Document> = store.get_at(rev, path)
-        match (expected, actual) {
-            (.None, .None) => {}
-            (.Some(fields), .Some(doc)) => {
-                assert maps_identical(fields, doc.fields)
-            }
-            _ => assert false
+        for _ in 0..60 {
+            random_write(mut rng, mut store)?
+            states.push(record_state(store))
+            revisions.push(store.revision)
         }
-        let snap: Snapshot = Snapshot { revision: rev }
-        let via_snap: Option<Document> = snap.get(store, path)
-        match (expected, via_snap) {
-            (.None, .None) => {}
-            (.Some(fields), .Some(doc)) => {
-                assert maps_identical(fields, doc.fields)
+        for _ in 0..200 {
+            let si: u64 = below(mut rng, states.len())
+            let pi: u64 = below(mut rng, 14)
+            let path: str = "orders/d"
+            path.push_u64(pi)
+            let rev: u64 = revisions[si]
+            let expected: Option<Map<str, Value>> = states[si].lookup(path) ?? .None
+            let actual: Option<Document> = store.get_at(rev, path)
+            match (expected, actual) {
+                (.None, .None) => {}
+                (.Some(fields), .Some(doc)) => {
+                    assert maps_identical(fields, doc.fields)
+                }
+                _ => assert false
             }
-            _ => assert false
+            let snap: Snapshot = Snapshot { revision: rev }
+            let via_snap: Option<Document> = snap.get(store, path)
+            match (expected, via_snap) {
+                (.None, .None) => {}
+                (.Some(fields), .Some(doc)) => {
+                    assert maps_identical(fields, doc.fields)
+                }
+                _ => assert false
+            }
         }
     }
 }

@@ -137,6 +137,9 @@ pub struct Store {
     priv change_log: Vec<Change>
     priv max_change_log: u64
     priv change_floor: u64
+    /// Commit timestamp of revision `i + 1`; empty for stores that predate
+    /// wall-clock commit times, where revision numbers stand in for seconds.
+    priv commit_times: Vec<Timestamp>
 }
 
 priv const BLOCK_MAX: u64 = 256
@@ -695,6 +698,58 @@ pub fn Store.new(database: str) -> Store {
         change_log: Vec.new<Change>()
         max_change_log: 100000
         change_floor: 0
+        commit_times: Vec.new<Timestamp>()
+    }
+}
+
+/// The commit timestamp recorded for `revision`. Stores without recorded
+/// commit times (older snapshots and revision-clocked callers) use the
+/// revision number as the timestamp.
+pub fn Store.commit_time(s: Store, revision: u64) -> Timestamp {
+    if revision == 0 { return Timestamp { seconds: 0, nanos: 0 } }
+    if s.commit_times.len() == 0 { return Timestamp { seconds: revision.to_i64(), nanos: 0 } }
+    let idx: u64 = revision - 1
+    if idx < s.commit_times.len() { return s.commit_times[idx] }
+    s.commit_times[s.commit_times.len() - 1]
+}
+
+/// The wall-clock time for the next commit, kept strictly after the previous
+/// commit time so timestamps stay ordered even if the clock stalls or steps
+/// backwards.
+pub fn Store.next_commit_time(s: Store) -> Timestamp needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    let seconds: i64 = ns / 1_000_000_000
+    let rem: i64 = ns % 1_000_000_000
+    let nanos: u32 = if rem < 0 { 0 } else { rem.to_u32() }
+    let now: Timestamp = Timestamp { seconds, nanos }
+    let last: Timestamp = s.commit_time(s.revision)
+    if now > last { return now }
+    let next_nanos: u64 = last.nanos.to_u64() + 1
+    if next_nanos >= 1_000_000_000 { Timestamp { seconds: last.seconds + 1, nanos: 0 } }
+    else { Timestamp { seconds: last.seconds, nanos: next_nanos.to_u32() } }
+}
+
+/// Fills `commit_times` for a store that predates recorded commit times so
+/// later commits keep their revision-to-time mapping.
+priv fn ensure_commit_times(mut s: Store) {
+    if s.commit_times.len() == 0 && s.revision > 0 {
+        s.commit_times.reserve(s.revision)
+        let i: u64 = 1
+        while i <= s.revision {
+            s.commit_times.push(Timestamp { seconds: i.to_i64(), nanos: 0 })
+            i += 1
+        }
+    }
+}
+
+/// Sets the store's revision and records `time` as its commit time, filling
+/// any skipped revisions with the same time.
+pub fn Store.set_revision(mut s: Store, revision: u64, time: Timestamp) {
+    ensure_commit_times(mut s)
+    s.revision = revision
+    if s.commit_times.len() < revision {
+        s.commit_times.reserve(revision - s.commit_times.len())
+        while s.commit_times.len() < revision { s.commit_times.push(time) }
     }
 }
 
@@ -994,9 +1049,8 @@ priv fn pending_state(s: Store, pending: Map<str, Option<Timestamp>>, path: str)
     }
 }
 
-priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transforms: Vec<FieldTransform>, rev: u64, noop_check: bool) -> (bool, Vec<Value>) fails { CommitError } {
+priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transforms: Vec<FieldTransform>, rev: u64, commit_time: Timestamp, noop_check: bool) -> (bool, Vec<Value>) fails { CommitError } {
     let collection: str = collection_of(path)
-    let commit_time: Timestamp = Timestamp { seconds: rev.to_i64(), nanos: 0 }
     let next_fields: Map<str, Value> = fields
     let has_transforms: bool = transforms.len() > 0
     let results: Vec<Value> = apply_transforms_with_results(mut next_fields, transforms, commit_time, path)?
@@ -1095,12 +1149,12 @@ priv fn patch_result_fields(move current: Map<str, Value>, fields: Map<str, Valu
     next_fields
 }
 
-priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64, noop_check: bool) -> (bool, Vec<Value>) fails { CommitError } {
+priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64, commit_time: Timestamp, noop_check: bool) -> (bool, Vec<Value>) fails { CommitError } {
     let next_fields: Map<str, Value> = match s.current_doc(path) {
         .Some(doc) => patch_result_fields(doc.fields, fields, update_mask)
         .None => patch_result_fields(Map.new<str, Value>(), fields, update_mask)
     }
-    apply_set(mut s, path, next_fields, transforms, rev, noop_check)?
+    apply_set(mut s, path, next_fields, transforms, rev, commit_time, noop_check)?
 }
 
 priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
@@ -1128,8 +1182,16 @@ priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
 /// Writes are validated in order against the state left by earlier writes in
 /// the batch, so `[Create a, Create a]` fails and `[Delete a, Create a]`
 /// succeeds. Nothing is applied unless every write validates.
-pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult fails { CommitError } {
-    let (result, _outcomes) = s.commit_with_outcomes(writes)?
+pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult needs { std.sys.Clock } fails { CommitError } {
+    let commit_time: Timestamp = s.next_commit_time()
+    let (result, _outcomes) = commit_inner(mut s, writes, true, commit_time)?
+    result
+}
+
+/// Applies a batch of writes atomically at the next revision with an explicit
+/// commit timestamp (used when replaying a recorded commit).
+pub fn Store.commit_at(mut s: Store, move writes: Vec<Write>, commit_time: Timestamp) -> CommitResult fails { CommitError } {
+    let (result, _outcomes) = commit_inner(mut s, writes, true, commit_time)?
     result
 }
 
@@ -1140,33 +1202,47 @@ pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult fails
 /// update time, or the commit time when the document is absent).
 /// `transform_results` holds one value per transform in write order; array
 /// transforms report null.
-pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
-    commit_inner(mut s, writes, true)?
+pub fn Store.commit_with_outcomes(mut s: Store, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Clock } fails { CommitError } {
+    let commit_time: Timestamp = s.next_commit_time()
+    commit_inner(mut s, writes, true, commit_time)?
+}
+
+/// Applies a batch of writes atomically with an explicit commit timestamp and
+/// returns per-write result metadata.
+pub fn Store.commit_with_outcomes_at(mut s: Store, move writes: Vec<Write>, commit_time: Timestamp) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
+    commit_inner(mut s, writes, true, commit_time)?
 }
 
 /// Replays a write set recorded by an older WAL format, where a no-op patch
 /// or set still advanced the document's update time.
-pub fn Store.commit_legacy(mut s: Store, move writes: Vec<Write>) -> CommitResult fails { CommitError } {
-    let (result, _outcomes) = commit_inner(mut s, writes, false)?
+pub fn Store.commit_legacy(mut s: Store, move writes: Vec<Write>) -> CommitResult needs { std.sys.Clock } fails { CommitError } {
+    let commit_time: Timestamp = s.next_commit_time()
+    let (result, _outcomes) = commit_inner(mut s, writes, false, commit_time)?
     result
 }
 
-priv fn commit_inner(mut s: Store, move writes: Vec<Write>, noop_check: bool) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
-    validate_writes_inner(s, writes, noop_check)?
+/// Replays a legacy WAL write set with an explicit commit timestamp.
+pub fn Store.commit_legacy_at(mut s: Store, move writes: Vec<Write>, commit_time: Timestamp) -> CommitResult fails { CommitError } {
+    let (result, _outcomes) = commit_inner(mut s, writes, false, commit_time)?
+    result
+}
+
+priv fn commit_inner(mut s: Store, move writes: Vec<Write>, noop_check: bool, commit_time: Timestamp) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
+    validate_writes_inner(s, writes, noop_check, commit_time)?
     let new_rev: u64 = s.revision + 1
     let changed: u64 = 0
     let outcomes: Vec<WriteOutcome> = Vec.new<WriteOutcome>()
     for w in move writes {
         match w {
             .Create { key, fields } => {
-                let _ = apply_set(mut s, key.path, fields, Vec.new<FieldTransform>(), new_rev, false)?
+                let _ = apply_set(mut s, key.path, fields, Vec.new<FieldTransform>(), new_rev, commit_time, false)?
                 changed += 1
-                outcomes.push(WriteOutcome { update_time: .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 }), transform_results: Vec.new<Value>() })
+                outcomes.push(WriteOutcome { update_time: .Some(commit_time), transform_results: Vec.new<Value>() })
             }
             .Set { key, fields, transforms, .. } => {
                 // Sets always preserved no-op update times, including in the
                 // legacy WAL format; only patches need the legacy switch.
-                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, true)?
+                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, commit_time, true)?
                 if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
@@ -1176,7 +1252,7 @@ priv fn commit_inner(mut s: Store, move writes: Vec<Write>, noop_check: bool) ->
                 outcomes.push(WriteOutcome { update_time, transform_results: results })
             }
             .Patch { key, fields, update_mask, transforms, .. } => {
-                let (did_change, results) = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev, noop_check)?
+                let (did_change, results) = apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev, commit_time, noop_check)?
                 if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
@@ -1193,25 +1269,31 @@ priv fn commit_inner(mut s: Store, move writes: Vec<Write>, noop_check: bool) ->
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
                     .Some(d) => .Some(d.update_time)
-                    .None => .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 })
+                    .None => .Some(commit_time)
                 }
                 outcomes.push(WriteOutcome { update_time, transform_results: Vec.new<Value>() })
             }
         }
     }
+    ensure_commit_times(mut s)
     s.revision = new_rev
+    s.commit_times.push(commit_time)
     (CommitResult { revision: new_rev, changed }, outcomes)
 }
 
 /// Validates a write set against the store without mutating it.
-pub fn Store.validate_writes(s: Store, writes: Vec<Write>) -> () fails { CommitError } {
-    validate_writes_inner(s, writes, true)?
+pub fn Store.validate_writes(s: Store, writes: Vec<Write>) -> () needs { std.sys.Clock } fails { CommitError } {
+    let commit_time: Timestamp = s.next_commit_time()
+    validate_writes_inner(s, writes, true, commit_time)?
 }
 
-priv fn validate_writes_inner(s: Store, writes: Vec<Write>, noop_check: bool) -> () fails { CommitError } {
+/// Validates a write set against the store for a commit at `commit_time`.
+pub fn Store.validate_writes_at(s: Store, writes: Vec<Write>, commit_time: Timestamp) -> () fails { CommitError } {
+    validate_writes_inner(s, writes, true, commit_time)?
+}
+
+priv fn validate_writes_inner(s: Store, writes: Vec<Write>, noop_check: bool, commit_time: Timestamp) -> () fails { CommitError } {
     if s.revision == 18446744073709551615 { fail CommitError.RevisionExhausted }
-    let new_rev: u64 = s.revision + 1
-    let commit_time: Timestamp = Timestamp { seconds: new_rev.to_i64(), nanos: 0 }
     let pending: Map<str, Option<Timestamp>> = Map.new<str, Option<Timestamp>>()
     for i in 0..writes.len() {
         let path: str = write_path(writes[i])
@@ -1290,12 +1372,20 @@ priv fn validate_writes_inner(s: Store, writes: Vec<Write>, noop_check: bool) ->
 }
 
 /// Convenience: set one document with no precondition.
-pub fn Store.set(mut s: Store, path: str, move fields: Map<str, Value>) -> CommitResult fails { CommitError } {
+pub fn Store.set(mut s: Store, path: str, move fields: Map<str, Value>) -> CommitResult needs { std.sys.Clock } fails { CommitError } {
+    let commit_time: Timestamp = s.next_commit_time()
+    s.set_at(path, fields, commit_time)?
+}
+
+/// Sets one document with no precondition at an explicit commit timestamp.
+pub fn Store.set_at(mut s: Store, path: str, move fields: Map<str, Value>, commit_time: Timestamp) -> CommitResult fails { CommitError } {
     if !valid_document_path(path) { fail CommitError.InvalidPath { path: path.clone() } }
     if s.revision == 18446744073709551615 { fail CommitError.RevisionExhausted }
     let new_rev: u64 = s.revision + 1
-    let (changed, _) = apply_set(mut s, path, fields, Vec.new<FieldTransform>(), new_rev, true)?
+    let (changed, _) = apply_set(mut s, path, fields, Vec.new<FieldTransform>(), new_rev, commit_time, true)?
+    ensure_commit_times(mut s)
     s.revision = new_rev
+    s.commit_times.push(commit_time)
     CommitResult { revision: new_rev, changed: if changed { 1 } else { 0 } }
 }
 
@@ -1311,7 +1401,7 @@ priv fn write_path(w: Write) -> str {
 }
 
 /// Convenience: delete one document with no precondition.
-pub fn Store.delete(mut s: Store, path: str) -> CommitResult fails { CommitError } {
+pub fn Store.delete(mut s: Store, path: str) -> CommitResult needs { std.sys.Clock } fails { CommitError } {
     let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: .None }]
     s.commit(writes)?
 }
@@ -1369,8 +1459,24 @@ pub fn Store.snapshot_at_time(s: Store, read_time: Timestamp) -> Snapshot fails 
     if read_time.seconds < 0 {
         fail SnapshotError.ReadTimeExpired { requested: read_time, oldest_available: Timestamp { seconds: 0, nanos: 0 } }
     }
-    let seconds: u64 = read_time.seconds.to_u64()
-    let revision: u64 = if seconds < s.revision { seconds } else { s.revision }
+    let revision: u64 = 0
+    if s.commit_times.len() == 0 {
+        // Stores without recorded commit times use revision seconds.
+        let seconds: u64 = read_time.seconds.to_u64()
+        revision = if seconds < s.revision { seconds } else { s.revision }
+    } else {
+        let i: u64 = s.commit_times.len()
+        while i > 0 {
+            i -= 1
+            if s.commit_times[i] <= read_time {
+                revision = i + 1
+                break
+            }
+        }
+    }
+    if revision < s.change_floor {
+        fail SnapshotError.ResetRequired { requested: revision, oldest_available: s.change_floor }
+    }
     Snapshot { revision }
 }
 
@@ -1603,7 +1709,7 @@ pub fn Store.memory_usage(s: Store) -> StoreMemoryUsage {
 /// Validates and applies `writes` to a copy of the store without mutating it.
 pub fn Store.preview_writes(s: Store, move writes: Vec<Write>, request_time: Timestamp) -> WritePreview fails { CommitError } {
     let copy: Store = s.clone()
-    let _ = copy.commit(writes)?
+    let _ = copy.commit_at(writes, request_time)?
     WritePreview { store: copy }
 }
 

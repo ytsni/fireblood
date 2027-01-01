@@ -169,7 +169,8 @@ supports `gzip`, `deflate` and `zstd` compression (`grpc-encoding`), negotiated
 from `grpc-accept-encoding`; identity is always available. `ListDocuments` supports `showMissing`, `orderBy` and
 an empty `collection_id` (kindless listing); `RunQuery` and
 `RunAggregationQuery` return `explainMetrics` when `explainOptions` is set.
-Document timestamps are revision-based (`seconds = revision`, `nanos = 0`). A
+Document timestamps use the wall clock at commit time (kept strictly
+increasing across commits). A
 missing document with `currentDocument.exists: true` returns `404 NOT_FOUND`;
 an existing document with `exists: false` returns `409 ALREADY_EXISTS`; an
 `updateTime` mismatch returns `400 FAILED_PRECONDITION`.

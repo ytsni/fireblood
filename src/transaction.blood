@@ -173,7 +173,7 @@ pub fn Transaction.take_writes(move t: Transaction) -> Vec<Write> {
 }
 
 /// Validates the read set and queries against the current store, then commits.
-pub fn Transaction.commit(move t: Transaction, mut store: Store) -> CommitResult fails { CommitError, TransactionError, QueryError } {
+pub fn Transaction.commit(move t: Transaction, mut store: Store) -> CommitResult needs { std.sys.Clock } fails { CommitError, TransactionError, QueryError } {
     t.validate_commit(store)?
     let writes: Vec<Write> = t.take_writes()
     store.commit(writes)?

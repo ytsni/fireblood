@@ -21,7 +21,7 @@ priv fn ddoc(s: Store, path: str) -> Document {
 }
 
 test "disk store persists commits across reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_disk")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -55,7 +55,7 @@ test "disk store persists commits across reopen" {
 }
 
 test "disk store compacts snapshot and truncates the wal" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_compact")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -90,7 +90,7 @@ test "disk store compacts snapshot and truncates the wal" {
 }
 
 test "wal replay stops at a truncated tail and rewrites the log" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_wal")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -122,7 +122,7 @@ test "wal replay stops at a truncated tail and rewrites the log" {
 }
 
 test "disk store rejects invalid writes without touching the wal" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_reject")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -183,55 +183,57 @@ test "disk value codec round-trips every value kind" {
 }
 
 test "disk write and snapshot codecs round-trip" {
-    let fields: Map<str, Value> = Map.new<str, Value>()
-    fields.insert("n", .Integer(5))
-    fields.insert("tags", .Array([.String("a"), .String("b")]))
-    let transforms: Vec<FieldTransform> = [
-        FieldTransform { path: ["n"], operation: .Increment(.Integer(2)) },
-        FieldTransform { path: ["ts"], operation: .ServerTimestamp },
-        FieldTransform { path: ["tags"], operation: .ArrayUnion([.String("c")]) },
-        FieldTransform { path: ["tags"], operation: .ArrayRemove([.String("a")]) },
-        FieldTransform { path: ["n"], operation: .Maximum(.Integer(9)) },
-        FieldTransform { path: ["n"], operation: .Minimum(.Integer(1)) },
-    ]
-    let writes: Vec<Write> = [
-        Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields.clone() },
-        Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields.clone(), transforms: transforms.clone(), precondition: .None },
-        Write.Patch { key: DocumentKey { path: "orders/c" }, fields: fields.clone(), update_mask: [["n"], ["tags"]], transforms: transforms.clone(), precondition: .None },
-        Write.Delete { key: DocumentKey { path: "orders/d" }, precondition: .Exists(false) },
-        Write.Verify { key: DocumentKey { path: "orders/e" }, precondition: .None },
-    ]
-    let record: str = encode_wal_record(42, writes)
-    let (revision, decoded) = decode_wal_record(record)?
-    assert revision == 42 && decoded.len() == 5
-    assert decoded[0] is .Create { .. }
-    assert decoded[1] is .Set { .. }
-    assert decoded[2] is .Patch { .. }
-    assert decoded[3] is .Delete { .. }
-    assert decoded[4] is .Verify { .. }
-    let s: Store = Store.new("demo/(default)")
-    let _ = s.commit(writes)?
-    let text: str = encode_snapshot(s)
-    let restored: Store = decode_snapshot("demo/(default)", text)?
-    assert restored.revision == s.revision
-    assert restored.all_paths().len() == s.all_paths().len()
-    let .Some(a) = restored.current_doc("orders/a") else { assert false }
-    assert dint(a, "n") == 5
-    let .Some(b) = restored.current_doc("orders/b") else { assert false }
-    // Transforms apply in order: 5 + 2 = 7, max(7, 9) = 9, min(9, 1) = 1.
-    assert dint(b, "n") == 1
-    assert b.fields.lookup("ts") is .Some(.Timestamp(_))
-    let .Some(c) = restored.current_doc("orders/c") else { assert false }
-    assert dint(c, "n") == 1
-    // The restored store answers queries through its rebuilt indexes.
-    let q: Query = Query.collection("orders")?
-    q.where(range_filter("n", .GreaterThanOrEqual, .Integer(1)))
-    let paths: Vec<str> = execute_paths(restored, restored.snapshot(), q)?
-    assert paths.len() == 3 && paths[0] == "orders/b" && paths[1] == "orders/c" && paths[2] == "orders/a"
+    provide { std.sys.Clock.Fixed } {
+        let fields: Map<str, Value> = Map.new<str, Value>()
+        fields.insert("n", .Integer(5))
+        fields.insert("tags", .Array([.String("a"), .String("b")]))
+        let transforms: Vec<FieldTransform> = [
+            FieldTransform { path: ["n"], operation: .Increment(.Integer(2)) },
+            FieldTransform { path: ["ts"], operation: .ServerTimestamp },
+            FieldTransform { path: ["tags"], operation: .ArrayUnion([.String("c")]) },
+            FieldTransform { path: ["tags"], operation: .ArrayRemove([.String("a")]) },
+            FieldTransform { path: ["n"], operation: .Maximum(.Integer(9)) },
+            FieldTransform { path: ["n"], operation: .Minimum(.Integer(1)) },
+        ]
+        let writes: Vec<Write> = [
+            Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields.clone() },
+            Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields.clone(), transforms: transforms.clone(), precondition: .None },
+            Write.Patch { key: DocumentKey { path: "orders/c" }, fields: fields.clone(), update_mask: [["n"], ["tags"]], transforms: transforms.clone(), precondition: .None },
+            Write.Delete { key: DocumentKey { path: "orders/d" }, precondition: .Exists(false) },
+            Write.Verify { key: DocumentKey { path: "orders/e" }, precondition: .None },
+        ]
+        let record: str = encode_wal_record(42, Timestamp { seconds: 42, nanos: 0 }, writes)
+        let (revision, decoded) = decode_wal_record(record)?
+        assert revision == 42 && decoded.len() == 5
+        assert decoded[0] is .Create { .. }
+        assert decoded[1] is .Set { .. }
+        assert decoded[2] is .Patch { .. }
+        assert decoded[3] is .Delete { .. }
+        assert decoded[4] is .Verify { .. }
+        let s: Store = Store.new("demo/(default)")
+        let _ = s.commit(writes)?
+        let text: str = encode_snapshot(s)
+        let restored: Store = decode_snapshot("demo/(default)", text)?
+        assert restored.revision == s.revision
+        assert restored.all_paths().len() == s.all_paths().len()
+        let .Some(a) = restored.current_doc("orders/a") else { assert false }
+        assert dint(a, "n") == 5
+        let .Some(b) = restored.current_doc("orders/b") else { assert false }
+        // Transforms apply in order: 5 + 2 = 7, max(7, 9) = 9, min(9, 1) = 1.
+        assert dint(b, "n") == 1
+        assert b.fields.lookup("ts") is .Some(.Timestamp(_))
+        let .Some(c) = restored.current_doc("orders/c") else { assert false }
+        assert dint(c, "n") == 1
+        // The restored store answers queries through its rebuilt indexes.
+        let q: Query = Query.collection("orders")?
+        q.where(range_filter("n", .GreaterThanOrEqual, .Integer(1)))
+        let paths: Vec<str> = execute_paths(restored, restored.snapshot(), q)?
+        assert paths.len() == 3 && paths[0] == "orders/b" && paths[1] == "orders/c" && paths[2] == "orders/a"
+    }
 }
 
 test "disk clear marker finishes an interrupted clear on reopen" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_clear")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -288,23 +290,28 @@ priv fn legacy_wal_record(revision: u64, writes: Vec<Write>) -> str {
 }
 
 test "legacy WAL replay keeps no-op set update times" {
-    let s: Store = Store.new("demo/(default)")
-    let fields: Map<str, Value> = Map.new<str, Value>()
-    fields.insert("n", .Integer(1))
-    let set1: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), transforms: Vec.new<FieldTransform>(), precondition: .None }]
-    let set2: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), transforms: Vec.new<FieldTransform>(), precondition: .None }]
-    let patch: Vec<Write> = [Write.Patch { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), update_mask: [["n"]], transforms: Vec.new<FieldTransform>(), precondition: .UpdateTime(Timestamp { seconds: 1, nanos: 0 }) }]
-    let r1: str = legacy_wal_record(1, set1)
-    let r2: str = legacy_wal_record(2, set2)
-    let r3: str = legacy_wal_record(3, patch)
-    let replay: WalReplay = replay_wal(mut s, "${r1}\n${r2}\n${r3}\n")
-    assert replay.applied == 3 && !replay.truncated
-    let .Some(doc) = s.current_doc("orders/a") else { assert false }
-    assert dint(doc, "n") == 1
+    provide { std.sys.Clock.Fixed } {
+        let s: Store = Store.new("demo/(default)")
+        let fields: Map<str, Value> = Map.new<str, Value>()
+        fields.insert("n", .Integer(1))
+        let set1: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), transforms: Vec.new<FieldTransform>(), precondition: .None }]
+        let set2: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), transforms: Vec.new<FieldTransform>(), precondition: .None }]
+        let r1: str = legacy_wal_record(1, set1)
+        let r2: str = legacy_wal_record(2, set2)
+        let replay: WalReplay = replay_wal(mut s, "${r1}\n${r2}\n")
+        assert replay.applied == 2 && !replay.truncated
+        let .Some(before) = s.current_doc("orders/a") else { assert false }
+        let patch: Vec<Write> = [Write.Patch { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), update_mask: [["n"]], transforms: Vec.new<FieldTransform>(), precondition: .UpdateTime(before.update_time) }]
+        let r3: str = legacy_wal_record(3, patch)
+        let replay2: WalReplay = replay_wal(mut s, "${r3}\n")
+        assert replay2.applied == 1 && !replay2.truncated
+        let .Some(doc) = s.current_doc("orders/a") else { assert false }
+        assert dint(doc, "n") == 1
+    }
 }
 
 test "disk snapshot preserves MVCC history across compaction" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_history")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)

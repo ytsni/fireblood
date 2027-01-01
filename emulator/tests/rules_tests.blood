@@ -273,153 +273,163 @@ service cloud.firestore {
 }
 
 test "rules get and exists against store" {
-    let text: str = r#"rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /orgs/{orgId} {
-      function isMember() {
-        return request.auth != null && exists(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid));
+    provide { std.sys.Clock.Fixed } {
+        let text: str = r#"rules_version = '2';
+    service cloud.firestore {
+      match /databases/{database}/documents {
+        match /orgs/{orgId} {
+          function isMember() {
+            return request.auth != null && exists(/databases/$(database)/documents/orgs/$(orgId)/members/$(request.auth.uid));
+          }
+          allow read: if isMember();
+          allow write: if request.auth != null && get(/databases/$(database)/documents/orgs/$(orgId)).data.owner == request.auth.uid;
+        }
       }
-      allow read: if isMember();
-      allow write: if request.auth != null && get(/databases/$(database)/documents/orgs/$(orgId)).data.owner == request.auth.uid;
     }
-  }
-}
-"#
-    let r: Ruleset = rules_parse(text)?
-    let store: Store = Store.new("demo-project/(default)")
-    let org: Map<str, Value> = Map.new<str, Value>()
-    org.insert("owner", .String("alice"))
-    let _ = store.set("orgs/acme", org.clone())?
-    let member: Map<str, Value> = Map.new<str, Value>()
-    member.insert("role", .String("member"))
-    let _ = store.set("orgs/acme/members/bob", member.clone())?
-    // Bob is a member: read allowed.
-    let req: RulesRequest = rules_test_req("firestore", "get", "orgs/acme")
-    req.auth = rules_test_auth("bob")
-    assert rules_test_allow_store(r, req, store)
-    // Carol is not a member: read denied.
-    let req2: RulesRequest = rules_test_req("firestore", "get", "orgs/acme")
-    req2.auth = rules_test_auth("carol")
-    assert !rules_test_allow_store(r, req2, store)
-    // Alice owns the org: write allowed via get().
-    let req3: RulesRequest = rules_test_req("firestore", "update", "orgs/acme")
-    req3.auth = rules_test_auth("alice")
-    assert rules_test_allow_store(r, req3, store)
-    // Bob does not own the org: write denied.
-    let req4: RulesRequest = rules_test_req("firestore", "update", "orgs/acme")
-    req4.auth = rules_test_auth("bob")
-    assert !rules_test_allow_store(r, req4, store)
-    // get() on a missing document returns null; exists() false.
-    let req5: RulesRequest = rules_test_req("firestore", "update", "orgs/missing")
-    req5.auth = rules_test_auth("alice")
-    assert !rules_test_allow_store(r, req5, store)
+    "#
+        let r: Ruleset = rules_parse(text)?
+        let store: Store = Store.new("demo-project/(default)")
+        let org: Map<str, Value> = Map.new<str, Value>()
+        org.insert("owner", .String("alice"))
+        let _ = store.set("orgs/acme", org.clone())?
+        let member: Map<str, Value> = Map.new<str, Value>()
+        member.insert("role", .String("member"))
+        let _ = store.set("orgs/acme/members/bob", member.clone())?
+        // Bob is a member: read allowed.
+        let req: RulesRequest = rules_test_req("firestore", "get", "orgs/acme")
+        req.auth = rules_test_auth("bob")
+        assert rules_test_allow_store(r, req, store)
+        // Carol is not a member: read denied.
+        let req2: RulesRequest = rules_test_req("firestore", "get", "orgs/acme")
+        req2.auth = rules_test_auth("carol")
+        assert !rules_test_allow_store(r, req2, store)
+        // Alice owns the org: write allowed via get().
+        let req3: RulesRequest = rules_test_req("firestore", "update", "orgs/acme")
+        req3.auth = rules_test_auth("alice")
+        assert rules_test_allow_store(r, req3, store)
+        // Bob does not own the org: write denied.
+        let req4: RulesRequest = rules_test_req("firestore", "update", "orgs/acme")
+        req4.auth = rules_test_auth("bob")
+        assert !rules_test_allow_store(r, req4, store)
+        // get() on a missing document returns null; exists() false.
+        let req5: RulesRequest = rules_test_req("firestore", "update", "orgs/missing")
+        req5.auth = rules_test_auth("alice")
+        assert !rules_test_allow_store(r, req5, store)
+    }
 }
 
 test "rules get returns resource map with data id and name" {
-    let text: str = r#"rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /a/{id} {
-      allow read: if get(/databases/$(database)/documents/a/$(id)).data.owner == request.auth.uid
-        && get(/databases/$(database)/documents/a/$(id)).id == id
-        && get(/databases/$(database)/documents/a/$(id)).__name__ == /databases/$(database)/documents/a/$(id);
+    provide { std.sys.Clock.Fixed } {
+        let text: str = r#"rules_version = '2';
+    service cloud.firestore {
+      match /databases/{database}/documents {
+        match /a/{id} {
+          allow read: if get(/databases/$(database)/documents/a/$(id)).data.owner == request.auth.uid
+            && get(/databases/$(database)/documents/a/$(id)).id == id
+            && get(/databases/$(database)/documents/a/$(id)).__name__ == /databases/$(database)/documents/a/$(id);
+        }
+      }
     }
-  }
-}
-"#
-    let r: Ruleset = rules_parse(text)?
-    let store: Store = Store.new("demo-project/(default)")
-    let f: Map<str, Value> = Map.new<str, Value>()
-    f.insert("owner", .String("alice"))
-    let _ = store.set("a/x", f.clone())?
-    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
-    req.auth = rules_test_auth("alice")
-    assert rules_test_allow_store(r, req, store)
-    let req2: RulesRequest = rules_test_req("firestore", "get", "a/x")
-    req2.auth = rules_test_auth("bob")
-    assert !rules_test_allow_store(r, req2, store)
+    "#
+        let r: Ruleset = rules_parse(text)?
+        let store: Store = Store.new("demo-project/(default)")
+        let f: Map<str, Value> = Map.new<str, Value>()
+        f.insert("owner", .String("alice"))
+        let _ = store.set("a/x", f.clone())?
+        let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+        req.auth = rules_test_auth("alice")
+        assert rules_test_allow_store(r, req, store)
+        let req2: RulesRequest = rules_test_req("firestore", "get", "a/x")
+        req2.auth = rules_test_auth("bob")
+        assert !rules_test_allow_store(r, req2, store)
+    }
 }
 
 test "rules get missing document returns null" {
-    let text: str = r#"rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /a/{id} {
-      allow read: if get(/databases/$(database)/documents/a/$(id)) == null && exists(/databases/$(database)/documents/a/$(id)) == false;
-      allow write: if get(/databases/$(database)/documents/a/$(id)) != null && exists(/databases/$(database)/documents/a/$(id));
+    provide { std.sys.Clock.Fixed } {
+        let text: str = r#"rules_version = '2';
+    service cloud.firestore {
+      match /databases/{database}/documents {
+        match /a/{id} {
+          allow read: if get(/databases/$(database)/documents/a/$(id)) == null && exists(/databases/$(database)/documents/a/$(id)) == false;
+          allow write: if get(/databases/$(database)/documents/a/$(id)) != null && exists(/databases/$(database)/documents/a/$(id));
+        }
+      }
     }
-  }
-}
-"#
-    let r: Ruleset = rules_parse(text)?
-    let store: Store = Store.new("demo-project/(default)")
-    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
-    assert rules_test_allow_store(r, req, store)
-    let req2: RulesRequest = rules_test_req("firestore", "create", "a/x")
-    assert !rules_test_allow_store(r, req2, store)
-    let f: Map<str, Value> = Map.new<str, Value>()
-    let _ = store.set("a/x", f.clone())?
-    assert !rules_test_allow_store(r, req, store)
-    assert rules_test_allow_store(r, req2, store)
+    "#
+        let r: Ruleset = rules_parse(text)?
+        let store: Store = Store.new("demo-project/(default)")
+        let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+        assert rules_test_allow_store(r, req, store)
+        let req2: RulesRequest = rules_test_req("firestore", "create", "a/x")
+        assert !rules_test_allow_store(r, req2, store)
+        let f: Map<str, Value> = Map.new<str, Value>()
+        let _ = store.set("a/x", f.clone())?
+        assert !rules_test_allow_store(r, req, store)
+        assert rules_test_allow_store(r, req2, store)
+    }
 }
 
 test "rules get with wrong database denies" {
-    let text: str = r#"rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /a/{id} {
-      allow read: if get(/databases/other/documents/a/$(id)) != null;
+    provide { std.sys.Clock.Fixed } {
+        let text: str = r#"rules_version = '2';
+    service cloud.firestore {
+      match /databases/{database}/documents {
+        match /a/{id} {
+          allow read: if get(/databases/other/documents/a/$(id)) != null;
+        }
+      }
     }
-  }
-}
-"#
-    let r: Ruleset = rules_parse(text)?
-    let store: Store = Store.new("demo-project/(default)")
-    let f: Map<str, Value> = Map.new<str, Value>()
-    let _ = store.set("a/x", f.clone())?
-    let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
-    assert !rules_test_allow_store(r, req, store)
+    "#
+        let r: Ruleset = rules_parse(text)?
+        let store: Store = Store.new("demo-project/(default)")
+        let f: Map<str, Value> = Map.new<str, Value>()
+        let _ = store.set("a/x", f.clone())?
+        let req: RulesRequest = rules_test_req("firestore", "get", "a/x")
+        assert !rules_test_allow_store(r, req, store)
+    }
 }
 
 test "rules getAfter consults pending writes" {
-    let text: str = r#"rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /counters/{id} {
-      allow update: if request.auth != null
-        && getAfter(/databases/$(database)/documents/counters/$(id)).data.value == resource.data.value + 1;
-      allow create: if request.auth != null
-        && existsAfter(/databases/$(database)/documents/counters/$(id)) == false;
+    provide { std.sys.Clock.Fixed } {
+        let text: str = r#"rules_version = '2';
+    service cloud.firestore {
+      match /databases/{database}/documents {
+        match /counters/{id} {
+          allow update: if request.auth != null
+            && getAfter(/databases/$(database)/documents/counters/$(id)).data.value == resource.data.value + 1;
+          allow create: if request.auth != null
+            && existsAfter(/databases/$(database)/documents/counters/$(id)) == false;
+        }
+      }
     }
-  }
-}
-"#
-    let r: Ruleset = rules_parse(text)?
-    let store: Store = Store.new("demo-project/(default)")
-    let old: Map<str, Value> = Map.new<str, Value>()
-    old.insert("value", .Integer(1))
-    let _ = store.set("counters/c1", old.clone())?
-    let req: RulesRequest = rules_test_req("firestore", "update", "counters/c1")
-    req.auth = rules_test_auth("alice")
-    req.resource = .Some(old.clone())
-    let pending_fields: Map<str, Value> = Map.new<str, Value>()
-    pending_fields.insert("value", .Integer(2))
-    req.pending.insert("counters/c1", .Some(pending_fields.clone()))
-    assert rules_test_allow_store(r, req, store)
-    // Pending value that does not increment is denied.
-    let req2: RulesRequest = rules_test_req("firestore", "update", "counters/c1")
-    req2.auth = rules_test_auth("alice")
-    req2.resource = .Some(old.clone())
-    let pending2: Map<str, Value> = Map.new<str, Value>()
-    pending2.insert("value", .Integer(5))
-    req2.pending.insert("counters/c1", .Some(pending2.clone()))
-    assert !rules_test_allow_store(r, req2, store)
-    // Pending delete: getAfter returns null, existsAfter false.
-    let req3: RulesRequest = rules_test_req("firestore", "create", "counters/c2")
-    req3.auth = rules_test_auth("alice")
-    req3.pending.insert("counters/c2", .None)
-    assert rules_test_allow_store(r, req3, store)
+    "#
+        let r: Ruleset = rules_parse(text)?
+        let store: Store = Store.new("demo-project/(default)")
+        let old: Map<str, Value> = Map.new<str, Value>()
+        old.insert("value", .Integer(1))
+        let _ = store.set("counters/c1", old.clone())?
+        let req: RulesRequest = rules_test_req("firestore", "update", "counters/c1")
+        req.auth = rules_test_auth("alice")
+        req.resource = .Some(old.clone())
+        let pending_fields: Map<str, Value> = Map.new<str, Value>()
+        pending_fields.insert("value", .Integer(2))
+        req.pending.insert("counters/c1", .Some(pending_fields.clone()))
+        assert rules_test_allow_store(r, req, store)
+        // Pending value that does not increment is denied.
+        let req2: RulesRequest = rules_test_req("firestore", "update", "counters/c1")
+        req2.auth = rules_test_auth("alice")
+        req2.resource = .Some(old.clone())
+        let pending2: Map<str, Value> = Map.new<str, Value>()
+        pending2.insert("value", .Integer(5))
+        req2.pending.insert("counters/c1", .Some(pending2.clone()))
+        assert !rules_test_allow_store(r, req2, store)
+        // Pending delete: getAfter returns null, existsAfter false.
+        let req3: RulesRequest = rules_test_req("firestore", "create", "counters/c2")
+        req3.auth = rules_test_auth("alice")
+        req3.pending.insert("counters/c2", .None)
+        assert rules_test_allow_store(r, req3, store)
+    }
 }
 
 test "rules functions and let bindings" {

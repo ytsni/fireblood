@@ -448,21 +448,23 @@ pub fn decode_write(v: std.json.Value) -> Write fails { DiskError } {
 
 /// Encodes a WAL record for one commit.
 /// The current WAL record format. Records without a version field were written
-/// before no-op patches and sets preserved the stored update time.
-pub const WAL_VERSION: u64 = 2
+/// before no-op patches and sets preserved the stored update time; version 2
+/// records predate recorded commit timestamps.
+pub const WAL_VERSION: u64 = 3
 
-pub fn encode_wal_record(revision: u64, writes: Vec<Write>) -> str {
+pub fn encode_wal_record(revision: u64, commit_time: Timestamp, writes: Vec<Write>) -> str {
     let o = std.json.object()
     o.push("v", json_str(json_utext(WAL_VERSION)))
     o.push("revision", json_str(json_utext(revision)))
+    o.push("time", encode_timestamp(commit_time))
     let list = std.buf.new<std.json.Value>()
     for i in 0..writes.len() { list.push(encode_write(writes[i])) }
     o.push("writes", json_list(move list))
     std.json.encode(json_obj(move o))
 }
 
-/// Decodes a WAL record into its revision, writes and format version.
-pub fn decode_wal_record_versioned(text: str) -> (u64, Vec<Write>, u64) fails { DiskError } {
+/// Decodes a WAL record into its revision, writes, format version and commit time.
+pub fn decode_wal_record_versioned(text: str) -> (u64, Vec<Write>, u64, Option<Timestamp>) fails { DiskError } {
     let raw: Vec<u8> = str_bytes(text)
     let v: std.json.Value = try { std.json.decode_value_bytes(raw.view_of(), 256)? } catch { std.json.Bad { .. } => fail DiskError.Corrupt { message: "bad wal json" } }
     let version: u64 = match v.get_view("v") {
@@ -470,15 +472,19 @@ pub fn decode_wal_record_versioned(text: str) -> (u64, Vec<Write>, u64) fails { 
         .None => 1
     }
     let revision: u64 = parse_u64_text(as_str(field_value(v, "revision")?)?)? 
+    let commit_time: Option<Timestamp> = match v.get_view("time") {
+        .Some(tv) => .Some(decode_timestamp(tv.clone())?),
+        .None => .None
+    }
     let items: buf<std.json.Value> = as_list(field_value(v, "writes")?)? 
     let writes: Vec<Write> = Vec.with_capacity<Write>(items.len())
     for i in 0..items.len() { writes.push(decode_write(items[i])?) }
-    (revision, writes, version)
+    (revision, writes, version, commit_time)
 }
 
 /// Decodes a WAL record into its revision and writes.
 pub fn decode_wal_record(text: str) -> (u64, Vec<Write>) fails { DiskError } {
-    let (revision, writes, _version) = decode_wal_record_versioned(text)?
+    let (revision, writes, _version, _time) = decode_wal_record_versioned(text)?
     (revision, writes)
 }
 
@@ -488,6 +494,9 @@ pub fn encode_snapshot(s: Store) -> str {
     o.push("database", json_str(s.database))
     o.push("revision", json_str(json_utext(s.revision)))
     o.push("change_floor", json_str(json_utext(s.change_floor)))
+    let times = std.buf.new<std.json.Value>()
+    for i in 0..s.commit_times.len() { times.push(encode_timestamp(s.commit_times[i])) }
+    o.push("commit_times", json_list(move times))
     let docs = std.buf.new<std.json.Value>()
     let paths: Vec<str> = Vec.new<str>()
     s.docs.for_each { path, _entry => paths.push(path.clone()) }
@@ -563,6 +572,13 @@ pub fn decode_snapshot(database: str, text: str) -> Store fails { DiskError } {
     let s: Store = Store.new(database)
     s.revision = revision
     s.change_floor = change_floor
+    match v.get_view("commit_times") {
+        .Some(tv) => {
+            let titems: buf<std.json.Value> = as_list(tv.clone())? 
+            for i in 0..titems.len() { s.commit_times.push(decode_timestamp(titems[i])?) }
+        }
+        .None => {}
+    }
     let items: buf<std.json.Value> = as_list(field_value(v, "documents")?)? 
     for i in 0..items.len() {
         let d: std.json.Value = items[i]
@@ -603,8 +619,8 @@ pub fn decode_snapshot(database: str, text: str) -> Store fails { DiskError } {
 }
 
 /// Appends one commit record to the WAL in `dir`.
-pub fn wal_append(dir: str, revision: u64, writes: Vec<Write>) -> () needs { std.sys.Fs } fails { DiskError } {
-    let line: str = encode_wal_record(revision, writes)
+pub fn wal_append(dir: str, revision: u64, commit_time: Timestamp, writes: Vec<Write>) -> () needs { std.sys.Fs } fails { DiskError } {
+    let line: str = encode_wal_record(revision, commit_time, writes)
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     bytes.push_str(line)
     bytes.push_str("\n")
@@ -623,7 +639,7 @@ pub struct WalReplay {
 }
 
 /// Replays WAL records onto `store`, stopping at a truncated or corrupt tail.
-pub fn replay_wal(mut store: Store, text: str) -> WalReplay {
+pub fn replay_wal(mut store: Store, text: str) -> WalReplay needs { std.sys.Clock } {
     let lines: Vec<str> = text.split("\n")
     let valid: Vec<str> = Vec.new<str>()
     let truncated: bool = false
@@ -631,22 +647,26 @@ pub fn replay_wal(mut store: Store, text: str) -> WalReplay {
     for i in 0..lines.len() {
         let line: str = lines[i]
         if line.len() == 0 { continue }
-        let decoded: Option<(u64, Vec<Write>, u64)> = try { .Some(decode_wal_record_versioned(line)?) } catch { DiskError.Corrupt { .. } => .None, DiskError.Io { .. } => .None }
+        let decoded: Option<(u64, Vec<Write>, u64, Option<Timestamp>)> = try { .Some(decode_wal_record_versioned(line)?) } catch { DiskError.Corrupt { .. } => .None, DiskError.Io { .. } => .None }
         if decoded is .None {
             truncated = true
             break
         }
-        let .Some((revision, writes, version)) = decoded else { break }
+        let .Some((revision, writes, version, recorded_time)) = decoded else { break }
         if revision != store.revision + 1 {
             truncated = true
             break
         }
+        let commit_time: Timestamp = match recorded_time {
+            .Some(t) => t,
+            .None => store.next_commit_time()
+        }
         let committed: bool = try {
             if version >= WAL_VERSION {
-                let _ = store.commit(writes)?;
+                let _ = store.commit_at(writes, commit_time)?;
                 true
             } else {
-                let _ = store.commit_legacy(writes)?;
+                let _ = store.commit_legacy_at(writes, commit_time)?;
                 true
             }
         } catch { CommitError.AlreadyExists { .. } => false, CommitError.ExistencePrecondition { .. } => false, CommitError.UpdateTimePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
@@ -667,7 +687,7 @@ pub struct DiskStore {
 }
 
 /// Opens or creates a store directory, loading its snapshot and replaying its WAL.
-pub fn DiskStore.open(directory: str, database: str) -> DiskStore needs { std.sys.Fs } fails { DiskError } {
+pub fn DiskStore.open(directory: str, database: str) -> DiskStore needs { std.sys.Fs, std.sys.Clock } fails { DiskError } {
     let exists: bool = try { std.sys.Fs.exists(directory)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "stat directory" } }
     if !exists {
         try { std.sys.Fs.create_dir(directory)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "create directory" } }
@@ -705,21 +725,22 @@ pub fn DiskStore.open(directory: str, database: str) -> DiskStore needs { std.sy
 }
 
 /// Validates and durably commits a write set, appending it to the WAL first.
-pub fn DiskStore.commit(mut d: DiskStore, move writes: Vec<Write>) -> CommitResult needs { std.sys.Fs } fails { CommitError } {
-    d.store.validate_writes(writes)?
+pub fn DiskStore.commit(mut d: DiskStore, move writes: Vec<Write>) -> CommitResult needs { std.sys.Fs, std.sys.Clock } fails { CommitError } {
+    let commit_time: Timestamp = d.store.next_commit_time()
+    d.store.validate_writes_at(writes, commit_time)?
     let new_rev: u64 = d.store.revision + 1
-    try { wal_append(d.dir, new_rev, writes)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
-    d.store.commit(writes)?
+    try { wal_append(d.dir, new_rev, commit_time, writes)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
+    d.store.commit_at(writes, commit_time)?
 }
 
 /// Durably sets one document with no precondition.
-pub fn DiskStore.set(mut d: DiskStore, path: str, move fields: Map<str, Value>) -> CommitResult needs { std.sys.Fs } fails { CommitError } {
+pub fn DiskStore.set(mut d: DiskStore, path: str, move fields: Map<str, Value>) -> CommitResult needs { std.sys.Fs, std.sys.Clock } fails { CommitError } {
     let writes: Vec<Write> = [Write.Set { key: DocumentKey { path: path.clone() }, fields, transforms: Vec.new<FieldTransform>(), precondition: .None }]
     d.commit(writes)?
 }
 
 /// Durably deletes one document with no precondition.
-pub fn DiskStore.delete(mut d: DiskStore, path: str) -> CommitResult needs { std.sys.Fs } fails { CommitError } {
+pub fn DiskStore.delete(mut d: DiskStore, path: str) -> CommitResult needs { std.sys.Fs, std.sys.Clock } fails { CommitError } {
     let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: .None }]
     d.commit(writes)?
 }
