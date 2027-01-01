@@ -36,9 +36,14 @@ pub fn decode_structured_query(parent: str, q: std.json.Value) -> Query fails { 
     if items.len() == 0 { fail ApiError.InvalidArgument { message: "structuredQuery.from is empty" } }
     let first: std.json.Value = items.get(0).clone()
     let collection_id: str = (first.get("collectionId") ?? .Null).as_str() ?? ""
-    if collection_id.len() == 0 { fail ApiError.InvalidArgument { message: "collectionId is required" } }
     let all_descendants: bool = (first.get("allDescendants") ?? .Null).as_bool() ?? false
-    let query: Query = if all_descendants {
+    let query: Query = if collection_id.len() == 0 {
+        let g: Query = if all_descendants { Query.all_descendants() } else { Query.kindless() }
+        if parent.len() > 0 {
+            try { g.under_ancestor(parent)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ancestor: ${parent}" } } }
+        }
+        g
+    } else if all_descendants {
         let g: Query = try { Query.collection_group(collection_id)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection group: ${collection_id}" } } }
         if parent.len() > 0 {
             try { g.under_ancestor(parent)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ancestor: ${parent}" } } }

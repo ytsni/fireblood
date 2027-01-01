@@ -27,6 +27,17 @@ test "emulator runs structured queries" {
         let group: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\",\"allDescendants\":true}]}}"
         let (st4, rows4) = emu_call(mut state, "POST", "${root}/documents:runQuery", group)
         assert st4 == 200 && rows4.len() == 3
+        let _ = emu_call(mut state, "POST", "${root}/documents/users/alice/workouts?documentId=w1", "{\"fields\":{\"name\":{\"stringValue\":\"Run\"}}}")
+        let kindless: str = "{\"structuredQuery\":{\"from\":[{}]}}"
+        let (st6, rows6) = emu_call(mut state, "POST", "${root}/documents:runQuery", kindless)
+        assert st6 == 200 && rows6.len() == 3
+        let (st7, rows7) = emu_call(mut state, "POST", "${root}/documents/users/alice:runQuery", kindless)
+        assert st7 == 200 && rows7.len() == 1
+        let kindless_all: str = "{\"structuredQuery\":{\"from\":[{\"allDescendants\":true}]}}"
+        let (st8, rows8) = emu_call(mut state, "POST", "${root}/documents/users/alice:runQuery", kindless_all)
+        assert st8 == 200 && rows8.len() == 1
+        let (st9, rows9) = emu_call(mut state, "POST", "${root}/documents:runQuery", kindless_all)
+        assert st9 == 200 && rows9.len() == 4
         let bad: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a..b\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"x\"}}}}}"
         let (st5, err) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad)
         assert st5 == 400 && emu_str(err.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"

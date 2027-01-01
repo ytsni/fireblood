@@ -12,6 +12,7 @@ pub enum QueryScope {
     Collection(str)
     CollectionGroup(str)
     AllDescendants
+    Kindless
 }
 
 /// Firestore field-filter operator.
@@ -251,11 +252,27 @@ pub fn Query.all_descendants() -> Query {
     }
 }
 
-/// Restricts a collection-group or all-descendants query to descendants of one document path.
+/// Creates a kindless query over every collection directly under the scope.
+pub fn Query.kindless() -> Query {
+    Query {
+        scope: .Kindless
+        filter: .None
+        orders: Vec.new<Order>()
+        start: .None
+        end: .None
+        offset: 0
+        limit: .None
+        projection: .None
+        ancestor: .None
+        nearest: .None
+    }
+}
+
+/// Restricts a collection-group, all-descendants or kindless query to one document path.
 pub fn Query.under_ancestor(mut q: Query, path: str) -> () fails { QueryError } {
     let parts: Vec<str> = path.split("/")
     let valid_scope: bool = match q.scope {
-        .CollectionGroup(_) | .AllDescendants => true
+        .CollectionGroup(_) | .AllDescendants | .Kindless => true
         _ => false
     }
     if !valid_scope || parts.len() == 0 || parts.len() % 2 != 0 { fail QueryError.InvalidScope { path: path.clone() } }
@@ -748,7 +765,7 @@ pub fn normalized_orders(query: Query) -> Vec<Order> fails { QueryError } {
             fail QueryError.DocumentKeyOrderNotLast
         }
     }
-    if query.scope is .AllDescendants {
+    if query.scope is .AllDescendants || query.scope is .Kindless {
         for j in 0..orders.len() {
             if !field_path_eq(orders[j].path, .DocumentId) { fail QueryError.KindRequiredForOrder }
             if orders[j].direction == .Descending { fail QueryError.DescendingKeyScan }
@@ -1001,7 +1018,20 @@ pub fn key_in_scope(query: Query, path: str) -> bool {
             .None => true
             .Some(ancestor) => descendant_of(path, ancestor, false)
         }
+        .Kindless => {
+            let parent: str = parent_document_of(path)
+            match query.ancestor {
+                .None => parent.len() == 0
+                .Some(ancestor) => parent == ancestor
+            }
+        }
     }
+}
+
+/// The parent document path of a document path (`a/b/c/d` -> `a/b`, `a/b` -> ``).
+priv fn parent_document_of(path: str) -> str {
+    let collection: str = collection_of(path)
+    collection_of(collection)
 }
 
 /// Whether `path` lies strictly below `ancestor`; `need_document` requires at
@@ -1086,6 +1116,12 @@ priv fn candidate_source(store: Store, snapshot: Snapshot, query: Query, orders:
                 return CandidateSource { paths, ordered: is_name_ordered(orders) }
             }
             CandidateSource { paths: all, ordered: is_name_ordered(orders) }
+        }
+        .Kindless => {
+            let all: Vec<str> = store.all_paths()
+            let paths: Vec<str> = Vec.new<str>()
+            for i in 0..all.len() { if key_in_scope(query, all[i]) { paths.push(all[i].clone()) } }
+            CandidateSource { paths, ordered: is_name_ordered(orders) }
         }
     }
 }
@@ -1683,6 +1719,12 @@ priv fn scoped_paths(store: Store, snapshot: Snapshot, query: Query) -> Vec<str>
             }
             all
         }
+        .Kindless => {
+            let all: Vec<str> = store.all_paths()
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0..all.len() { if key_in_scope(query, all[i]) { out.push(all[i].clone()) } }
+            out
+        }
     }
 }
 
@@ -1944,7 +1986,7 @@ pub fn plan(store: Store, snapshot: Snapshot, query: Query) -> QueryPlan fails {
     let (target, scope): (str, IndexScope) = match query.scope {
         .Collection(path) => (path.clone(), .Collection)
         .CollectionGroup(id) => (id.clone(), .CollectionGroup)
-        .AllDescendants => {
+        .AllDescendants | .Kindless => {
             let ancestor: str = match query.ancestor {
                 .Some(a) => a.clone()
                 .None => ""
@@ -2000,7 +2042,7 @@ priv fn plan_candidates(store: Store, snapshot: Snapshot, query: Query) -> Query
             .CollectionScan
         }
         .CollectionGroup(_) => .CollectionGroupScan { ancestor: query.ancestor.clone() }
-        .AllDescendants => .DescendantKeys { ancestor: query.ancestor.clone() }
+        .AllDescendants | .Kindless => .DescendantKeys { ancestor: query.ancestor.clone() }
     }
 }
 

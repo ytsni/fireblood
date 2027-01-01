@@ -515,6 +515,29 @@ test "under ancestor restricts collection group and all descendants" {
     assert bad2
 }
 
+test "kindless queries cover direct children and descendants" {
+    let s: Store = seeded()?
+    let q: Query = Query.kindless()
+    let p: Vec<str> = paths_of(s, q)
+    assert p.len() == 6
+    let q2: Query = Query.kindless()
+    q2.under_ancestor("orders/a")?
+    let p2: Vec<str> = paths_of(s, q2)
+    assert p2.len() == 1 && p2[0] == "orders/a/items/i1"
+    let q3: Query = Query.all_descendants()
+    q3.under_ancestor("orders/a")?
+    let p3: Vec<str> = paths_of(s, q3)
+    assert p3.len() == 1 && p3[0] == "orders/a/items/i1"
+    let q4: Query = Query.kindless()
+    q4.where(Filter.Field(FieldFilter { path: .DocumentId, operator: .GreaterThanOrEqual, value: .Reference(resource_name("demo/(default)", "orders/d")) }))
+    let p4: Vec<str> = paths_of(s, q4)
+    assert p4.len() == 2 && p4[0] == "orders/d" && p4[1] == "orders/e"
+    let bad: bool = try { let q5: Query = Query.kindless(); q5.where(eq_filter("n", .Integer(1))); let _ = execute_paths(s, s.snapshot(), q5)?; false } catch { QueryError.KindRequiredForFilter { .. } => true, _ => ? }
+    assert bad
+    let bad2: bool = try { let q6: Query = Query.kindless(); q6.order_by(.Field(["n"]), .Ascending); let _ = execute_paths(s, s.snapshot(), q6)?; false } catch { QueryError.KindRequiredForOrder => true, _ => ? }
+    assert bad2
+}
+
 test "distinct numeric id paths stay distinct" {
     let s: Store = Store.new("demo/(default)")
     let _ = s.set("orders/__id5__", doc_fields(1, "paid", true, [.String("x")]))?
