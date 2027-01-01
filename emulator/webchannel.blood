@@ -27,6 +27,7 @@ pub struct WebChannel {
     pub history_base: u64
     pub listen_auto: bool
     pub write_acked: u64
+    pub write_done: bool
 }
 
 /// Whether `path` is a Firestore WebChannel endpoint.
@@ -142,10 +143,12 @@ priv fn webchannel_queue_to(mut server: ServerState, sid: str, payload: str) {
         // snapshot must stay deliverable on the first back-channel GET. The
         // excess is dropped in one pass so a large snapshot does not copy the
         // history once per evicted frame under the server lock.
-        let delivered: u64 = c.history.len().saturating_sub(c.pending.len())
-        let over: u64 = c.history.len().saturating_sub(4096)
-        let evict: u64 = if over < delivered { over } else { delivered }
-        if evict > 0 {
+        // Trim back to 4096 only after history grows past 8192 (or past the
+        // pending suffix), so a large change batch does not rebuild the vector
+        // once per frame.
+        let retain: u64 = if c.pending.len() > 4096 { c.pending.len() } else { 4096 }
+        if c.history.len() > retain + 4096 {
+            let evict: u64 = c.history.len() - retain
             let kept: Vec<str> = Vec.new<str>()
             for i in evict..c.history.len() { kept.push(c.history[i].clone()) }
             c.history = kept
@@ -360,6 +363,11 @@ priv fn webchannel_write_request(mut tenant: EmulatorState, mut server: ServerSt
             return
         }
     } else {
+        if ch.write_done {
+            let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
+            webchannel_queue_to(mut server, sid, webchannel_error_json(400, "FAILED_PRECONDITION", "the Write stream was already closed by an empty request"))
+            return
+        }
         if stream_id_in.len() > 0 {
             let _ = server.channels.modify(sid.clone(), { mut c => { c.failed = true } })
             webchannel_queue_to(mut server, sid, webchannel_error_json(400, "INVALID_ARGUMENT", "streamId is only allowed on the first WriteRequest"))
@@ -396,6 +404,10 @@ priv fn webchannel_write_request(mut tenant: EmulatorState, mut server: ServerSt
     let database: str = if database_in.len() > 0 { database_in } else { ch.database.clone() }
     let stream_id: str = if stream_id_in.len() > 0 { stream_id_in } else if ch.write_stream_id.len() > 0 { ch.write_stream_id.clone() } else { "0" }
     let first: bool = !ch.write_started
+    if !first && write_count == 0 {
+        // An empty request after the handshake closes the stream.
+        let _ = server.channels.modify(sid.clone(), { mut c => { c.write_done = true } })
+    }
     let token_num: u64 = ch.write_token
     let _ = server.channels.modify(sid.clone(), { mut c =>
         c.write_started = true
@@ -480,15 +492,20 @@ priv fn webchannel_listen_request(mut tenant: EmulatorState, mut server: ServerS
     }
     if auto_id {
         let _ = server.channels.modify(sid.clone(), { mut c => { c.listen_auto = true } })
-        let max_id: u32 = 0
-        for i in 0..ch.listen_targets.len() {
-            if ch.listen_targets[i].target_id > max_id { max_id = ch.listen_targets[i].target_id }
+        // Smallest unused positive int32 ID.
+        let candidate: u32 = 1
+        while true {
+            let used: bool = for i in 0..ch.listen_targets.len() {
+                if ch.listen_targets[i].target_id == candidate { break true }
+            } else { false }
+            if !used { break }
+            candidate += 1
         }
-        target_id = max_id + 1
+        target_id = candidate
     } else {
         let n: i64 = explicit_id ?? 0
-        if n < 0 {
-            webchannel_queue_to(mut server, sid, webchannel_remove_payload(0, .Some(webchannel_error_cause(3, "target ID must be positive"))))
+        if n < 0 || n > 2147483647 {
+            webchannel_queue_to(mut server, sid, webchannel_remove_payload(0, .Some(webchannel_error_cause(3, "target ID must be a positive int32"))))
             return
         }
         if ch.listen_auto {
@@ -785,6 +802,7 @@ priv fn webchannel_handshake(mut server: ServerState, kind: str, params: Map<str
         history_base: 0
         listen_auto: false
         write_acked: 0
+        write_done: false
     }
     server.channels.insert(sid.clone(), channel)
     for i in 0..count {
@@ -890,7 +908,9 @@ pub fn webchannel_handle_request(mut server: ServerState, req: HttpRequest) -> O
 pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(ch) = server.channels.lookup(sid.clone()) else { return (Vec.new<str>(), false) }
     if ch.closed || ch.back_channel_id != back_id { return (Vec.new<str>(), false) }
-    if ch.kind == "Listen" && ch.listen_targets.len() > 0 {
+    // A failed channel only delivers its queued error and then closes.
+    if ch.failed && ch.pending.len() == 0 { return (Vec.new<str>(), false) }
+    if !ch.failed && ch.kind == "Listen" && ch.listen_targets.len() > 0 {
         let (project, db) = webchannel_split_database(ch.database)
         if project.len() > 0 {
             let tenant: EmulatorState = try { server_enter_tenant(mut server, project, db)? } catch { e => { let _ = e; return (Vec.new<str>(), true) } }
@@ -899,7 +919,7 @@ pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) 
         }
     }
     let now: u64 = std.perf.now_ns()
-    if now.saturating_sub(ch.last_noop) > 10_000_000_000 {
+    if !ch.failed && now.saturating_sub(ch.last_noop) > 10_000_000_000 {
         let _ = server.channels.modify(sid.clone(), { mut c => { c.last_noop = now } })
         webchannel_queue_to(mut server, sid, "\"noop\"")
     }

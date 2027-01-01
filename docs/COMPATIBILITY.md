@@ -174,7 +174,11 @@ library. This page lists what is covered and what is not yet implemented.
   read `resource.data` are re-evaluated against each returned document. An
   empty result is allowed when the denial is only because there is no resource
   document to read (so listeners stay alive when their last matching document
-  is deleted); outright denials and structural denials still deny.
+  is deleted); outright denials, structural denials, independent failures
+  (such as an unauthenticated `request.auth.uid`), unknown ternary branches
+  and listings with descendant-derived `showMissing` placeholders still deny.
+  Historical queries are authorized against the same snapshot they execute
+  against (including `newTransaction.readOnly.readTime`).
 - Storage: `get` (metadata and downloads), `list`, `create` (media, multipart
   and resumable uploads), `update` (metadata patch) and `delete`. Storage list
   rules must also allow every object matching the prefix. Storage rules can
@@ -205,11 +209,13 @@ library. This page lists what is covered and what is not yet implemented.
   dropped connection does not lose responses or re-run writes. The opening
   `WriteRequest` must name the database, carry no writes and not try to
   resume a stream; later requests must keep the stream ID and database and
-  may not acknowledge an earlier token after a newer one. A `Listen` stream
-  is bound to the database it started with, enforces target ID assignment
-  rules (automatic IDs once used, explicit zero treated as automatic, negative
-  IDs rejected), elides duplicate document targets and includes `readTime` on
-  document deletions and removals. Verified with the browser build of
+  may not acknowledge an earlier token after a newer one, and an empty
+  request after the handshake closes the stream. A `Listen` stream is bound to
+  the database it started with, enforces target ID assignment rules (automatic
+  IDs once used, explicit zero treated as automatic, IDs must be positive
+  int32), elides duplicate document targets and includes `readTime` on
+  document deletions and removals. A failed channel delivers its queued error
+  and then stops polling and heartbeats. Verified with the browser build of
   `firebase` 13.5.1 (`setDoc`, `getDocs` including a 4,200-document initial
   snapshot, `onSnapshot` on documents and queries, concurrent listeners).
 - REST `documents:write` accepts `{streamId, writes, streamToken}` and returns

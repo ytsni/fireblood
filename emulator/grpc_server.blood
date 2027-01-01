@@ -44,6 +44,7 @@ pub struct GrpcCallState {
     pub polled_revision: u64
     pub listen_auto: bool
     pub write_acked: u64
+    pub write_done: bool
 }
 
 /// Per-call context forwarded from the HTTP/2 request headers to the REST
@@ -221,6 +222,7 @@ priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<ServerState
                 polled_revision: 0
                 listen_auto: false
                 write_acked: 0
+                write_done: false
             }
             calls.insert(stream, call)
             if method != "POST" || !std.text.starts_with(content_type, "application/grpc") {
@@ -1817,6 +1819,10 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
             return
         }
     } else {
+        if call_state.write_done {
+            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.FailedPrecondition, "the Write stream was already closed by an empty request"))
+            return
+        }
         if stream_id_in.len() > 0 {
             grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "streamId is only allowed on the first WriteRequest"))
             return
@@ -1848,6 +1854,10 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
     let database: str = if database_in.len() > 0 { database_in } else { call_state.database.clone() }
     let first: bool = !call_state.write_started
     let stream_id: str = if stream_id_in.len() > 0 { stream_id_in } else if call_state.write_stream_id.len() > 0 { call_state.write_stream_id.clone() } else { "0" }
+    if !first && write_count == 0 {
+        // An empty request after the handshake closes the stream.
+        let _ = calls.modify(stream, { mut c => { c.write_done = true } })
+    }
     let token_num: u64 = call_state.write_token
     let _ = calls.modify(stream, { mut c => {
         c.write_started = true
@@ -1933,12 +1943,19 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
     }
     if auto_id {
         let _ = calls.modify(stream, { mut c => { c.listen_auto = true } })
-        let max_id: u32 = 0
-        for i in 0..cs.listen_targets.len() { if cs.listen_targets[i].target_id > max_id { max_id = cs.listen_targets[i].target_id } }
-        target_id = max_id + 1
+        // Smallest unused positive int32 ID.
+        let candidate: u32 = 1
+        while true {
+            let used: bool = for i in 0..cs.listen_targets.len() {
+                if cs.listen_targets[i].target_id == candidate { break true }
+            } else { false }
+            if !used { break }
+            candidate += 1
+        }
+        target_id = candidate
     } else {
         let n: i64 = explicit_id ?? 0
-        if n < 0 {
+        if n < 0 || n > 2147483647 {
             let rm_resp = std.json.object()
             let rm_tc = std.json.object()
             rm_tc.push("targetChangeType", .Str { value: "REMOVE" })

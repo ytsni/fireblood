@@ -1432,3 +1432,79 @@ service cloud.firestore {
         assert st4 == 403
     }
 }
+
+test "emulator empty list probes handle ternaries, type checks and historical snapshots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let alice: str = emu_test_token("alice")
+        let bob: str = emu_test_token("bob")
+        // An unknown ternary condition with two false branches still denies.
+        let ternary_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if resource.data.public ? request.auth != null : false;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(ternary_rules)?
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st == 403
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st2 == 200
+        // A type check on an unknown binding stays unknown, so a signed-in
+        // listener stays alive while a signed-out one is denied.
+        let type_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      function valid(v) {
+        return v is string && request.auth != null;
+      }
+      allow list: if valid(resource.data.owner);
+    }
+  }
+}
+"#
+        state.rules = rules_parse(type_rules)?
+        let (st3, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st3 == 200
+        let (st4, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st4 == 403
+        // showMissing placeholders are not authorized by the empty-result
+        // exemption: only a subcollection document exists under users/alice.
+        let owner_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{id} {
+      allow list: if resource.data.owner == request.auth.uid;
+      allow write: if true;
+    }
+    match /users/{id}/workouts/{wid} {
+      allow write: if true;
+    }
+    match /notes/{id} {
+      allow list: if resource.data.owner == request.auth.uid;
+      allow write: if true;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(owner_rules)?
+        let (st5, _) = emu_call(mut state, "POST", "${root}/documents/users/alice/workouts?documentId=w1", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}")
+        assert st5 == 200
+        let (st6, _) = emu_call_auth(mut state, "GET", "${root}/documents/users?showMissing=true", "", alice)
+        assert st6 == 403
+        // A historical query is authorized against its execution snapshot.
+        let (st7, created) = emu_call(mut state, "POST", "${root}/documents/notes?documentId=n1", "{\"fields\":{\"owner\":{\"stringValue\":\"alice\"}}}")
+        assert st7 == 200
+        let update_time: str = emu_str(created, "updateTime")
+        let (st8, _) = emu_call(mut state, "DELETE", "${root}/documents/notes/n1", "")
+        assert st8 == 200
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"notes\"}]},\"newTransaction\":{\"readOnly\":{\"readTime\":\"${update_time}\"}}}"
+        let (st9, _) = emu_call_auth(mut state, "POST", "${root}/documents:runQuery", q, bob)
+        assert st9 == 403
+    }
+}

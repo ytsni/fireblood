@@ -2199,19 +2199,58 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
         }
         .Binary { op, left, right } => eval_binary(op, left.view(), right.view(), req, store, funcs, func_map, mut env, depth)?,
         .Ternary { cond, then_expr, else_expr } => {
-            let c: RVal = eval_expr(cond.view(), req, store, funcs, func_map, mut env, depth)?
+            let c_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(cond.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
+            let c: RVal = match c_res {
+                .Ok(v) => v,
+                .Err(err) => match err {
+                    EvalError.MissingResource => RVal.Missing,
+                    EvalError.Failed => fail .Failed
+                }
+            }
             match c {
                 .Bool(b) => if b {
                     eval_expr(then_expr.view(), req, store, funcs, func_map, mut env, depth)?
                 } else {
                     eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?
                 },
-                .Missing => fail .MissingResource,
+                .Missing => {
+                    // Unknown condition: the result is unknown only if some
+                    // branch could allow; two definite denials still deny.
+                    let unknown: bool = false
+                    let t_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(then_expr.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
+                    match t_res {
+                        .Err(err) => match err {
+                            EvalError.Failed => fail .Failed,
+                            EvalError.MissingResource => { unknown = true }
+                        },
+                        .Ok(tv) => match tv {
+                            .Bool(true) => { unknown = true },
+                            .Bool(false) => {}
+                            .Missing => { unknown = true }
+                            _ => fail .Failed
+                        }
+                    }
+                    let e_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
+                    match e_res {
+                        .Err(err) => match err {
+                            EvalError.Failed => fail .Failed,
+                            EvalError.MissingResource => { unknown = true }
+                        },
+                        .Ok(ev) => match ev {
+                            .Bool(true) => { unknown = true },
+                            .Bool(false) => {}
+                            .Missing => { unknown = true }
+                            _ => fail .Failed
+                        }
+                    }
+                    if unknown { fail .MissingResource }
+                    RVal.Bool(false)
+                },
                 _ => fail .Failed
             }
         }
         .Is { expr, type_name } => {
-            let v: RVal = eval_expr(expr.view(), req, store, funcs, func_map, mut env, depth)?
+            let v: RVal = rval_known(eval_expr(expr.view(), req, store, funcs, func_map, mut env, depth)?)?
             RVal.Bool(rval_is_type(v, type_name))
         }
         .Path(segs) => eval_path(segs, req, store, funcs, func_map, mut env, depth)?

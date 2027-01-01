@@ -2014,6 +2014,16 @@ priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: 
     // and structural denials (such as collection group queries without a
     // recursive rule) still deny.
     if docs.len() == 0 {
+        // A collection listing with showMissing can still return placeholders
+        // for documents that only exist as ancestors of subcollection
+        // documents, so the empty-result exemption does not apply then.
+        if r.path.len() > 0 {
+            let prefix: str = "${r.path}/"
+            let paths: Vec<str> = Store.all_paths(state.store)
+            for i in 0..paths.len() {
+                if std.text.starts_with(paths[i], prefix) { return .Deny }
+            }
+        }
         let (allowed, missing_resource) = rules_evaluate_probe(state.rules, r, state.store)
         if allowed || missing_resource { return .Allow }
         return .Deny
@@ -2126,6 +2136,16 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
             .Some(.Str { value }) => .Some(value.clone())
             _ => .None
         }
+        let read_time: Option<str> = match read_time {
+            .Some(t) => .Some(t),
+            .None => {
+                let ro: std.json.Value = (json.get("newTransaction") ?? .Null).get("readOnly") ?? .Null
+                match ro.get_view("readTime") {
+                    .Some(.Str { value }) => .Some(value.clone()),
+                    _ => .None
+                }
+            }
+        }
         let r: RulesRequest = rules_base(state, req, "firestore")
         r.method = "list"
         r.path = path
@@ -2186,6 +2206,7 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
         if req.method == "GET" {
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "list"
+            r.snapshot = .Some(rules_snapshot_for(state, http_query_first(params, "transaction"), http_query_first(params, "readTime")))
             return rules_list_with_resources(state, r, .Some(Query.kindless()))
         }
         return .Allow
