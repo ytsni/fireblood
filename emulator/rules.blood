@@ -2165,17 +2165,42 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
         .Str(s) => RVal.Str(s.clone()),
         .List(items) => {
             let out: Vec<RVal> = Vec.new<RVal>()
+            let missing: bool = false
             for i in 0..items.len() {
-                out.push(eval_expr(items[i], req, store, funcs, func_map, mut env, depth)?)
+                let v_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(items[i], req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
+                match v_res {
+                    .Err(err) => match err {
+                        EvalError.Failed => fail .Failed,
+                        // Keep evaluating later elements so an independent
+                        // failure still denies.
+                        EvalError.MissingResource => { missing = true }
+                    },
+                    .Ok(v) => match v {
+                        .Missing => { missing = true }
+                        _ => out.push(v)
+                    }
+                }
             }
+            if missing { fail .MissingResource }
             RVal.List(out)
         }
         .Map(entries) => {
             let out: Map<str, RVal> = Map.new<str, RVal>()
+            let missing: bool = false
             for i in 0..entries.len() {
-                let v: RVal = eval_expr(entries[i].value, req, store, funcs, func_map, mut env, depth)?
-                out.insert(entries[i].key.clone(), v)
+                let v_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(entries[i].value, req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
+                match v_res {
+                    .Err(err) => match err {
+                        EvalError.Failed => fail .Failed,
+                        EvalError.MissingResource => { missing = true }
+                    },
+                    .Ok(v) => match v {
+                        .Missing => { missing = true }
+                        _ => out.insert(entries[i].key.clone(), v)
+                    }
+                }
             }
+            if missing { fail .MissingResource }
             RVal.Map(out)
         }
         .Ident(name) => match env.lookup(name) {

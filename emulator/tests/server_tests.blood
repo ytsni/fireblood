@@ -1614,3 +1614,43 @@ service cloud.firestore {
         assert st2 == 200
     }
 }
+
+test "emulator empty list probes evaluate method arguments and literal elements" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let alice: str = emu_test_token("alice")
+        // A method on an unknown receiver still evaluates its arguments, so a
+        // signed-out request is denied while a signed-in listener stays alive.
+        let method_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if resource.data.members.hasAny([request.auth.uid]);
+    }
+  }
+}
+"#
+        state.rules = rules_parse(method_rules)?
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st == 403
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/items", "", alice)
+        assert st2 == 200
+        // A list literal with an unknown element before a failing one still
+        // denies.
+        let list_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /items/{id} {
+      allow list: if [resource.data.x, request.auth.uid].size() > 0;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(list_rules)?
+        let (st3, _) = emu_call(mut state, "GET", "${root}/documents/items", "")
+        assert st3 == 403
+        let (st4, _) = emu_call_auth(mut state, "GET", "${root}/documents/items", "", alice)
+        assert st4 == 200
+    }
+}
