@@ -2269,7 +2269,7 @@ priv fn match_prefix(segs: Vec<MatchSeg>, at: u64, req_segs: Vec<str>, rat: u64,
     }
 }
 
-priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> bool {
+priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64, mut errored: bool) -> bool {
     let req_segs: Vec<str> = full_request_segments(req)
     let full_path: Vec<MatchSeg> = Vec.new<MatchSeg>()
     for i in 0..prefix.len() { full_path.push(prefix[i].clone()) }
@@ -2309,7 +2309,7 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
     for i in 0..m.items.len() {
         match m.items[i] {
             .Let(l) => {
-                let v: RVal = try { eval_expr(l.value, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => { let_failed = true; RVal.Null } }
+                let v: RVal = try { eval_expr(l.value, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => { let_failed = true; errored = true; RVal.Null } }
                 if let_failed { break }
                 let lname: str = l.name.clone()
                 let old: Option<RVal> = env.lookup(lname)
@@ -2329,7 +2329,7 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
                         let ok: bool = match a.condition {
                             .None => true,
                             .Some(cond) => {
-                                let v: RVal = try { eval_expr(cond, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => RVal.Null }
+                                let v: RVal = try { eval_expr(cond, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => { errored = true; RVal.Null } }
                                 match v {
                                     .Bool(b) => b,
                                     _ => false
@@ -2350,7 +2350,7 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
             for i in 0..m.items.len() {
                 match m.items[i] {
                     .Match(child) => {
-                        if eval_match(child, full_path, req, store, funcs, local_funcs, mut env, depth) {
+                        if eval_match(child, full_path, req, store, funcs, local_funcs, mut env, depth, mut errored) {
                             result = true
                             break
                         }
@@ -2373,7 +2373,7 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
     result
 }
 
-priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store) -> bool {
+priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store, mut errored: bool) -> bool {
     let allowed: bool = false
     for s in 0..file.services.len() {
         let svc: view ServiceDef = file.services[s]
@@ -2391,14 +2391,14 @@ priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store) -> bool {
         }
         let let_failed: bool = false
         for i in 0..svc.lets.len() {
-            let v: RVal = try { eval_expr(svc.lets[i].value, req, store, file.funcs, func_map, mut env, 0)? } catch { EvalError.Failed => { let_failed = true; RVal.Null } }
+            let v: RVal = try { eval_expr(svc.lets[i].value, req, store, file.funcs, func_map, mut env, 0)? } catch { EvalError.Failed => { let_failed = true; errored = true; RVal.Null } }
             if let_failed { break }
             env.insert(svc.lets[i].name.clone(), v)
         }
         if let_failed { continue }
         let root_prefix: Vec<MatchSeg> = Vec.new<MatchSeg>()
         for i in 0..svc.matches.len() {
-            if eval_match(svc.matches[i], root_prefix, req, store, file.funcs, func_map, mut env, 0) {
+            if eval_match(svc.matches[i], root_prefix, req, store, file.funcs, func_map, mut env, 0, mut errored) {
                 allowed = true
                 break
             }
@@ -2412,6 +2412,17 @@ priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store) -> bool {
 /// get()/exists()/getAfter(). Never fails: evaluation errors deny.
 pub fn rules_evaluate(r: Ruleset, req: RulesRequest, store: Store) -> RulesDecision {
     if r.empty { return .Allow }
-    let ok: bool = eval_ruleset(r.file, req, store)
+    let ignored: bool = false
+    let ok: bool = eval_ruleset(r.file, req, store, mut ignored)
     if ok { .Allow } else { .Deny }
+}
+
+/// Evaluates the ruleset and reports whether evaluation errored (for example
+/// because `resource` is null and the rule reads `resource.data`). Returns
+/// `(allowed, errored)`.
+pub fn rules_evaluate_probe(r: Ruleset, req: RulesRequest, store: Store) -> (bool, bool) {
+    if r.empty { return (true, false) }
+    let errored: bool = false
+    let ok: bool = eval_ruleset(r.file, req, store, mut errored)
+    (ok, errored)
 }

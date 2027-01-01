@@ -2080,7 +2080,10 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
                 } else { false }
                 if !still {
                     changed = true
-                    let (st, _) = grpc_rest_call(state, "GET", "/v1/${path}", "", Vec.new<u8>(), ctx)
+                    // Internal existence check: admin bypass so a deleted document
+                    // is reported as documentDelete even when rules read resource.data.
+                    let admin_ctx: GrpcCall = GrpcCall { deadline: ctx.deadline, auth: "Bearer owner", encoding: ctx.encoding }
+                    let (st, _) = grpc_rest_call(state, "GET", "/v1/${path}", "", Vec.new<u8>(), admin_ctx)
                     let resp = std.json.object()
                     if st == 404 {
                         let dd = std.json.object()

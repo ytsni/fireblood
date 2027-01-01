@@ -534,7 +534,9 @@ priv fn webchannel_poll_listen(mut tenant: EmulatorState, mut server: ServerStat
             } else { false }
             if !still {
                 changed = true
-                let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "", body: "", auth: auth.clone() })
+                // Internal existence check: admin bypass so a deleted document
+                // is reported as documentDelete even when rules read resource.data.
+                let (st, _) = webchannel_tenant_call(mut tenant, WebCall { method: "GET", path: "/v1/${path}", query: "", body: "", auth: "Bearer owner" })
                 let resp = std.json.object()
                 if st == 404 {
                     let dd = std.json.object()

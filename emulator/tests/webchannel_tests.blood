@@ -269,3 +269,44 @@ test "webchannel listener sees a store clear" {
         assert std.text.starts_with(frames2[1], "[[7,[{\"targetChange\":{\"resumeToken\":")
     }
 }
+
+test "webchannel listener stays alive when its last matching document is deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let rules_text: str = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /notes/{id} {\n      allow read: if resource.data.owner == request.auth.uid;\n      allow write: if request.auth != null;\n    }\n  }\n}\n"
+        server.rules = rules_parse(rules_text)?
+        let alice: str = emu_test_token("alice")
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let (st0, _) = emu_server_call_auth(mut server, "POST", "${root}/documents/notes?documentId=n1", "{\"fields\":{\"owner\":{\"stringValue\":\"alice\"}}}", alice)
+        assert st0 == 200
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"notes\"}]}},\"targetId\":1002}}"
+        let hs_body: str = "headers=Authorization%3ABearer%20${alice}%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        // ADD, documentChange, CURRENT, heartbeat, noop.
+        assert frames.len() == 5
+        assert std.text.contains(frames[1], "\"documentChange\"")
+        assert std.text.contains(frames[2], "\"targetChangeType\":\"CURRENT\"")
+        // Deleting the only matching document must not terminate the listener.
+        let (st1, _) = emu_server_call_auth(mut server, "DELETE", "${root}/documents/notes/n1", "", alice)
+        assert st1 == 200
+        let (frames2, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames2.len() == 2
+        assert std.text.contains(frames2[0], "\"documentDelete\"")
+        assert std.text.contains(frames2[1], "\"resumeToken\"")
+        // A listener on an empty collection is accepted too.
+        let hs_body2: str = "headers=Authorization%3ABearer%20${alice}%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st2, body2) = wc_call(mut server, "POST", path, hs_query, hs_body2)
+        assert st2 == 200
+        let sid2: str = wc_sid(body2)
+        let (frames3, _) = webchannel_take_pending(mut server, sid2.clone(), 0)
+        // ADD, CURRENT, heartbeat, noop.
+        assert frames3.len() == 4
+        assert std.text.contains(frames3[0], "\"targetChangeType\":\"ADD\"")
+        assert std.text.contains(frames3[1], "\"targetChangeType\":\"CURRENT\"")
+    }
+}

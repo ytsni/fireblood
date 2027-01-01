@@ -171,8 +171,10 @@ library. This page lists what is covered and what is not yet implemented.
   `commit`/`batchWrite` (per write, with `getAfter` seeing the batch's pending
   writes), and `batchGet` (per document). List rules match the collection path
   with trailing wildcards unbound, as in the official emulator; rules that
-  read `resource.data` are re-evaluated against each returned document, and an
-  empty result stays denied.
+  read `resource.data` are re-evaluated against each returned document. An
+  empty result is allowed when the denial is only because there is no resource
+  document to read (so listeners stay alive when their last matching document
+  is deleted); outright denials and structural denials still deny.
 - Storage: `get` (metadata and downloads), `list`, `create` (media, multipart
   and resumable uploads), `update` (metadata patch) and `delete`. Storage list
   rules must also allow every object matching the prefix. Storage rules can

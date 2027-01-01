@@ -1648,7 +1648,15 @@ priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.F
                     let rewritten: std.Result<(), DiskError> = try { .Ok(disk_rewrite_snapshot(dir, fresh)?) } catch { e => .Err(e) }
                     match rewritten {
                         .Ok(_) => {}
-                        .Err(e) => fail ApiError.Internal { message: disk_message(e) }
+                        .Err(e) => {
+                            // The disk is already empty; keep memory in step and
+                            // stop accepting writes until a clear succeeds.
+                            state.store = fresh
+                            state.wal_broken = true
+                            state.transactions = Map.new<str, Transaction>()
+                            state.tx_touched = Map.new<str, u64>()
+                            fail ApiError.Internal { message: disk_message(e) }
+                        }
                     }
                     state.store = fresh
                     state.wal_broken = false
@@ -1995,10 +2003,17 @@ priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: 
         .None => state.store.snapshot()
     }
     let docs: Vec<QueryDocument> = try { execute(state.store, snap, q)? } catch { e => { let _ = e; return .Deny } }
-    // An empty result cannot prove the rule would allow any document, so keep
-    // the denial (this also preserves structural denials such as collection
-    // group queries without a recursive rule).
-    if docs.len() == 0 { return .Deny }
+    // An empty result cannot prove the rule would allow any document. Allow it
+    // when the denial is only because there is no resource document to read
+    // (for example `resource.data.owner == request.auth.uid`), so listeners
+    // stay alive when their last matching document goes away; outright denials
+    // and structural denials (such as collection group queries without a
+    // recursive rule) still deny.
+    if docs.len() == 0 {
+        let (allowed, errored) = rules_evaluate_probe(state.rules, r, state.store)
+        if allowed || errored { return .Allow }
+        return .Deny
+    }
     for i in 0..docs.len() {
         let r2: RulesRequest = RulesRequest {
             service: r.service.clone()
