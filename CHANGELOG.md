@@ -1,3 +1,10 @@
+## [0.1.2](https://github.com/ytsni/fireblood/compare/v0.1.1...v0.1.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* harden emulator write validation, transactions and HTTP deadlines ([afe94ea](https://github.com/ytsni/fireblood/commit/afe94ea43c3dac5ad9c53e374bd5cf77cc2f161920fb81b572d52710a5bb040e))
+
 ## [0.1.1](https://github.com/ytsni/fireblood/compare/v0.1.0...v0.1.1) (2027-01-01)
 
 
