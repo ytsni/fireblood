@@ -59,6 +59,9 @@ changed are touched, and a no-op set leaves the stored update time, history
 and change log untouched. `Store.preview_writes` returns a `WritePreview` that
 reads the post-write state from a copy of the store.
 
+The emulator clear endpoint keeps the store's revision counter monotonic so
+listeners and read times never observe a repeated revision.
+
 `Store.gc(horizon)` drops history older than the horizon; `history_len` reports
 the number of versions for a path; `memory_usage` reports approximate bytes
 held by documents, history, indexes and the change log.
@@ -203,9 +206,9 @@ streams:
   wraps the server state in `std.sync.Shared<std.sync.Mutex<ServerState>>`,
   and runs the accept loop; accepted descriptors are handed over a channel to
   a pool of worker tasks that serve connections concurrently. Long-lived
-  streams (WebChannel back channels and REST `documents:listen`) are handed
-  off to a separate streaming worker pool (at least 16 workers) so they never
-  starve ordinary request workers.
+  connections (HTTP/2 gRPC connections, WebChannel back channels and REST
+  `documents:listen`) are handed off to a separate streaming worker pool (at
+  least 16 workers) so they never starve ordinary request workers.
 
 Transactions are stored in a map keyed by a base64 token (`tx-N`); the
 transaction is removed from the map around `execute`/`get`/`commit` calls and

@@ -161,7 +161,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
                         let sr = srx.share()
                         loop {
                             let job: StreamJob = try { sr.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-                            serve_streaming_connection(shared, job.fd, job.req)
+                            serve_streaming_connection(shared, job.fd, job.request)
                             std.sys.Net.close_quiet(move job.fd)
                         }
                         std.sync.Receiver.release(move sr)
@@ -182,13 +182,13 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
                                         .Ok(_) => {}
                                         .Err(e) => match e {
                                             .Full { item } => {
-                                                let StreamJob { fd, req } = item
-                                                let _ = req
+                                                let StreamJob { fd, request } = item
+                                                let _ = request
                                                 std.sys.Net.close_quiet(move fd)
                                             },
                                             .Closed { item } => {
-                                                let StreamJob { fd, req } = item
-                                                let _ = req
+                                                let StreamJob { fd, request } = item
+                                                let _ = request
                                                 std.sys.Net.close_quiet(move fd)
                                             }
                                         }

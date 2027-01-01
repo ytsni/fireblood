@@ -239,7 +239,7 @@ test "webchannel listen reports rules denials as target errors" {
         assert frames.len() == 3
         assert std.text.contains(frames[0], "\"targetChangeType\":\"ADD\"")
         assert std.text.contains(frames[1], "\"targetChangeType\":\"REMOVE\"")
-        assert std.text.contains(frames[1], "\"cause\":{\"code\":403")
+        assert std.text.contains(frames[1], "\"cause\":{\"code\":7")
         assert frames[2] == "[[3,[\"noop\"]]]"
     }
 }

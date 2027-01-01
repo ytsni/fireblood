@@ -1668,17 +1668,21 @@ priv fn grpc_database_target(database: str) -> (str, str) {
     ("", "")
 }
 
-priv fn grpc_current_revision(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_current_revision(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str, call_deadline: Option<u64>) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
     let (project, db) = grpc_database_target(database)
-    if project.len() == 0 { return 0 }
-    let rev: u64 = 0
-    let deadline: u64 = std.perf.now_ns() + 10_000_000_000
+    if project.len() == 0 { return .None }
+    let mut_deadline: u64 = std.perf.now_ns() + 10_000_000_000
+    let deadline: u64 = match call_deadline {
+        .Some(at) => if at < mut_deadline { at } else { mut_deadline },
+        .None => mut_deadline
+    }
+    let rev: Option<u64> = .None
     while std.perf.now_ns() < deadline {
-        let attempt: Option<u64> = std.sync.Shared.try_with_mutex(state, { mut server =>
-            let tenant: EmulatorState = try { server_enter_tenant(mut server, project, db)? } catch { e => { let _ = e; return 0 } }
+        let attempt: Option<Option<u64>> = std.sync.Shared.try_with_mutex(state, { mut server =>
+            let tenant: EmulatorState = try { server_enter_tenant(mut server, project, db)? } catch { e => { let _ = e; return .None } }
             let r: u64 = tenant.store.revision
             server_leave_tenant(mut server, project, db, move tenant)
-            r
+            .Some(r)
         })
         match attempt {
             .Some(r) => { rev = r; break }
@@ -1694,10 +1698,9 @@ priv fn grpc_resume_token(revision: u64) -> str {
     std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)
 }
 
-priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str, target: std.json.Value, call: GrpcCall) -> (Vec<str>, Vec<std.json.Value>, u64, Option<(i64, str)>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, database: str, target: std.json.Value, call: GrpcCall, revision: u64) -> (Vec<str>, Vec<std.json.Value>, u64, Option<(i64, str)>) needs { std.sys.Fs, std.sys.Clock } {
     let paths: Vec<str> = Vec.new<str>()
     let docs: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    let revision: u64 = grpc_current_revision(state, database)
     let read_time: str = format_timestamp(Timestamp { seconds: revision.to_i64(), nanos: 0 })
     match target.get_view("query") {
         .Some(q) => {
@@ -1709,6 +1712,10 @@ priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerSt
                 .Some(.Str { value }) => value.clone(),
                 _ => ""
             }
+            let root: str = "${database}/documents"
+            if parent.len() > 0 && (!grpc_valid_parent(parent) || (parent != root && !std.text.starts_with(parent, "${root}/"))) {
+                return (paths, docs, revision, .Some((3, "invalid query parent for requested database")))
+            }
             let path: str = if parent.len() > 0 { "/v1/${parent}:runQuery" } else { "/v1/${database}/documents:runQuery" }
             let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()), call)
             if status != 200 {
@@ -1716,7 +1723,7 @@ priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerSt
                     .Some(e) => (e.get("message") ?? .Null).as_str() ?? "listen query failed",
                     .None => "listen query failed"
                 }
-                return (paths, docs, revision, .Some((status.to_i64(), msg)))
+                return (paths, docs, revision, .Some((listen_error_code(status, resp), msg)))
             }
             match resp {
                 .List { items } => {
@@ -1744,9 +1751,8 @@ priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerSt
                     let prefix: str = "${database}/documents/"
                     for i in 0..items.len() {
                         let name: str = items.get(i).as_str() ?? ""
-                        if name.len() == 0 { continue }
-                        if !std.text.starts_with(name, prefix) {
-                            return (paths, docs, revision, .Some((3, "document name is outside the requested database")))
+                        if !std.text.starts_with(name, prefix) || !valid_document_path(name[prefix.len()..].clone()) {
+                            return (paths, docs, revision, .Some((3, "invalid document name for requested database")))
                         }
                         let (status, doc) = grpc_rest_call(state, "GET", "/v1/${name}", "readTime=${read_time}", Vec.new<u8>(), call)
                         if status == 200 {
@@ -1757,7 +1763,7 @@ priv fn grpc_listen_snapshot(state: view std.sync.Shared<std.sync.Mutex<ServerSt
                                 .Some(e) => (e.get("message") ?? .Null).as_str() ?? "listen document read failed",
                                 .None => "listen document read failed"
                             }
-                            return (paths, docs, revision, .Some((status.to_i64(), msg)))
+                            return (paths, docs, revision, .Some((listen_error_code(status, doc), msg)))
                         }
                     }
                 }
@@ -1787,6 +1793,11 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
     let writes: std.json.Value = (req.get("writes") ?? .Null).clone()
     let write_count: u64 = writes.len()
     let .Some(call_state) = calls.lookup(stream) else { return }
+    let token_in: str = (req.get("streamToken") ?? .Null).as_str() ?? ""
+    if !call_state.write_started && token_in.len() > 0 {
+        grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.FailedPrecondition, "Write stream resume is not supported"))
+        return
+    }
     let database: str = if database_in.len() > 0 { database_in } else { call_state.database.clone() }
     let first: bool = !call_state.write_started
     let stream_id: str = if stream_id_in.len() > 0 { stream_id_in } else if call_state.write_stream_id.len() > 0 { call_state.write_stream_id.clone() } else { "0" }
@@ -1870,6 +1881,11 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
         if cs.listen_targets[i].target_id == target_id { break true }
     } else { false }
     if duplicate {
+        let _ = calls.modify(stream, { mut c => {
+            let kept: Vec<GrpcListenTarget> = Vec.new<GrpcListenTarget>()
+            for i in 0..c.listen_targets.len() { if c.listen_targets[i].target_id != target_id { kept.push(c.listen_targets[i].clone()) } }
+            c.listen_targets = kept
+        } })
         let rm_resp = std.json.object()
         let rm_tc = std.json.object()
         rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
@@ -1894,21 +1910,35 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
     add_resp.push("targetChange", add_tc.finish())
     let add_bytes: Vec<u8> = try { pb_encode_listen_response(add_resp.finish())? } catch { e => { let _ = e; return } }
     grpc_stream_send(mut conn, stream, mut output, mut calls, add_bytes)
-    match target_json.get_view("resumeToken") {
-        .Some(_) => {
-            let rs_resp = std.json.object()
-            let rs_tc = std.json.object()
-            rs_tc.push("targetChangeType", .Str { value: "RESET" })
-            let rs_ids = std.buf.new<std.json.Value>()
-            rs_ids.push(std.json.Value.from_u64(target_id.to_u64()))
-            rs_tc.push("targetIds", .List { items: rs_ids })
-            rs_resp.push("targetChange", rs_tc.finish())
-            let rs_bytes: Vec<u8> = try { pb_encode_listen_response(rs_resp.finish())? } catch { e => { let _ = e; return } }
-            grpc_stream_send(mut conn, stream, mut output, mut calls, rs_bytes)
-        }
-        .None => {}
+    let resumed: bool = target_json.get_view("resumeToken") is .Some(_) || target_json.get_view("readTime") is .Some(_)
+    if resumed {
+        let rs_resp = std.json.object()
+        let rs_tc = std.json.object()
+        rs_tc.push("targetChangeType", .Str { value: "RESET" })
+        let rs_ids = std.buf.new<std.json.Value>()
+        rs_ids.push(std.json.Value.from_u64(target_id.to_u64()))
+        rs_tc.push("targetIds", .List { items: rs_ids })
+        rs_resp.push("targetChange", rs_tc.finish())
+        let rs_bytes: Vec<u8> = try { pb_encode_listen_response(rs_resp.finish())? } catch { e => { let _ = e; return } }
+        grpc_stream_send(mut conn, stream, mut output, mut calls, rs_bytes)
     }
-    let (paths, docs, revision, err) = grpc_listen_snapshot(state, database, target_json, call)
+    let .Some(revision) = grpc_current_revision(state, database, call.deadline) else {
+        let rm_resp = std.json.object()
+        let rm_tc = std.json.object()
+        rm_tc.push("targetChangeType", .Str { value: "REMOVE" })
+        let rm_ids = std.buf.new<std.json.Value>()
+        rm_ids.push(std.json.Value.from_u64(target_id.to_u64()))
+        rm_tc.push("targetIds", .List { items: rm_ids })
+        let cause = std.json.object()
+        cause.push("code", std.json.Value.from_i64(14))
+        cause.push("message", .Str { value: "emulator state is unavailable" })
+        rm_tc.push("cause", cause.finish())
+        rm_resp.push("targetChange", rm_tc.finish())
+        let rm_bytes: Vec<u8> = try { pb_encode_listen_response(rm_resp.finish())? } catch { e => { let _ = e; return } }
+        grpc_stream_send(mut conn, stream, mut output, mut calls, rm_bytes)
+        return
+    }
+    let (paths, docs, revision, err) = grpc_listen_snapshot(state, database, target_json, call, revision)
     match err {
         .Some(e) => {
             let (code, message) = e
@@ -1977,7 +2007,7 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
     }
     let _ = calls.modify(stream, { mut c => {
         c.listen_targets.push(GrpcListenTarget { target_id, target_json: target_json.clone(), paths: paths.clone(), docs: docs.clone() })
-        c.polled_revision = revision
+        if c.listen_targets.len() == 1 { c.polled_revision = revision }
     } })
 }
 
@@ -1989,7 +2019,7 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
         let .Some(call_state) = calls.lookup(stream) else { continue }
         let ctx: GrpcCall = GrpcCall { deadline: call_state.deadline, auth: call_state.auth.clone(), encoding: call_state.encoding }
         let database: str = call_state.database.clone()
-        let current_rev: u64 = grpc_current_revision(state, database)
+        let .Some(current_rev) = grpc_current_revision(state, database, call_state.deadline) else { continue }
         if current_rev == call_state.polled_revision { continue }
         let targets: Vec<GrpcListenTarget> = call_state.listen_targets.clone()
         let new_targets: Vec<GrpcListenTarget> = Vec.new<GrpcListenTarget>()
@@ -1997,8 +2027,8 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
         let revision: u64 = current_rev
         for t in 0..targets.len() {
             let target: GrpcListenTarget = targets[t].clone()
-            let (paths, docs, rev, err) = grpc_listen_snapshot(state, database, target.target_json, ctx)
-            revision = rev
+            let (paths, docs, rev, err) = grpc_listen_snapshot(state, database, target.target_json, ctx, current_rev)
+            let _ = rev
             match err {
                 .Some(e) => {
                     let (code, message) = e

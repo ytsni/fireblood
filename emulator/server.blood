@@ -244,7 +244,11 @@ pub fn route_server(mut server: ServerState, req: HttpRequest) -> HttpResponse n
 /// Handles one request against the multi-tenant server state.
 pub fn handle_request_server(mut server: ServerState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     if req.method == "OPTIONS" {
-        return HttpResponse { status: 204, content_type: "text/plain", body: "", raw_body: .None, headers: Map.new<str, str>() }
+        let headers: Map<str, str> = Map.new<str, str>()
+        headers.insert("Access-Control-Allow-Origin", webchannel_origin(req))
+        headers.insert("Access-Control-Allow-Credentials", "true")
+        headers.insert("Vary", "Origin")
+        return HttpResponse { status: 204, content_type: "text/plain", body: "", raw_body: .None, headers }
     }
     match webchannel_handle_request(mut server, req) {
         .Some(resp) => return resp,
@@ -1631,15 +1635,20 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>, headers: Map
 }
 
 priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    // Keep the revision counter monotonic across clears so listeners and
+    // read times never observe a repeated revision.
+    let keep_revision: u64 = state.store.revision
     match state.disk_dir {
         .Some(dir) => {
             try {
                 let fresh: Store = disk_clear(dir, state.store.database)?
+                fresh.revision = keep_revision
                 state.store = fresh
                 state.wal_broken = false
             } catch { e => {
                 if disk_clear_pending(dir) {
                     state.store = Store.new(state.store.database)
+                    state.store.revision = keep_revision
                     state.wal_broken = false
                     state.transactions = Map.new<str, Transaction>()
                     state.tx_touched = Map.new<str, u64>()
@@ -1649,6 +1658,7 @@ priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.F
         }
         .None => {
             state.store = Store.new(state.store.database)
+            state.store.revision = keep_revision
             state.wal_broken = false
         }
     }
@@ -2777,11 +2787,17 @@ pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpRespons
     try { route(mut state, req)? } catch { e => api_error_response(e) }
 }
 
+/// What a streaming connection needs to be served.
+pub enum StreamRequest {
+    Grpc { buf: std.bytes.Bytes }
+    Http { req: HttpRequest }
+}
+
 /// A long-lived streaming connection handed off to the streaming worker pool
 /// so it does not occupy a regular request worker.
 pub struct StreamJob {
     pub fd: std.os.Fd
-    pub req: HttpRequest
+    pub request: StreamRequest
 }
 
 /// Reads one request from a connection, handles it and writes the response.
@@ -2789,9 +2805,9 @@ pub struct StreamJob {
 /// Returns a [[StreamJob]] when the request must be served by the streaming
 /// pool; the caller owns the fd then.
 pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, move fd: std.os.Fd) -> Option<StreamJob> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let stream_req: Option<HttpRequest> = serve_connection_inner(state, fd)
+    let stream_req: Option<StreamRequest> = serve_connection_inner(state, fd)
     match stream_req {
-        .Some(req) => .Some(StreamJob { fd, req })
+        .Some(request) => .Some(StreamJob { fd, request })
         .None => {
             std.sys.Net.close_quiet(move fd)
             .None
@@ -2800,20 +2816,24 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>
 }
 
 /// Serves a streaming connection handed off by [[serve_connection]].
-pub fn serve_streaming_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, req: HttpRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    if webchannel_is_back_channel(req) {
-        serve_webchannel_back_channel(state, fd, req)
-    } else if rest_listen_is_request(req) {
-        serve_rest_listen(state, fd, req)
+pub fn serve_streaming_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, move request: StreamRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    match request {
+        .Grpc { buf } => serve_grpc_connection(state, fd, move buf),
+        .Http { req } => {
+            if webchannel_is_back_channel(req) {
+                serve_webchannel_back_channel(state, fd, req)
+            } else if rest_listen_is_request(req) {
+                serve_rest_listen(state, fd, req)
+            }
+        }
     }
 }
 
-priv fn serve_connection_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn serve_connection_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd) -> Option<StreamRequest> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let read_deadline: u64 = std.perf.now_ns() + 10000000000
     if http_read_preface(fd, mut buf, read_deadline) {
-        serve_grpc_connection(state, fd, move buf)
-        return .None
+        return .Some(StreamRequest.Grpc { buf })
     }
     let req_deadline: u64 = std.perf.now_ns() + 10000000000
     let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf, req_deadline)? } catch {
@@ -2837,7 +2857,7 @@ priv fn serve_connection_inner(state: view std.sync.Shared<std.sync.Mutex<Server
     }
     let .Some(req) = req_opt else { return .None }
     if webchannel_is_back_channel(req) || rest_listen_is_request(req) {
-        return .Some(req)
+        return .Some(StreamRequest.Http { req })
     }
     // Bound the wait for the shared state mutex so a long-running request
     // cannot leave other connections waiting forever.
