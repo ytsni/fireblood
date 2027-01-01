@@ -15,6 +15,8 @@ priv fn rules_test_req(service: str, method: str, path: str) -> RulesRequest {
         query_limit: .None
         query_offset: .None
         query_order_by: Vec.new<str>()
+        collection_group: false
+        snapshot: .None
     }
 }
 
@@ -762,8 +764,10 @@ service cloud.firestore {
         && ({'a': 1}).hasOnly({'a': 1, 'b': 2})
         && ({'a': 1, 'b': 2}).diff({'a': 1, 'b': 3}).affectedKeys().hasOnly(['b'])
         && ({'a': 1, 'b': 2}).diff({'a': 1, 'b': 3}).changedKeys().hasOnly(['b'])
-        && ({'a': 1}).diff({'a': 1, 'b': 2}).addedKeys().hasOnly(['b'])
-        && ({'a': 1, 'b': 2}).diff({'a': 1}).removedKeys().hasOnly(['b'])
+        && ({'a': 1}).diff({'a': 1, 'b': 2}).removedKeys().hasOnly(['b'])
+        && ({'a': 1}).diff({'a': 1, 'b': 2}).addedKeys().size() == 0
+        && ({'a': 1, 'b': 2}).diff({'a': 1}).addedKeys().hasOnly(['b'])
+        && ({'a': 1, 'b': 2}).diff({'a': 1}).removedKeys().size() == 0
         && ({'a': 1}).diff({'a': 1}).unchangedKeys().hasOnly(['a']);
       allow write: if true;
     }

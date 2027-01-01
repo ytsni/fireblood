@@ -799,3 +799,107 @@ service firebase.storage {
     }
 }
 
+
+test "emulator rules cover transforms, pending, batchWrite and query scopes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /counters/{id} {
+      allow read: if true;
+      allow create: if request.resource.data.count == 1;
+      allow update: if request.resource.data.count == resource.data.count + 1
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['count']);
+    }
+    match /pair/{id} {
+      allow read: if true;
+      allow update: if getAfter(/databases/$(database)/documents/pair/$(id)).data.a == 1
+        && getAfter(/databases/$(database)/documents/pair/$(id)).data.b == 2;
+    }
+    match /locked/{id} {
+      allow read, write: if false;
+    }
+    match /posts/{id} {
+      allow read, list: if true;
+    }
+    match /{path=**}/comments/{id} {
+      allow read, list: if true;
+    }
+    match /users/{uid} {
+      allow get: if true;
+      allow list: if false;
+    }
+    match /users/{uid}/private/{id} {
+      allow read: if false;
+    }
+    match /jobs:write/{id} {
+      allow create: if false;
+    }
+    match /hist/{id} {
+      allow get: if resource.data.owner == request.auth.uid;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        let alice: str = emu_test_token("alice")
+        // Transforms are visible to rules: increment 1 -> 2 is allowed.
+        let (st0, _) = emu_call(mut state, "POST", "${root}/documents/counters?documentId=c1", "{\"fields\":{\"count\":{\"integerValue\":\"1\"}}}")
+        assert st0 == 200
+        let inc_ok: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/counters/c1\",\"fields\":{\"count\":{\"integerValue\":\"1\"}}},\"updateTransforms\":[{\"fieldPath\":\"count\",\"increment\":{\"integerValue\":\"1\"}}]}]}"
+        let (st1, _) = emu_call(mut state, "POST", "${root}/documents:commit", inc_ok)
+        assert st1 == 200
+        // Increment by 3 (1 -> 4) violates the rule.
+        let inc_bad: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/counters/c1\",\"fields\":{\"count\":{\"integerValue\":\"1\"}}},\"updateTransforms\":[{\"fieldPath\":\"count\",\"increment\":{\"integerValue\":\"3\"}}]}]}"
+        let (st2, _) = emu_call(mut state, "POST", "${root}/documents:commit", inc_bad)
+        assert st2 == 403
+        // Cumulative pending: two patches in one commit, getAfter sees both.
+        let (st3, _) = emu_call(mut state, "POST", "${root}/documents/pair?documentId=p1", "{\"fields\":{\"a\":{\"integerValue\":\"0\"},\"b\":{\"integerValue\":\"0\"}}}")
+        assert st3 == 403
+        let (st4, _) = emu_call_auth(mut state, "POST", "${root}/documents/pair?documentId=p1", "{\"fields\":{\"a\":{\"integerValue\":\"0\"},\"b\":{\"integerValue\":\"0\"}}}", "owner")
+        assert st4 == 200
+        let pair_commit: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/pair/p1\",\"fields\":{\"a\":{\"integerValue\":\"1\"}}},\"updateMask\":{\"fieldPaths\":[\"a\"]}},{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/pair/p1\",\"fields\":{\"b\":{\"integerValue\":\"2\"}}},\"updateMask\":{\"fieldPaths\":[\"b\"]}}]}"
+        let (st5, _) = emu_call(mut state, "POST", "${root}/documents:commit", pair_commit)
+        assert st5 == 200
+        // BatchWrite: allowed write succeeds, denied write gets PERMISSION_DENIED.
+        let bw: str = "{\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/counters/c1\",\"fields\":{\"count\":{\"integerValue\":\"2\"}}},\"updateTransforms\":[{\"fieldPath\":\"count\",\"increment\":{\"integerValue\":\"1\"}}]},{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/locked/l1\",\"fields\":{\"x\":{\"integerValue\":\"1\"}}}}]}"
+        let (st6, bw_resp) = emu_call(mut state, "POST", "${root}/documents:batchWrite", bw)
+        assert st6 == 200
+        let statuses: std.json.Value = bw_resp.get("status") ?? .Null
+        assert statuses.len() == 2
+        assert ((statuses.at(0) ?? .Null).get("code") ?? .Null).as_i64() == .None
+        assert ((statuses.at(1) ?? .Null).get("code") ?? .Null).as_i64() == .Some(7)
+        // Collection-group queries require a recursive rule.
+        let (st7, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"posts\",\"allDescendants\":true}]}}")
+        assert st7 == 403
+        let (st8, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"comments\",\"allDescendants\":true}]}}")
+        assert st8 == 200
+        let (st9, _) = emu_call(mut state, "POST", "${root}/documents:runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"posts\"}]}}")
+        assert st9 == 200
+        // Kindless listing under a document is denied even when get is allowed.
+        let (st10, _) = emu_call(mut state, "GET", "${root}/documents/users/alice?kindless=true", "")
+        assert st10 == 403
+        // Action-suffix collection create is checked as a create.
+        let (st11, _) = emu_call(mut state, "POST", "${root}/documents/jobs:write?documentId=j1&createDocument=true", "{\"fields\":{\"x\":{\"integerValue\":\"1\"}}}")
+        assert st11 == 403
+        // Historical reads are authorized against the selected snapshot.
+        let (st12, _) = emu_call_auth(mut state, "POST", "${root}/documents/hist?documentId=h1", "{\"fields\":{\"owner\":{\"stringValue\":\"alice\"}}}", "owner")
+        assert st12 == 200
+        let (st13, hist) = emu_call_auth(mut state, "GET", "${root}/documents/hist/h1", "", alice)
+        assert st13 == 200
+        let rt: str = emu_str(hist, "updateTime")
+        let (st14, _) = emu_call_auth(mut state, "PATCH", "${root}/documents/hist/h1", "{\"fields\":{\"owner\":{\"stringValue\":\"bob\"}}}", "owner")
+        assert st14 == 200
+        let (st15, _) = emu_call_auth(mut state, "GET", "${root}/documents/hist/h1", "", alice)
+        assert st15 == 403
+        let (st16, _) = emu_call_auth(mut state, "GET", "${root}/documents/hist/h1?readTime=${rt}", "", alice)
+        assert st16 == 200
+        // Verify requires read access.
+        let verify: str = "{\"writes\":[{\"verify\":\"projects/demo-project/databases/(default)/documents/locked/l1\",\"currentDocument\":{\"exists\":false}}]}"
+        let (st17, _) = emu_call(mut state, "POST", "${root}/documents:commit", verify)
+        assert st17 == 403
+    }
+}
+

@@ -41,6 +41,19 @@ priv struct PendingUpload {
     priv content_type: str
     priv meta: ObjectMeta
     priv received: Vec<u8>
+    priv if_generation_match: Option<u64>
+}
+
+/// A parsed `fields` projection mask for GCS JSON responses.
+priv struct FieldMask {
+    priv all: bool
+    priv children: Map<str, FieldMask>
+}
+
+/// Cursor over a `fields` mask string.
+priv struct MaskCursor {
+    priv text: str
+    priv pos: u64
 }
 
 /// A bucket and object name pair.
@@ -330,10 +343,19 @@ priv fn header_lookup(headers: Map<str, str>, key: str) -> Option<str> {
     }
 }
 
-priv fn check_generation_precondition(state: StorageState, bucket: str, name: str, params: Map<str, Vec<str>>) fails { ApiError } {
+priv fn parse_generation_precondition(params: Map<str, Vec<str>>) -> Option<u64> fails { ApiError } {
     match http_query_first(params, "ifGenerationMatch") {
         .Some(v) => {
             let expected: u64 = try { std.num.parse_u64(v.trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ifGenerationMatch" } } }
+            .Some(expected)
+        }
+        .None => .None
+    }
+}
+
+priv fn check_generation_precondition(state: StorageState, bucket: str, name: str, params: Map<str, Vec<str>>) fails { ApiError } {
+    match parse_generation_precondition(params)? {
+        .Some(expected) => {
             let key: str = object_key(bucket, name)
             let current: u64 = match state.objects.get_view(key) {
                 .Some(obj) => obj.generation
@@ -345,6 +367,151 @@ priv fn check_generation_precondition(state: StorageState, bucket: str, name: st
         }
         .None => {}
     }
+}
+
+// --- fields= projection ---
+
+priv fn field_mask_empty() -> FieldMask {
+    FieldMask { all: false, children: Map.new<str, FieldMask>() }
+}
+
+priv fn field_mask_all() -> FieldMask {
+    FieldMask { all: true, children: Map.new<str, FieldMask>() }
+}
+
+priv fn mask_skip_ws(mut c: MaskCursor) {
+    while c.pos < c.text.len() {
+        let b: u8 = c.text.byte(c.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { c.pos += 1 } else { break }
+    }
+}
+
+priv fn mask_parse_name(mut c: MaskCursor) -> str {
+    let start: u64 = c.pos
+    while c.pos < c.text.len() {
+        let b: u8 = c.text.byte(c.pos)
+        if b == 44 || b == 40 || b == 41 || b == 47 || b == 46 || b == 32 || b == 9 || b == 10 || b == 13 { break }
+        c.pos += 1
+    }
+    c.text[start..c.pos].clone()
+}
+
+priv fn field_mask_merge(mut dst: FieldMask, src: FieldMask) {
+    if src.all {
+        dst.all = true
+        return
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    src.children.for_each { k, _v => keys.push(k.clone()) }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let child: FieldMask = src.children.lookup(k.clone()) ?? field_mask_empty()
+        if dst.children.contains(k.clone()) {
+            let _ = dst.children.modify(k.clone(), { mut existing => field_mask_merge(mut existing, child.clone()) })
+        } else {
+            dst.children.insert(k.clone(), child)
+        }
+    }
+}
+
+priv fn mask_parse_term(mut c: MaskCursor) -> FieldMask {
+    mask_skip_ws(mut c)
+    if c.pos >= c.text.len() { return field_mask_empty() }
+    if c.text.byte(c.pos) == 42 {
+        c.pos += 1
+        return field_mask_all()
+    }
+    let name: str = mask_parse_name(mut c)
+    mask_skip_ws(mut c)
+    if c.pos < c.text.len() && c.text.byte(c.pos) == 40 {
+        c.pos += 1
+        let inner: FieldMask = mask_parse_list(mut c)
+        mask_skip_ws(mut c)
+        if c.pos < c.text.len() && c.text.byte(c.pos) == 41 { c.pos += 1 }
+        let node: FieldMask = field_mask_empty()
+        if name.len() > 0 { node.children.insert(name, inner) }
+        return node
+    }
+    if c.pos < c.text.len() && (c.text.byte(c.pos) == 47 || c.text.byte(c.pos) == 46) {
+        c.pos += 1
+        let child: FieldMask = mask_parse_term(mut c)
+        let node: FieldMask = field_mask_empty()
+        if name.len() > 0 { node.children.insert(name, child) }
+        return node
+    }
+    let node: FieldMask = field_mask_empty()
+    if name.len() > 0 { node.children.insert(name, field_mask_all()) }
+    node
+}
+
+priv fn mask_parse_list(mut c: MaskCursor) -> FieldMask {
+    let node: FieldMask = field_mask_empty()
+    while c.pos < c.text.len() {
+        mask_skip_ws(mut c)
+        if c.pos >= c.text.len() || c.text.byte(c.pos) == 41 { break }
+        let term: FieldMask = mask_parse_term(mut c)
+        field_mask_merge(mut node, term)
+        mask_skip_ws(mut c)
+        if c.pos < c.text.len() && c.text.byte(c.pos) == 44 {
+            c.pos += 1
+        } else {
+            break
+        }
+    }
+    node
+}
+
+priv fn parse_field_mask(text: str) -> FieldMask {
+    let c: MaskCursor = MaskCursor { text: text.clone(), pos: 0 }
+    mask_parse_list(mut c)
+}
+
+priv fn project_json(move v: std.json.Value, mask: FieldMask) -> std.json.Value {
+    if mask.all { return v }
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                match mask.children.lookup(k.clone()) {
+                    .Some(child) => {
+                        let val: std.json.Value = values.get(i).clone()
+                        if child.all {
+                            o.push(k, val)
+                        } else {
+                            o.push(k, project_json(move val, child))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            o.finish()
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(project_json(items.get(i).clone(), mask))
+            }
+            .List { items: out }
+        }
+        _ => v
+    }
+}
+
+priv fn apply_fields_projection(move resp: HttpResponse, params: Map<str, Vec<str>>) -> HttpResponse {
+    let fields_opt: Option<str> = http_query_first(params, "fields")
+    let .Some(fields) = fields_opt else { return resp }
+    if fields.len() == 0 { return resp }
+    match resp.raw_body {
+        .Some(_) => return resp
+        .None => {}
+    }
+    if resp.status < 200 || resp.status >= 300 { return resp }
+    let parsed: std.json.Value = std.json.decode<std.json.Value>(resp.body) ?? .Null
+    if parsed is .Null { return resp }
+    let mask: FieldMask = parse_field_mask(fields)
+    let projected: std.json.Value = project_json(parsed, mask)
+    http_json(resp.status, projected.encode())
 }
 
 priv fn store_object(mut state: StorageState, bucket: str, name: str, content: Vec<u8>, content_type: str, meta: ObjectMeta) -> std.json.Value {
@@ -551,6 +718,7 @@ priv fn handle_resumable_start(mut state: StorageState, bucket: str, params: Map
         }
         .None => meta.content_type.clone() ?? "application/octet-stream"
     }
+    let precondition: Option<u64> = parse_generation_precondition(params)?
     check_generation_precondition(state, bucket, name, params)?
     let id: str = "fb-upload-${state.next_upload}"
     state.next_upload += 1
@@ -560,6 +728,7 @@ priv fn handle_resumable_start(mut state: StorageState, bucket: str, params: Map
         content_type: content_type.clone()
         meta
         received: Vec.new<u8>()
+        if_generation_match: precondition
     }
     state.uploads.insert(id.clone(), pending)
     let host: str = match req.headers.lookup("host") {
@@ -571,12 +740,77 @@ priv fn handle_resumable_start(mut state: StorageState, bucket: str, params: Map
     }
     let location: str = "http://${host}/upload/storage/v1/b/${bucket}/o?uploadType=resumable&upload_id=${id}"
     let resp: HttpResponse = http_json(200, "")
-    resp.headers.insert("Location", location)
+    resp.headers.insert("Location", location.clone())
+    match header_lookup(req.headers, "x-goog-upload-protocol") {
+        .Some(p) => if p == "resumable" {
+            resp.headers.insert("X-Goog-Upload-URL", location.clone())
+            resp.headers.insert("X-Goog-Upload-Status", "active")
+        },
+        .None => {}
+    }
     resp
 }
 
-priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: PendingUpload) -> HttpResponse {
+/// Handles the Firebase Storage resumable protocol: POSTs to the upload URL
+/// with `X-Goog-Upload-Command` (upload, upload/finalize, query, cancel) and
+/// `X-Goog-Upload-Offset`.
+priv fn handle_firebase_resumable_post(mut state: StorageState, req: HttpRequest, bucket: str, upload_id: str) -> HttpResponse fails { ApiError } {
+    let command: str = header_lookup(req.headers, "x-goog-upload-command") ?? ""
+    let pending_opt: Option<PendingUpload> = state.uploads.lookup(upload_id.clone())
+    let .Some(pending) = pending_opt else { fail ApiError.NotFound { message: "upload not found" } }
+    if pending.bucket != bucket { fail ApiError.NotFound { message: "upload not found" } }
+    if command.contains("cancel") {
+        let _ = state.uploads.remove(upload_id.clone())
+        let resp: HttpResponse = http_json(200, "")
+        resp.headers.insert("X-Goog-Upload-Status", "cancelled")
+        return resp
+    }
+    if command.contains("query") {
+        let resp: HttpResponse = http_json(308, "")
+        resp.headers.insert("X-Goog-Upload-Status", "active")
+        resp.headers.insert("X-Goog-Upload-Size-Received", "${pending.received.len()}")
+        return resp
+    }
+    if command.contains("upload") {
+        let offset: u64 = match header_lookup(req.headers, "x-goog-upload-offset") {
+            .Some(v) => try { std.num.parse_u64(v)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid X-Goog-Upload-Offset" } } }
+            .None => pending.received.len()
+        }
+        if offset != pending.received.len() { fail ApiError.InvalidArgument { message: "upload offset mismatch" } }
+        let new_received: Vec<u8> = Vec.new<u8>()
+        for i in 0..pending.received.len() { new_received.push(pending.received[i]) }
+        for i in 0..req.body.len() { new_received.push(req.body[i]) }
+        pending.received = new_received
+        if command.contains("finalize") {
+            let resp: HttpResponse = finalize_upload(mut state, upload_id, pending)?
+            resp.headers.insert("X-Goog-Upload-Status", "final")
+            return resp
+        }
+        let received_len: u64 = pending.received.len()
+        state.uploads.insert(upload_id.clone(), pending)
+        let resp: HttpResponse = http_json(308, "")
+        resp.headers.insert("X-Goog-Upload-Status", "active")
+        resp.headers.insert("X-Goog-Upload-Size-Received", "${received_len}")
+        return resp
+    }
+    fail ApiError.InvalidArgument { message: "unsupported X-Goog-Upload-Command: ${command}" }
+}
+
+priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: PendingUpload) -> HttpResponse fails { ApiError } {
     let _ = state.uploads.remove(upload_id)
+    match pending.if_generation_match {
+        .Some(expected) => {
+            let key: str = object_key(pending.bucket, pending.name)
+            let current: u64 = match state.objects.get_view(key) {
+                .Some(obj) => obj.generation
+                .None => 0
+            }
+            if current != expected {
+                fail ApiError.FailedPrecondition { message: "Precondition Failed" }
+            }
+        }
+        .None => {}
+    }
     let bucket: str = pending.bucket.clone()
     let name: str = pending.name.clone()
     let content_type: str = pending.content_type.clone()
@@ -587,11 +821,12 @@ priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: Pendin
 }
 
 priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpResponse fails { ApiError } {
-    let segments: Vec<str> = req.path.split("/")
+    let raw_path: str = raw_path_of(req)
+    let segments: Vec<str> = raw_path.split("/")
     if segments.len() < 7 || segments[1] != "upload" || segments[2] != "storage" || segments[3] != "v1" || segments[4] != "b" || segments[6] != "o" {
         fail ApiError.NotFound { message: "Not Found" }
     }
-    let bucket: str = segments[5].clone()
+    let bucket: str = http_percent_decode(segments[5].clone())
     let params: Map<str, Vec<str>> = http_query_params(req.query)
     let upload_id: str = match http_query_first(params, "upload_id") {
         .Some(v) => v.clone()
@@ -611,8 +846,11 @@ priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpR
                 let total_text: str = range[8..].trim()
                 let total: u64 = try { std.num.parse_u64(total_text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
                 let received: u64 = pending.received.len()
-                if received >= total {
-                    return finalize_upload(mut state, upload_id, pending)
+                if received > total {
+                    fail ApiError.InvalidArgument { message: "upload exceeds total size" }
+                }
+                if received == total {
+                    return finalize_upload(mut state, upload_id, pending)?
                 }
                 let resp: HttpResponse = http_json(308, "")
                 if received > 0 {
@@ -635,25 +873,34 @@ priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpR
                 .None => fail ApiError.InvalidArgument { message: "invalid Content-Range" }
             }
             let start: u64 = try { std.num.parse_u64(span[..dash].trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
-            let _end: u64 = try { std.num.parse_u64(span[dash + 1..].trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
+            let end: u64 = try { std.num.parse_u64(span[dash + 1..].trim())? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } }
             let total: Option<u64> = if total_text == "*" {
                 .None
             } else {
                 .Some(try { std.num.parse_u64(total_text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid Content-Range" } } })
             }
+            if req.body.len() == 0 {
+                if end != start { fail ApiError.InvalidArgument { message: "Content-Range does not match body length" } }
+            } else {
+                if end != start + req.body.len() - 1 { fail ApiError.InvalidArgument { message: "Content-Range does not match body length" } }
+            }
+            if start > pending.received.len() { fail ApiError.InvalidArgument { message: "upload offset gap" } }
+            match total {
+                .Some(t) => if start + req.body.len() > t { fail ApiError.InvalidArgument { message: "upload exceeds total size" } }
+                .None => {}
+            }
             let new_received: Vec<u8> = Vec.new<u8>()
             let keep: u64 = if start < pending.received.len() { start } else { pending.received.len() }
             for i in 0..keep { new_received.push(pending.received[i]) }
-            if start > new_received.len() { new_received.resize_u8(start, 0u8) }
             for i in 0..req.body.len() { new_received.push(req.body[i]) }
             let received_len: u64 = new_received.len()
             let complete: bool = match total {
-                .Some(t) => received_len >= t
+                .Some(t) => received_len == t
                 .None => false
             }
             pending.received = new_received
             if complete {
-                return finalize_upload(mut state, upload_id, pending)
+                return finalize_upload(mut state, upload_id, pending)?
             }
             state.uploads.insert(upload_id.clone(), pending)
             let resp: HttpResponse = http_json(308, "")
@@ -664,7 +911,7 @@ priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpR
         }
         .None => {
             pending.received = req.body.clone()
-            return finalize_upload(mut state, upload_id, pending)
+            return finalize_upload(mut state, upload_id, pending)?
         }
     }
 }
@@ -674,8 +921,12 @@ priv fn handle_upload(mut state: StorageState, bucket: str, params: Map<str, Vec
         .Some(v) => v.clone()
         .None => "media"
     }
-    if upload_type == "resumable" { return handle_resumable_start(mut state, bucket, params, req)? }
-    if upload_type == "multipart" { return handle_multipart_upload(mut state, bucket, params, req)? }
+    let proto: str = match header_lookup(req.headers, "x-goog-upload-protocol") {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+    if upload_type == "resumable" || proto == "resumable" { return handle_resumable_start(mut state, bucket, params, req)? }
+    if upload_type == "multipart" || proto == "multipart" { return handle_multipart_upload(mut state, bucket, params, req)? }
     if upload_type == "media" || upload_type.len() == 0 { return handle_media_upload(mut state, bucket, params, req)? }
     fail ApiError.InvalidArgument { message: "unsupported uploadType: ${upload_type}" }
 }
@@ -807,7 +1058,8 @@ priv fn handle_list(state: StorageState, bucket: str, params: Map<str, Vec<str>>
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_patch(mut state: StorageState, bucket: str, object: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_patch(mut state: StorageState, bucket: str, object: str, body: Vec<u8>, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    check_generation_precondition(state, bucket, object, params)?
     let key: str = object_key(bucket, object)
     if !state.objects.contains(key.clone()) { fail ApiError.NotFound { message: "Not Found" } }
     let json: std.json.Value = parse_json_body(body)?
@@ -819,7 +1071,8 @@ priv fn handle_patch(mut state: StorageState, bucket: str, object: str, body: Ve
     http_json(200, object_metadata_json(updated).encode())
 }
 
-priv fn handle_delete(mut state: StorageState, bucket: str, object: str) -> HttpResponse fails { ApiError } {
+priv fn handle_delete(mut state: StorageState, bucket: str, object: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    check_generation_precondition(state, bucket, object, params)?
     let key: str = object_key(bucket, object)
     match state.objects.remove(key) {
         .Some(_) => {}
@@ -828,7 +1081,8 @@ priv fn handle_delete(mut state: StorageState, bucket: str, object: str) -> Http
     HttpResponse { status: 204, content_type: "application/json", body: "", raw_body: .None, headers: Map.new<str, str>() }
 }
 
-priv fn handle_rewrite(mut state: StorageState, src: ObjectRef, dest: ObjectRef, body: Vec<u8>, is_copy: bool) -> HttpResponse fails { ApiError } {
+priv fn handle_rewrite(mut state: StorageState, src: ObjectRef, dest: ObjectRef, body: Vec<u8>, is_copy: bool, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    check_generation_precondition(state, dest.bucket, dest.name, params)?
     let src_key: str = object_key(src.bucket, src.name)
     let src_opt: Option<StorageObject> = state.objects.lookup(src_key)
     let .Some(src_obj) = src_opt else { fail ApiError.NotFound { message: "Not Found" } }
@@ -898,73 +1152,110 @@ priv fn handle_emulator_clear(mut state: StorageState, req: HttpRequest, segment
     fail ApiError.NotFound { message: "Not Found" }
 }
 
-priv fn join_segments(segments: Vec<str>, start: u64) -> str {
+priv fn raw_path_of(req: HttpRequest) -> str {
+    let q: u64 = try { req.target.find("?")? } catch { std.NotFound { .. } => req.target.len() }
+    req.target[..q].clone()
+}
+
+priv fn join_segments_range(segments: Vec<str>, start: u64, end: u64) -> str {
     let out: str = ""
-    for i in start..segments.len() {
+    let stop: u64 = if end > segments.len() { segments.len() } else { end }
+    let i: u64 = start
+    while i < stop {
         if i > start { out.push("/") }
         out.push(segments[i])
+        i += 1
     }
     out
 }
 
-priv fn handle_v0(mut state: StorageState, req: HttpRequest) -> HttpResponse fails { ApiError } {
-    let segments: Vec<str> = req.path.split("/")
-    if segments.len() < 5 || segments[1] != "v0" || segments[2] != "b" || segments[4] != "o" {
+priv fn find_segment(segments: Vec<str>, start: u64, name: str) -> Option<u64> {
+    let i: u64 = start
+    while i < segments.len() {
+        if segments[i] == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn handle_bucket_api(mut state: StorageState, req: HttpRequest, bucket_idx: u64) -> HttpResponse fails { ApiError } {
+    let raw_path: str = raw_path_of(req)
+    let segments: Vec<str> = raw_path.split("/")
+    let o_idx: u64 = bucket_idx + 1
+    if segments.len() < o_idx + 1 || segments[o_idx] != "o" {
         fail ApiError.NotFound { message: "Not Found" }
     }
-    let bucket: str = segments[3].clone()
+    let bucket: str = http_percent_decode(segments[bucket_idx].clone())
     let params: Map<str, Vec<str>> = http_query_params(req.query)
-    let rest: str = if segments.len() > 5 { join_segments(segments, 5) } else { "" }
-    if rest.len() == 0 {
+    let rest_start: u64 = o_idx + 1
+    if segments.len() == rest_start {
         if req.method == "POST" { return handle_upload(mut state, bucket, params, req)? }
         if req.method == "GET" { return handle_list(state, bucket, params)? }
         fail ApiError.InvalidArgument { message: "unsupported method on bucket objects" }
     }
-    let rw: Option<u64> = std.text.find_sub_in(rest, 0, rest.len(), "/rewriteTo/b/")
-    let cp: Option<u64> = std.text.find_sub_in(rest, 0, rest.len(), "/copyTo/b/")
-    match rw {
+    let rw_idx: Option<u64> = find_segment(segments, rest_start, "rewriteTo")
+    match rw_idx {
         .Some(idx) => {
             if req.method != "POST" { fail ApiError.InvalidArgument { message: "rewrite requires POST" } }
-            let src_raw: str = rest[..idx].clone()
-            let after: str = rest[idx + 13..].clone()
-            let o_at: u64 = match std.text.find_sub_in(after, 0, after.len(), "/o/") {
-                .Some(i) => i
-                .None => fail ApiError.InvalidArgument { message: "malformed rewrite path" }
+            if segments.len() < idx + 5 || segments[idx + 1] != "b" || segments[idx + 3] != "o" {
+                fail ApiError.InvalidArgument { message: "malformed rewrite path" }
             }
-            let dest_bucket: str = after[..o_at].clone()
-            let dest_raw: str = after[o_at + 3..].clone()
+            let src_raw: str = join_segments_range(segments, rest_start, idx)
+            let dest_bucket: str = http_percent_decode(segments[idx + 2].clone())
+            let dest_raw: str = join_segments_range(segments, idx + 4, segments.len())
             let src_name: str = http_percent_decode(src_raw)
             let dest_name: str = http_percent_decode(dest_raw)
             let src_ref: ObjectRef = ObjectRef { bucket: bucket.clone(), name: src_name }
             let dest_ref: ObjectRef = ObjectRef { bucket: dest_bucket, name: dest_name }
-            return handle_rewrite(mut state, src_ref, dest_ref, req.body, false)?
+            return handle_rewrite(mut state, src_ref, dest_ref, req.body, false, params)?
         }
         .None => {}
     }
-    match cp {
+    let cp_idx: Option<u64> = find_segment(segments, rest_start, "copyTo")
+    match cp_idx {
         .Some(idx) => {
             if req.method != "POST" { fail ApiError.InvalidArgument { message: "copy requires POST" } }
-            let src_raw: str = rest[..idx].clone()
-            let after: str = rest[idx + 10..].clone()
-            let o_at: u64 = match std.text.find_sub_in(after, 0, after.len(), "/o/") {
-                .Some(i) => i
-                .None => fail ApiError.InvalidArgument { message: "malformed copy path" }
+            if segments.len() < idx + 5 || segments[idx + 1] != "b" || segments[idx + 3] != "o" {
+                fail ApiError.InvalidArgument { message: "malformed copy path" }
             }
-            let dest_bucket: str = after[..o_at].clone()
-            let dest_raw: str = after[o_at + 3..].clone()
+            let src_raw: str = join_segments_range(segments, rest_start, idx)
+            let dest_bucket: str = http_percent_decode(segments[idx + 2].clone())
+            let dest_raw: str = join_segments_range(segments, idx + 4, segments.len())
             let src_name: str = http_percent_decode(src_raw)
             let dest_name: str = http_percent_decode(dest_raw)
             let src_ref: ObjectRef = ObjectRef { bucket: bucket.clone(), name: src_name }
             let dest_ref: ObjectRef = ObjectRef { bucket: dest_bucket, name: dest_name }
-            return handle_rewrite(mut state, src_ref, dest_ref, req.body, true)?
+            return handle_rewrite(mut state, src_ref, dest_ref, req.body, true, params)?
         }
         .None => {}
     }
-    let object: str = http_percent_decode(rest)
+    let rest_raw: str = join_segments_range(segments, rest_start, segments.len())
+    let object: str = http_percent_decode(rest_raw)
     if req.method == "GET" { return handle_get(state, bucket, object, params)? }
-    if req.method == "PATCH" { return handle_patch(mut state, bucket, object, req.body)? }
-    if req.method == "DELETE" { return handle_delete(mut state, bucket, object)? }
+    if req.method == "PATCH" { return handle_patch(mut state, bucket, object, req.body, params)? }
+    if req.method == "DELETE" { return handle_delete(mut state, bucket, object, params)? }
     fail ApiError.InvalidArgument { message: "unsupported method on object" }
+}
+
+priv fn handle_upload_endpoint(mut state: StorageState, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+    let raw_path: str = raw_path_of(req)
+    let segments: Vec<str> = raw_path.split("/")
+    if segments.len() < 7 || segments[1] != "upload" || segments[2] != "storage" || segments[3] != "v1" || segments[4] != "b" || segments[6] != "o" {
+        fail ApiError.NotFound { message: "Not Found" }
+    }
+    let bucket: str = http_percent_decode(segments[5].clone())
+    if req.method == "POST" {
+        match http_query_first(params, "upload_id") {
+            .Some(upload_id) => match header_lookup(req.headers, "x-goog-upload-command") {
+                .Some(_) => return handle_firebase_resumable_post(mut state, req, bucket, upload_id)?,
+                .None => {}
+            },
+            .None => {}
+        }
+        return handle_upload(mut state, bucket, params, req)?
+    }
+    if req.method == "PUT" { return handle_resumable_put(mut state, req)? }
+    fail ApiError.InvalidArgument { message: "unsupported method on upload endpoint" }
 }
 
 priv fn storage_error_status(e: ApiError) -> u16 {
@@ -1039,12 +1330,76 @@ pub fn storage_rules_resource(state: StorageState, bucket: str, name: str) -> Op
     }
 }
 
+/// Rules metadata after applying a metadata patch body to an existing object.
+pub fn storage_rules_patch_resource(state: StorageState, bucket: str, name: str, body: Vec<u8>) -> Option<Map<str, Value>> {
+    let base: Option<Map<str, Value>> = storage_rules_resource(state, bucket, name)
+    let .Some(m) = base else { return .None }
+    let json: std.json.Value = try { parse_json_body(body)? } catch { e => { let _ = e; return .Some(m) } }
+    if !(json is .Object { .. }) { return .Some(m) }
+    match json.get_view("contentType") {
+        .Some(.Str { value }) => m.insert("contentType", .String(value.clone())),
+        .Some(.Null) => m.insert("contentType", .String("application/octet-stream")),
+        _ => {}
+    }
+    match json.get_view("cacheControl") {
+        .Some(.Str { value }) => m.insert("cacheControl", .String(value.clone())),
+        .Some(.Null) => { let _ = m.remove("cacheControl") }
+        _ => {}
+    }
+    match json.get_view("contentDisposition") {
+        .Some(.Str { value }) => m.insert("contentDisposition", .String(value.clone())),
+        .Some(.Null) => { let _ = m.remove("contentDisposition") }
+        _ => {}
+    }
+    match json.get_view("contentEncoding") {
+        .Some(.Str { value }) => m.insert("contentEncoding", .String(value.clone())),
+        .Some(.Null) => { let _ = m.remove("contentEncoding") }
+        _ => {}
+    }
+    match json.get_view("contentLanguage") {
+        .Some(.Str { value }) => m.insert("contentLanguage", .String(value.clone())),
+        .Some(.Null) => { let _ = m.remove("contentLanguage") }
+        _ => {}
+    }
+    let cm: Option<view std.json.Value> = match json.get_view("customMetadata") {
+        .Some(x) => .Some(x)
+        .None => json.get_view("metadata")
+    }
+    match cm {
+        .Some(.Object { keys, values }) => {
+            let next: Map<str, Value> = Map.new<str, Value>()
+            for i in 0..keys.len() {
+                let k: str = keys.get(i).clone()
+                let item: std.json.Value = values.get(i).clone()
+                let val: str = match item {
+                    .Str { value } => value.clone(),
+                    _ => ""
+                }
+                next.insert(k, .String(val))
+            }
+            m.insert("metadata", .Map(Box.new(next)))
+        }
+        .Some(.Null) => { m.insert("metadata", .Map(Box.new(Map.new<str, Value>()))) }
+        _ => {}
+    }
+    .Some(m)
+}
+
+/// The download token for an existing object, if any.
+pub fn storage_download_token(state: StorageState, bucket: str, name: str) -> Option<str> {
+    match state.objects.lookup(object_key(bucket, name)) {
+        .Some(obj) => .Some(obj.download_token.clone()),
+        .None => .None
+    }
+}
+
 /// Parses an upload request into (name, contentType, size, custom metadata)
 /// without mutating state, for security rules.
 pub fn storage_upload_info(req: HttpRequest) -> Option<(str, str, u64, Map<str, str>)> {
     let params: Map<str, Vec<str>> = http_query_params(req.query)
     let upload_type: str = http_query_first(params, "uploadType") ?? "media"
-    if upload_type == "multipart" {
+    let proto: str = match req.headers.lookup("x-goog-upload-protocol") { .Some(v) => v.trim(), .None => "" }
+    if upload_type == "multipart" || proto == "multipart" {
         let content_type: str = match req.headers.lookup("content-type") { .Some(v) => v.clone(), .None => return .None }
         let boundary: str = match parse_boundary(content_type) { .Some(b) => b.clone(), .None => return .None }
         let body: [u8] = req.body.view_of()
@@ -1077,7 +1432,7 @@ pub fn storage_upload_info(req: HttpRequest) -> Option<(str, str, u64, Map<str, 
         }
         return .Some((name, ct, p2_body.len(), meta.custom_metadata.clone()))
     }
-    if upload_type == "resumable" {
+    if upload_type == "resumable" || proto == "resumable" {
         let json: std.json.Value = try { parse_json_body(req.body)? } catch { e => { let _ = e; std.json.object().finish() } }
         let meta: ObjectMeta = parse_metadata_json(json)
         let name: str = match http_query_first(params, "name") {
@@ -1108,23 +1463,35 @@ pub fn storage_pending_upload(state: StorageState, bucket: str, upload_id: str) 
 }
 
 priv fn storage_dispatch(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> fails { ApiError } {
-    let kind: u8 = if req.path.starts_with("/v0/b/") {
+    let raw_path: str = raw_path_of(req)
+    let kind: u8 = if raw_path.starts_with("/v0/b/") {
         1
-    } else if req.path.starts_with("/upload/storage/v1/b/") {
+    } else if raw_path.starts_with("/upload/storage/v1/b/") {
         2
-    } else if req.path.starts_with("/emulator/v1/projects/") {
+    } else if raw_path.starts_with("/emulator/v1/projects/") {
         3
+    } else if raw_path.starts_with("/storage/v1/b/") {
+        4
     } else {
         0
     }
     if kind == 0 { return .None }
-    if kind == 1 { return .Some(handle_v0(mut state, req)?) }
-    if kind == 2 { return .Some(handle_resumable_put(mut state, req)?) }
-    let segments: Vec<str> = req.path.split("/")
-    if segments.len() >= 6 && segments[5] == "buckets" {
-        return .Some(handle_emulator_clear(mut state, req, segments)?)
+    let params: Map<str, Vec<str>> = http_query_params(req.query)
+    let resp: HttpResponse = if kind == 1 {
+        handle_bucket_api(mut state, req, 3)?
+    } else if kind == 4 {
+        handle_bucket_api(mut state, req, 4)?
+    } else if kind == 2 {
+        handle_upload_endpoint(mut state, req, params)?
+    } else {
+        let segments: Vec<str> = req.path.split("/")
+        if segments.len() >= 6 && segments[5] == "buckets" {
+            handle_emulator_clear(mut state, req, segments)?
+        } else {
+            return .None
+        }
     }
-    .None
+    .Some(apply_fields_projection(move resp, params))
 }
 
 /// Handles Firebase Storage REST requests. Returns `.None` when `req.path` is

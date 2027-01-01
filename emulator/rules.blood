@@ -28,6 +28,8 @@ pub struct RulesRequest {
     pub query_limit: Option<u64>
     pub query_offset: Option<u64>
     pub query_order_by: Vec<str>
+    pub collection_group: bool
+    pub snapshot: Option<Snapshot>
 }
 
 /// The outcome of evaluating a ruleset for one request.
@@ -317,7 +319,7 @@ priv fn parse_match_path(mut p: Parser) -> Vec<MatchSeg> fails { RulesError } {
         } else if p.peek().kind == .Ident {
             let name: str = p.expect_ident()?
             let seg: str = name
-            while p.check_punct("-") || p.check_punct(".") {
+            while p.check_punct("-") || p.check_punct(".") || p.check_punct(":") {
                 let sep: Token = p.advance()
                 seg.push(sep.text)
                 let t: Token = p.peek()
@@ -737,7 +739,7 @@ priv fn parse_path_literal(mut p: Parser) -> Expr fails { RulesError } {
         } else if p.peek().kind == .Ident {
             let name: str = p.expect_ident()?
             let seg: str = name
-            while p.check_punct("-") || p.check_punct(".") {
+            while p.check_punct("-") || p.check_punct(".") || p.check_punct(":") {
                 let sep: Token = p.advance()
                 seg.push(sep.text)
                 let t: Token = p.peek()
@@ -1217,11 +1219,11 @@ priv fn map_diff(m: Map<str, RVal>, other: Map<str, RVal>) -> RVal {
                     changed.push(k.clone())
                 }
             }
-            .None => removed.push(k.clone())
+            .None => added.push(k.clone())
         }
     } }
     other.for_each { k, _v => {
-        if !m.contains(k) { added.push(k.clone()) }
+        if !m.contains(k) { removed.push(k.clone()) }
     } }
     RVal.MapDiff { added, removed, changed, unchanged }
 }
@@ -1534,7 +1536,7 @@ priv fn timestamp_method(ts: Timestamp, name: str, args: Vec<RVal>) -> RVal fail
     }
     if name == "dayOfWeek" {
         let dow: i64 = (days + 4) % 7
-        let norm: i64 = if dow < 0 { dow + 7 } else { dow }
+        let norm: i64 = if dow <= 0 { dow + 7 } else { dow }
         return RVal.Int(norm)
     }
     fail .Failed
@@ -1803,7 +1805,10 @@ priv fn eval_get_like(name: str, args: Vec<RVal>, req: RulesRequest, store: Stor
         doc_path.push(path[i])
     }
     if !valid_document_path(doc_path) { fail .Failed }
-    let snap: Snapshot = store.snapshot()
+    let snap: Snapshot = match req.snapshot {
+        .Some(s) => s
+        .None => store.snapshot()
+    }
     let fields: Option<Map<str, Value>> = if after {
         match req.pending.lookup(doc_path) {
             .Some(p) => p.clone(),
@@ -1983,32 +1988,17 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
 priv fn call_user_function(f: FuncDef, args: Vec<RVal>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
     if depth >= MAX_FUNC_DEPTH { fail .Failed }
     if args.len() != f.params.len() { fail .Failed }
-    let saved: Vec<(str, Option<RVal>)> = Vec.new<(str, Option<RVal>)>()
+    // Evaluate in a private copy so a failing body cannot leak bindings into
+    // the caller's environment.
+    let local: Map<str, RVal> = env.clone()
     for i in 0..f.params.len() {
-        let pname: str = f.params[i].clone()
-        let old: Option<RVal> = env.lookup(pname)
-        saved.push((pname.clone(), old))
-        env.insert(pname, args[i].clone())
+        local.insert(f.params[i].clone(), args[i].clone())
     }
     for i in 0..f.lets.len() {
-        let v: RVal = eval_expr(f.lets[i].value, req, store, funcs, func_map, mut env, depth + 1)?
-        let lname: str = f.lets[i].name.clone()
-        let old: Option<RVal> = env.lookup(lname)
-        saved.push((lname.clone(), old))
-        env.insert(lname, v)
+        let v: RVal = eval_expr(f.lets[i].value, req, store, funcs, func_map, mut local, depth + 1)?
+        local.insert(f.lets[i].name.clone(), v)
     }
-    let result: RVal = eval_expr(f.result, req, store, funcs, func_map, mut env, depth + 1)?
-    let i: u64 = saved.len()
-    while i > 0 {
-        i -= 1
-        let name: str = saved[i].0.clone()
-        let old: Option<RVal> = saved[i].1.clone()
-        match old {
-            .Some(v) => { env.insert(name, v) },
-            .None => { let _ = env.remove(name) }
-        }
-    }
-    result
+    eval_expr(f.result, req, store, funcs, func_map, mut local, depth + 1)?
 }
 
 priv fn eval_call(callee: Expr, args: Vec<Expr>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
@@ -2206,24 +2196,24 @@ priv fn allow_matches_method(methods: Vec<str>, method: str) -> bool {
     false
 }
 
-priv fn match_prefix(segs: Vec<MatchSeg>, at: u64, req_segs: Vec<str>, rat: u64, list_mode: bool, mut binds: Vec<(str, RVal)>) -> Option<u64> {
+priv fn match_prefix(segs: Vec<MatchSeg>, at: u64, req_segs: Vec<str>, rat: u64, list_mode: bool, unbound: u64, mut binds: Vec<(str, RVal)>) -> Option<u64> {
     if at >= segs.len() { return .Some(rat) }
     match segs[at] {
         .Literal(s) => {
             if rat < req_segs.len() && req_segs[rat] == s {
-                return match_prefix(segs, at + 1, req_segs, rat + 1, list_mode, mut binds)
+                return match_prefix(segs, at + 1, req_segs, rat + 1, list_mode, unbound, mut binds)
             }
             .None
         }
         .Wildcard(name) => {
-            // A list request names a collection, so a trailing wildcard in the
-            // match pattern is left unbound (referencing it is an error).
+            // A list request names a collection, so one trailing wildcard in
+            // the match pattern is left unbound (referencing it is an error).
             if rat >= req_segs.len() {
-                if list_mode { return match_prefix(segs, at + 1, req_segs, rat, list_mode, mut binds) }
+                if list_mode && unbound == 0 { return match_prefix(segs, at + 1, req_segs, rat, list_mode, 1, mut binds) }
                 return .None
             }
             binds.push((name.clone(), RVal.Str(req_segs[rat].clone())))
-            match match_prefix(segs, at + 1, req_segs, rat + 1, list_mode, mut binds) {
+            match match_prefix(segs, at + 1, req_segs, rat + 1, list_mode, unbound, mut binds) {
                 .Some(r) => .Some(r),
                 .None => {
                     let _ = binds.try_pop()
@@ -2237,7 +2227,7 @@ priv fn match_prefix(segs: Vec<MatchSeg>, at: u64, req_segs: Vec<str>, rat: u64,
                 let tail: Vec<str> = Vec.new<str>()
                 for i in rat..rat + take { tail.push(req_segs[i].clone()) }
                 binds.push((name.clone(), RVal.Path(tail)))
-                match match_prefix(segs, at + 1, req_segs, rat + take, list_mode, mut binds) {
+                match match_prefix(segs, at + 1, req_segs, rat + take, list_mode, unbound, mut binds) {
                     .Some(r) => return .Some(r),
                     .None => { let _ = binds.try_pop() }
                 }
@@ -2255,12 +2245,19 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
     for i in 0..prefix.len() { full_path.push(prefix[i].clone()) }
     for i in 0..m.path.len() { full_path.push(m.path[i].clone()) }
     let binds: Vec<(str, RVal)> = Vec.new<(str, RVal)>()
-    let matched: Option<u64> = match_prefix(full_path, 0, req_segs, 0, req.method == "list", mut binds)
+    let matched: Option<u64> = match_prefix(full_path, 0, req_segs, 0, req.method == "list", 0, mut binds)
     let end_at: u64 = match matched {
         .Some(r) => r,
         .None => return false
     }
     let exact: bool = end_at == req_segs.len()
+    // Collection-group queries only match recursive rules such as
+    // `match /{path=**}/posts/{id}`; ancestor matches still recurse.
+    let cg_ok: bool = if req.collection_group {
+        for i in 0..full_path.len() {
+            if full_path[i] is .MultiWildcard(_) { break true }
+        } else { false }
+    } else { true }
     let saved: Vec<(str, Option<RVal>)> = Vec.new<(str, Option<RVal>)>()
     for i in 0..binds.len() {
         let name: str = binds[i].0.clone()
@@ -2294,7 +2291,7 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
     }
     let result: bool = false
     if !let_failed {
-        if exact {
+        if exact && cg_ok {
         for i in 0..m.items.len() {
             match m.items[i] {
                 .Allow(a) => {
@@ -2351,7 +2348,10 @@ priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store) -> bool {
     for s in 0..file.services.len() {
         let svc: view ServiceDef = file.services[s]
         if svc.kind != req.service { continue }
-        let snap: Snapshot = store.snapshot()
+        let snap: Snapshot = match req.snapshot {
+            .Some(s) => s
+            .None => store.snapshot()
+        }
         let env: Map<str, RVal> = base_env(req, snap)
         let func_map: Map<str, u64> = Map.new<str, u64>()
         for i in 0..svc.functions.len() {

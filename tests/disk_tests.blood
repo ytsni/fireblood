@@ -277,3 +277,28 @@ test "disk snapshot rejects corrupt input" {
     let bad3: bool = try { let _ = decode_value(std.json.Value.Str { value: "nope" })?; false } catch { DiskError.Corrupt { .. } => true, DiskError.Io { .. } => false }
     assert bad3
 }
+
+priv fn legacy_wal_record(revision: u64, writes: Vec<Write>) -> str {
+    let o = std.json.object()
+    o.push("revision", .Str { value: "${revision}" })
+    let list = std.buf.new<std.json.Value>()
+    for i in 0..writes.len() { list.push(encode_write(writes[i].clone())) }
+    o.push("writes", .List { items: list })
+    std.json.encode(o.finish())
+}
+
+test "legacy WAL replay keeps no-op set update times" {
+    let s: Store = Store.new("demo/(default)")
+    let fields: Map<str, Value> = Map.new<str, Value>()
+    fields.insert("n", .Integer(1))
+    let set1: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), transforms: Vec.new<FieldTransform>(), precondition: .None }]
+    let set2: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), transforms: Vec.new<FieldTransform>(), precondition: .None }]
+    let patch: Vec<Write> = [Write.Patch { key: DocumentKey { path: "orders/a" }, fields: fields.clone(), update_mask: [["n"]], transforms: Vec.new<FieldTransform>(), precondition: .UpdateTime(Timestamp { seconds: 1, nanos: 0 }) }]
+    let r1: str = legacy_wal_record(1, set1)
+    let r2: str = legacy_wal_record(2, set2)
+    let r3: str = legacy_wal_record(3, patch)
+    let replay: WalReplay = replay_wal(mut s, "${r1}\n${r2}\n${r3}\n")
+    assert replay.applied == 3 && !replay.truncated
+    let .Some(doc) = s.current_doc("orders/a") else { assert false }
+    assert dint(doc, "n") == 1
+}

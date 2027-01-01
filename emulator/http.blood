@@ -108,7 +108,7 @@ priv fn http_head(resp: HttpResponse, keep_alive: bool, body_len: u64) -> str {
     out.push(resp.content_type)
     out.push("\r\nContent-Length: ")
     out.push_u64(body_len)
-    out.push("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Content-Range, x-upload-content-type, x-goog-api-client, x-goog-request-params, x-goog-api-key, x-firebase-gmpid, google-cloud-resource-prefix, x-firebase-appcheck\r\nAccess-Control-Expose-Headers: Location, Range, Content-Range\r\nAccess-Control-Max-Age: 3600\r\n")
+    out.push("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Content-Range, x-upload-content-type, x-goog-api-client, x-goog-request-params, x-goog-api-key, x-firebase-gmpid, google-cloud-resource-prefix, x-firebase-appcheck, x-client-version, x-firebase-client, x-firebase-locale, x-firebase-storage-version, x-goog-upload-protocol, x-goog-upload-command, x-goog-upload-offset, x-goog-upload-header-content-length, x-goog-upload-header-content-type\r\nAccess-Control-Expose-Headers: Location, Range, Content-Range, X-Goog-Upload-URL, X-Goog-Upload-Status, X-Goog-Upload-Size-Received\r\nAccess-Control-Max-Age: 3600\r\n")
     resp.headers.for_each { k, v => {
         out.push(k)
         out.push(": ")

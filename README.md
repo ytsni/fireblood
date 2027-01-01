@@ -141,8 +141,10 @@ curl -X DELETE 'http://127.0.0.1:8080/emulator/v1/projects/demo-project/database
 
 Limitations: no WebChannel front, no real-time listeners (gRPC `Listen` and
 `Write` streams return `UNIMPLEMENTED`; REST `documents:listen` and
-`documents:write` return `501 UNIMPLEMENTED`), no security rules or
-authentication enforcement (any `Authorization` header is accepted), one
+`documents:write` return `501 UNIMPLEMENTED`), security rules are enforced
+only when `--rules FILE` is passed (without it every request is allowed, and
+`Authorization: Bearer owner` always bypasses rules as admin), rules
+`resource.data` conditions are not evaluated for list queries, one
 project/database per process, no Emulator Hub or import/export, and one
 request per HTTP/1.1 connection (`Connection: close`). Connections are served
 concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to

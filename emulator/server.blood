@@ -1326,7 +1326,7 @@ priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>, headers: Map<str, str>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
     let seen: Map<str, bool> = Map.new<str, bool>()
@@ -1341,6 +1341,31 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpRespo
         let single: Vec<Write> = [writes[i].clone()]
         let wr = std.json.object()
         let st = std.json.object()
+        // BatchWrite commits each write independently, so each write is
+        // authorized against its own resulting state and denied writes get a
+        // per-write PERMISSION_DENIED status.
+        let denied: bool = if !rules_is_empty(state.rules) && !rules_is_admin(headers) {
+            let commit_time: Timestamp = Timestamp { seconds: (state.store.revision + 1).to_i64(), nanos: 0 }
+            let path: str = write_target(writes[i].clone())
+            let cur: Option<Map<str, Value>> = rules_doc_fields(state, path.clone())
+            let after: Option<Map<str, Value>> = rules_write_after(cur, writes[i].clone(), commit_time, path.clone())
+            let pending: Map<str, Option<Map<str, Value>>> = Map.new<str, Option<Map<str, Value>>>()
+            match writes[i] {
+                .Verify { .. } => {}
+                _ => pending.insert(path.clone(), after.clone())
+            }
+            match rules_write_decision(state, headers, writes[i].clone(), cur, after, pending) {
+                .Allow => false,
+                .Deny => true
+            }
+        } else { false }
+        if denied {
+            st.push("code", std.json.Value.from_i64(7))
+            st.push("message", .Str { value: "Missing or insufficient permissions." })
+            results.push(wr.finish())
+            statuses.push(st.finish())
+            continue
+        }
         let ok: bool = try {
             let (r, outcomes) = state_commit(mut state, single)?
             let _ = r
@@ -1416,7 +1441,7 @@ priv fn join_path(parts: Vec<str>, last: str) -> str {
     out
 }
 
-priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     if action == "commit" {
         if req.method != "POST" { fail ApiError.InvalidArgument { message: "commit requires POST" } }
         return handle_commit(mut state, req.body)?
@@ -1451,7 +1476,7 @@ priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req:
     }
     if action == "batchWrite" {
         if req.method != "POST" { fail ApiError.InvalidArgument { message: "batchWrite requires POST" } }
-        return handle_batch_write(mut state, req.body)?
+        return handle_batch_write(mut state, req.body, req.headers)?
     }
     if action == "listen" {
         fail ApiError.Unimplemented { message: "Listen streaming is not implemented; poll with runQuery" }
@@ -1470,7 +1495,7 @@ priv fn rules_is_firestore_path(path: str) -> bool {
 }
 
 priv fn rules_is_storage_path(path: str) -> bool {
-    std.text.starts_with(path, "/v0/b/") || std.text.starts_with(path, "/upload/storage/v1/b/")
+    std.text.starts_with(path, "/v0/b/") || std.text.starts_with(path, "/upload/storage/v1/b/") || std.text.starts_with(path, "/storage/v1/b/")
 }
 
 priv fn rules_now() -> Timestamp needs { std.sys.Clock } {
@@ -1481,17 +1506,53 @@ priv fn rules_now() -> Timestamp needs { std.sys.Clock } {
     Timestamp { seconds, nanos }
 }
 
-priv fn rules_auth(headers: Map<str, str>) -> Option<Map<str, Value>> {
+priv fn rules_auth(state: EmulatorState, headers: Map<str, str>) -> Option<Map<str, Value>> needs { std.sys.Clock } {
     match headers.lookup("authorization") {
         .Some(v) => {
             let t: str = v.trim()
             let lower: str = std.text.lower(t.clone())
-            if std.text.starts_with(lower, "bearer ") {
-                let token: str = t[7..].trim()
-                rules_auth_claims(token)
+            let token: str = if std.text.starts_with(lower, "bearer ") {
+                t[7..].trim()
+            } else if std.text.starts_with(lower, "firebase ") {
+                t[9..].trim()
             } else {
-                .None
+                return .None
             }
+            let claims_opt: Option<Map<str, Value>> = rules_auth_claims(token)
+            let .Some(claims) = claims_opt else { return .None }
+            // A usable UID is required for request.auth to be non-null.
+            let uid: str = match claims.lookup("user_id") {
+                .Some(.String(s)) => s.clone()
+                .Some(.Integer(n)) => {
+                    let s: str = ""
+                    s.push_i64(n)
+                    s
+                }
+                _ => match claims.lookup("sub") {
+                    .Some(.String(s)) => s.clone()
+                    _ => ""
+                }
+            }
+            if uid.len() == 0 { return .None }
+            let now: i64 = rules_now().seconds
+            match claims.lookup("exp") {
+                .Some(.Integer(exp)) => if exp <= now { return .None },
+                .Some(.Double(exp)) => if exp <= now.to_f64() { return .None },
+                _ => {}
+            }
+            match state.auth.accounts.lookup(uid) {
+                .Some(acct) => {
+                    if acct.disabled { return .None }
+                    let iat: i64 = match claims.lookup("iat") {
+                        .Some(.Integer(n)) => n
+                        .Some(.Double(n)) => n.to_i64()
+                        _ => 0
+                    }
+                    if acct.valid_since > 0 && iat <= acct.valid_since.to_i64() { return .None }
+                }
+                .None => {}
+            }
+            .Some(claims)
         }
         .None => .None
     }
@@ -1502,7 +1563,7 @@ priv fn rules_is_admin(headers: Map<str, str>) -> bool {
         .Some(v) => {
             let t: str = v.trim()
             let lower: str = std.text.lower(t.clone())
-            std.text.starts_with(lower, "bearer ") && t[7..].trim() == "owner"
+            (std.text.starts_with(lower, "bearer ") && t[7..].trim() == "owner") || (std.text.starts_with(lower, "firebase ") && t[9..].trim() == "owner")
         }
         .None => false
     }
@@ -1515,7 +1576,7 @@ priv fn rules_base(state: EmulatorState, req: HttpRequest, service: str) -> Rule
         path: ""
         database: state.database_id.clone()
         bucket: ""
-        auth: rules_auth(req.headers)
+        auth: rules_auth(state, req.headers)
         resource: .None
         request_resource: .None
         pending: Map.new<str, Option<Map<str, Value>>>()
@@ -1523,14 +1584,43 @@ priv fn rules_base(state: EmulatorState, req: HttpRequest, service: str) -> Rule
         query_limit: .None
         query_offset: .None
         query_order_by: Vec.new<str>()
+        collection_group: false
+        snapshot: .None
+    }
+}
+
+priv fn rules_doc_fields_at(state: EmulatorState, snap: Snapshot, path: str) -> Option<Map<str, Value>> {
+    match snap.get(state.store, path) {
+        .Some(doc) => .Some(doc.fields.clone())
+        .None => .None
     }
 }
 
 priv fn rules_doc_fields(state: EmulatorState, path: str) -> Option<Map<str, Value>> {
-    let snap: Snapshot = state.store.snapshot()
-    match snap.get(state.store, path) {
-        .Some(doc) => .Some(doc.fields.clone())
-        .None => .None
+    rules_doc_fields_at(state, state.store.snapshot(), path)
+}
+
+priv fn rules_snapshot_for(state: EmulatorState, tx_id: Option<str>, read_time: Option<str>) -> Snapshot {
+    match tx_id {
+        .Some(id) => match state.transactions.get_view(id) {
+            .Some(tx) => tx.snapshot
+            .None => state.store.snapshot()
+        }
+        .None => match read_time {
+            .Some(rt) => try { snapshot_for_read_time(state, rt)? } catch { e => { let _ = e; state.store.snapshot() } }
+            .None => state.store.snapshot()
+        }
+    }
+}
+
+priv fn rules_generated_doc_id(state: EmulatorState, collection: str) -> str {
+    let n: u64 = state.next_doc
+    loop {
+        let id: str = "fb"
+        id.push_u64(n)
+        let p: str = "${collection}/${id}"
+        if state.store.snapshot().get(state.store, p) is .None { return id }
+        n += 1
     }
 }
 
@@ -1554,57 +1644,82 @@ priv fn rules_merge_fields(current: Option<Map<str, Value>>, fields: Map<str, Va
     }
 }
 
-priv fn rules_write_decision(state: EmulatorState, req: HttpRequest, w: Write, pending: Map<str, Option<Map<str, Value>>>) -> RulesDecision needs { std.sys.Clock } {
+priv fn rules_transformed(cur: Option<Map<str, Value>>, fields: Map<str, Value>, mask: Option<Vec<Vec<str>>>, transforms: Vec<FieldTransform>, commit_time: Timestamp, path: str) -> Option<Map<str, Value>> {
+    let base: Map<str, Value> = rules_merge_fields(cur, fields, mask)
+    let _ = try { apply_transforms(mut base, transforms, commit_time, path)?; true } catch { e => { let _ = e; false } }
+    .Some(base)
+}
+
+priv fn rules_write_after(cur: Option<Map<str, Value>>, w: Write, commit_time: Timestamp, path: str) -> Option<Map<str, Value>> {
+    match w {
+        .Create { fields, .. } => rules_transformed(cur, fields, .None, Vec.new<FieldTransform>(), commit_time, path),
+        .Set { fields, transforms, .. } => rules_transformed(cur, fields, .None, transforms, commit_time, path),
+        .Patch { fields, update_mask, transforms, .. } => rules_transformed(cur, fields, .Some(update_mask.clone()), transforms, commit_time, path),
+        .Delete { .. } => .None,
+        .Verify { .. } => cur
+    }
+}
+
+priv fn rules_write_decision(state: EmulatorState, headers: Map<str, str>, w: Write, before: Option<Map<str, Value>>, after: Option<Map<str, Value>>, pending: Map<str, Option<Map<str, Value>>>) -> RulesDecision needs { std.sys.Clock } {
+    let req: HttpRequest = HttpRequest { method: "POST", target: "", path: "", query: "", headers: headers.clone(), body: Vec.new<u8>() }
     let r: RulesRequest = rules_base(state, req, "firestore")
     r.pending = pending.clone()
     match w {
-        .Create { key, fields } => {
+        .Create { key, .. } => {
             r.method = "create"
             r.path = key.path.clone()
-            r.resource = rules_doc_fields(state, key.path)
-            r.request_resource = .Some(fields.clone())
+            r.resource = before.clone()
+            r.request_resource = after.clone()
         }
-        .Set { key, fields, .. } => {
-            let cur: Option<Map<str, Value>> = rules_doc_fields(state, key.path)
-            r.method = if cur is .Some(_) { "update" } else { "create" }
+        .Set { key, .. } => {
+            r.method = if before is .Some(_) { "update" } else { "create" }
             r.path = key.path.clone()
-            r.resource = cur
-            r.request_resource = .Some(fields.clone())
+            r.resource = before.clone()
+            r.request_resource = after.clone()
         }
-        .Patch { key, fields, update_mask, .. } => {
-            let cur: Option<Map<str, Value>> = rules_doc_fields(state, key.path)
-            r.method = if cur is .Some(_) { "update" } else { "create" }
+        .Patch { key, .. } => {
+            r.method = if before is .Some(_) { "update" } else { "create" }
             r.path = key.path.clone()
-            let merged: Map<str, Value> = rules_merge_fields(cur, fields, .Some(update_mask.clone()))
-            r.resource = cur
-            r.request_resource = .Some(merged)
+            r.resource = before.clone()
+            r.request_resource = after.clone()
         }
         .Delete { key, .. } => {
             r.method = "delete"
             r.path = key.path.clone()
-            r.resource = rules_doc_fields(state, key.path)
+            r.resource = before.clone()
         }
-        .Verify { .. } => return .Allow
+        .Verify { key, .. } => {
+            // A verify reveals existence and update time, so it needs read access.
+            r.method = "get"
+            r.path = key.path.clone()
+            r.resource = before.clone()
+        }
     }
     rules_evaluate(state.rules, r, state.store)
 }
 
-priv fn rules_writes_decision(state: EmulatorState, req: HttpRequest, writes: Vec<Write>) -> RulesDecision needs { std.sys.Clock } {
+priv fn rules_writes_decision(state: EmulatorState, headers: Map<str, str>, writes: Vec<Write>) -> RulesDecision needs { std.sys.Clock } {
+    let commit_time: Timestamp = Timestamp { seconds: (state.store.revision + 1).to_i64(), nanos: 0 }
     let pending: Map<str, Option<Map<str, Value>>> = Map.new<str, Option<Map<str, Value>>>()
+    let befores: Vec<Option<Map<str, Value>>> = Vec.new<Option<Map<str, Value>>>()
+    let afters: Vec<Option<Map<str, Value>>> = Vec.new<Option<Map<str, Value>>>()
     for i in 0..writes.len() {
-        match writes[i] {
-            .Create { key, fields } => pending.insert(key.path.clone(), .Some(fields.clone())),
-            .Set { key, fields, .. } => pending.insert(key.path.clone(), .Some(fields.clone())),
-            .Patch { key, fields, update_mask, .. } => {
-                let cur: Option<Map<str, Value>> = rules_doc_fields(state, key.path)
-                pending.insert(key.path.clone(), .Some(rules_merge_fields(cur, fields, .Some(update_mask.clone()))))
-            }
-            .Delete { key, .. } => pending.insert(key.path.clone(), .None),
+        let w: Write = writes[i].clone()
+        let path: str = write_target(w)
+        let cur: Option<Map<str, Value>> = match pending.lookup(path.clone()) {
+            .Some(p) => p.clone()
+            .None => rules_doc_fields(state, path.clone())
+        }
+        let after: Option<Map<str, Value>> = rules_write_after(cur, w, commit_time, path.clone())
+        befores.push(cur)
+        afters.push(after.clone())
+        match w {
             .Verify { .. } => {}
+            _ => pending.insert(path.clone(), after)
         }
     }
     for i in 0..writes.len() {
-        match rules_write_decision(state, req, writes[i], pending) {
+        match rules_write_decision(state, headers, writes[i], befores[i], afters[i], pending) {
             .Allow => {}
             .Deny => return .Deny
         }
@@ -1613,10 +1728,15 @@ priv fn rules_writes_decision(state: EmulatorState, req: HttpRequest, writes: Ve
 }
 
 priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str, parent: str) -> RulesDecision needs { std.sys.Clock } {
-    if act == "commit" || act == "batchWrite" {
+    if act == "commit" {
         let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
         let writes: Vec<Write> = try { decode_writes(json.get("writes") ?? .Null, state.store.database)? } catch { e => { let _ = e; return .Deny } }
-        return rules_writes_decision(state, req, writes)
+        return rules_writes_decision(state, req.headers, writes)
+    }
+    if act == "batchWrite" {
+        // BatchWrite commits each write independently and reports per-write
+        // statuses, so authorization happens per write in handle_batch_write.
+        return .Allow
     }
     if act == "batchGet" {
         let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
@@ -1632,12 +1752,22 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
             }
             _ => {}
         }
+        let tx_id: Option<str> = match json.get_view("transaction") {
+            .Some(.Str { value }) => .Some(value.clone())
+            _ => .None
+        }
+        let read_time: Option<str> = match json.get_view("readTime") {
+            .Some(.Str { value }) => .Some(value.clone())
+            _ => .None
+        }
+        let snap: Snapshot = rules_snapshot_for(state, tx_id, read_time)
         for i in 0..names.len() {
             let path: str = try { decode_document_name(state.store.database, names[i].clone())? } catch { e => { let _ = e; return .Deny } }
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "get"
             r.path = path
-            r.resource = rules_doc_fields(state, r.path)
+            r.snapshot = .Some(snap)
+            r.resource = rules_doc_fields_at(state, snap, r.path)
             match rules_evaluate(state.rules, r, state.store) {
                 .Allow => {}
                 .Deny => return .Deny
@@ -1657,16 +1787,32 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
             _ => .Null
         }
         let collection_id: str = (first.get("collectionId") ?? .Null).as_str() ?? ""
-        let path: str = if parent.len() > 0 && collection_id.len() > 0 {
+        let all_descendants: bool = match first.get_view("allDescendants") {
+            .Some(.Bool { value }) => value,
+            _ => false
+        }
+        let path: str = if all_descendants && collection_id.len() > 0 {
+            collection_id.clone()
+        } else if parent.len() > 0 && collection_id.len() > 0 {
             "${parent}/${collection_id}"
         } else if collection_id.len() > 0 {
             collection_id.clone()
         } else {
             parent.clone()
         }
+        let tx_id: Option<str> = match json.get_view("transaction") {
+            .Some(.Str { value }) => .Some(value.clone())
+            _ => .None
+        }
+        let read_time: Option<str> = match json.get_view("readTime") {
+            .Some(.Str { value }) => .Some(value.clone())
+            _ => .None
+        }
         let r: RulesRequest = rules_base(state, req, "firestore")
         r.method = "list"
         r.path = path
+        r.collection_group = all_descendants
+        r.snapshot = .Some(rules_snapshot_for(state, tx_id, read_time))
         r.query_limit = decode_json_u64(sq.get("limit") ?? .Null)
         r.query_offset = decode_json_u64(sq.get("offset") ?? .Null)
         match sq.get_view("orderBy") {
@@ -1685,6 +1831,20 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
     // beginTransaction, rollback, listCollectionIds and unknown actions do not
     // read or write documents.
     .Allow
+}
+
+priv fn rules_firestore_patch_decision(state: EmulatorState, req: HttpRequest, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>) -> RulesDecision needs { std.sys.Clock } {
+    let json: std.json.Value = try { parse_body(body)? } catch { e => { let _ = e; return .Deny } }
+    let fields: Map<str, Value> = try { decode_document_fields(json)? } catch { e => { let _ = e; return .Deny } }
+    let cur: Option<Map<str, Value>> = rules_doc_fields(state, path)
+    let merged: Map<str, Value> = rules_merge_fields(cur, fields, mask_paths)
+    let r: RulesRequest = rules_base(state, req, "firestore")
+    r.method = if cur is .Some(_) { "update" } else { "create" }
+    r.path = path.clone()
+    r.resource = cur
+    r.request_resource = .Some(merged.clone())
+    r.pending.insert(path.clone(), .Some(merged))
+    rules_evaluate(state.rules, r, state.store)
 }
 
 priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> RulesDecision needs { std.sys.Clock } {
@@ -1712,7 +1872,7 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
         return .Allow
     }
     let last: str = rest[rest.len() - 1].clone()
-    if req.method == "POST" {
+    if req.method == "POST" && rest.len() % 2 == 0 {
         let colon: u64 = last.len()
         for i in 0..last.len() { if last.byte(i) == 58 { colon = i } }
         if colon < last.len() && is_action_name(last[colon + 1..].clone()) {
@@ -1726,11 +1886,20 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
     if rest.len() % 2 == 1 {
         // Collection path: list or create.
         if req.method == "GET" {
+            let tx_id: Option<str> = http_query_first(params, "transaction")
+            let read_time: Option<str> = http_query_first(params, "readTime")
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "list"
             r.path = path
+            r.snapshot = .Some(rules_snapshot_for(state, tx_id, read_time))
             match http_query_first(params, "pageSize") {
-                .Some(v) => r.query_limit = decode_json_u64(.Str { value: v.clone() }),
+                .Some(v) => {
+                    let n: Option<u64> = decode_json_u64(.Str { value: v.clone() })
+                    r.query_limit = match n {
+                        .Some(k) => .Some(if k == 0 { 100 } else { k }),
+                        .None => .None
+                    }
+                }
                 .None => {}
             }
             match http_query_first(params, "orderBy") {
@@ -1748,48 +1917,162 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
         if req.method == "POST" {
             let doc_id: str = match http_query_first(params, "documentId") {
                 .Some(v) => v.clone()
-                .None => "fb${state.next_doc}"
+                .None => rules_generated_doc_id(state, path.clone())
             }
             let doc_path: str = "${path}/${doc_id}"
             let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
             let fields: Map<str, Value> = try { decode_document_fields(json)? } catch { e => { let _ = e; return .Deny } }
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "create"
-            r.path = doc_path
-            r.resource = rules_doc_fields(state, r.path)
-            r.request_resource = .Some(fields)
+            r.path = doc_path.clone()
+            r.resource = rules_doc_fields(state, doc_path)
+            r.request_resource = .Some(fields.clone())
+            r.pending.insert(doc_path.clone(), .Some(fields))
             return rules_evaluate(state.rules, r, state.store)
         }
         return .Allow
     }
     // Document path: get, update or delete.
     if req.method == "GET" {
+        // A kindless listing returns documents from every subcollection, which
+        // a rule on the parent document does not cover.
+        if query_flag(params, "kindless") { return .Deny }
+        let tx_id: Option<str> = http_query_first(params, "transaction")
+        let read_time: Option<str> = http_query_first(params, "readTime")
+        let snap: Snapshot = rules_snapshot_for(state, tx_id, read_time)
         let r: RulesRequest = rules_base(state, req, "firestore")
         r.method = "get"
-        r.path = path
-        r.resource = rules_doc_fields(state, r.path)
+        r.path = path.clone()
+        r.snapshot = .Some(snap)
+        r.resource = rules_doc_fields_at(state, snap, path.clone())
         return rules_evaluate(state.rules, r, state.store)
     }
     if req.method == "PATCH" {
-        let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
-        let fields: Map<str, Value> = try { decode_document_fields(json)? } catch { e => { let _ = e; return .Deny } }
         let mask_paths: Option<Vec<Vec<str>>> = try { decode_update_mask(params)? } catch { e => { let _ = e; return .Deny } }
-        let cur: Option<Map<str, Value>> = rules_doc_fields(state, path)
-        let r: RulesRequest = rules_base(state, req, "firestore")
-        r.method = if cur is .Some(_) { "update" } else { "create" }
-        r.path = path
-        r.resource = cur.clone()
-        r.request_resource = .Some(rules_merge_fields(cur, fields, mask_paths))
-        return rules_evaluate(state.rules, r, state.store)
+        return rules_firestore_patch_decision(state, req, path, req.body, mask_paths)
     }
     if req.method == "DELETE" {
         let r: RulesRequest = rules_base(state, req, "firestore")
         r.method = "delete"
-        r.path = path
-        r.resource = rules_doc_fields(state, r.path)
+        r.path = path.clone()
+        r.resource = rules_doc_fields(state, path)
+        r.pending.insert(path.clone(), .None)
         return rules_evaluate(state.rules, r, state.store)
     }
     .Allow
+}
+
+priv fn rules_storage_upload_decision(state: EmulatorState, req: HttpRequest, bucket: str, params: Map<str, Vec<str>>) -> RulesDecision needs { std.sys.Clock } {
+    let upload_type: str = http_query_first(params, "uploadType") ?? "media"
+    if upload_type == "resumable" { return .Allow }
+    match req.headers.lookup("x-goog-upload-protocol") {
+        .Some(p) => if p.trim() == "resumable" { return .Allow },
+        .None => {}
+    }
+    match storage_upload_info(req) {
+        .Some((name, content_type, size, custom)) => {
+            let r: RulesRequest = rules_base(state, req, "storage")
+            r.method = "create"
+            r.bucket = bucket.clone()
+            r.path = name.clone()
+            r.resource = storage_rules_resource(state.storage, bucket, name)
+            r.request_resource = .Some(storage_rules_map(name, bucket, content_type, size, custom, .None, .None, .None, .None))
+            return rules_evaluate(state.rules, r, state.store)
+        }
+        .None => return .Deny
+    }
+}
+
+priv fn rules_storage_object_decision(state: EmulatorState, req: HttpRequest, bucket: str, name: str) -> RulesDecision needs { std.sys.Clock } {
+    if req.method == "GET" {
+        // A valid download token grants read access without authentication.
+        let params: Map<str, Vec<str>> = http_query_params(req.query)
+        match http_query_first(params, "token") {
+            .Some(tok) => match storage_download_token(state.storage, bucket, name) {
+                .Some(real) => if tok == real { return .Allow },
+                .None => {}
+            }
+            .None => {}
+        }
+        let r: RulesRequest = rules_base(state, req, "storage")
+        r.method = "get"
+        r.bucket = bucket.clone()
+        r.path = name.clone()
+        r.resource = storage_rules_resource(state.storage, bucket, name)
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    if req.method == "PATCH" {
+        let r: RulesRequest = rules_base(state, req, "storage")
+        r.method = "update"
+        r.bucket = bucket.clone()
+        r.path = name.clone()
+        r.resource = storage_rules_resource(state.storage, bucket, name)
+        r.request_resource = storage_rules_patch_resource(state.storage, bucket, name, req.body)
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    if req.method == "DELETE" {
+        let r: RulesRequest = rules_base(state, req, "storage")
+        r.method = "delete"
+        r.bucket = bucket.clone()
+        r.path = name.clone()
+        r.resource = storage_rules_resource(state.storage, bucket, name)
+        return rules_evaluate(state.rules, r, state.store)
+    }
+    .Allow
+}
+
+priv fn rules_storage_rewrite_decision(state: EmulatorState, req: HttpRequest, segs: Vec<str>, rest_start: u64, marker: str, bucket_idx: u64) -> Option<RulesDecision> needs { std.sys.Clock } {
+    let idx_opt: Option<u64> = {
+        let i: u64 = rest_start
+        let found: Option<u64> = .None
+        while i < segs.len() {
+            if segs[i] == marker { found = .Some(i); break }
+            i += 1
+        }
+        found
+    }
+    let .Some(idx) = idx_opt else { return .None }
+    if segs.len() < idx + 5 || segs[idx + 1] != "b" || segs[idx + 3] != "o" { return .Some(.Deny) }
+    // The source must be readable and the destination writable.
+    let src_bucket: str = segs[bucket_idx].clone()
+    let src_name: str = join_path(segs[rest_start..idx].to_vec(), "")
+    let r_src: RulesRequest = rules_base(state, req, "storage")
+    r_src.method = "get"
+    r_src.bucket = src_bucket.clone()
+    r_src.path = src_name.clone()
+    r_src.resource = storage_rules_resource(state.storage, src_bucket, src_name)
+    match rules_evaluate(state.rules, r_src, state.store) {
+        .Allow => {}
+        .Deny => return .Some(.Deny)
+    }
+    let dest_bucket: str = segs[idx + 2].clone()
+    let dest_name: str = join_path(segs[idx + 4..].to_vec(), "")
+    let r: RulesRequest = rules_base(state, req, "storage")
+    r.method = "create"
+    r.bucket = dest_bucket.clone()
+    r.path = dest_name.clone()
+    r.resource = storage_rules_resource(state.storage, dest_bucket, dest_name)
+    .Some(rules_evaluate(state.rules, r, state.store))
+}
+
+priv fn rules_storage_pending_decision(state: EmulatorState, req: HttpRequest, bucket: str, upload_id: str) -> Option<RulesDecision> needs { std.sys.Clock } {
+    match storage_pending_upload(state.storage, bucket, upload_id) {
+        .Some((name, content_type, size, custom)) => {
+            let final_size: u64 = if req.method == "POST" || req.headers.lookup("content-range") is .Some(_) {
+                size + req.body.len()
+            } else {
+                req.body.len()
+            }
+            let r: RulesRequest = rules_base(state, req, "storage")
+            r.method = "create"
+            r.bucket = bucket.clone()
+            r.path = name.clone()
+            r.resource = storage_rules_resource(state.storage, bucket, name)
+            r.request_resource = .Some(storage_rules_map(name, bucket, content_type, final_size, custom, .None, .None, .None, .None))
+            .Some(rules_evaluate(state.rules, r, state.store))
+        }
+        .None => .None
+    }
 }
 
 priv fn rules_storage_decision(state: EmulatorState, req: HttpRequest) -> RulesDecision needs { std.sys.Clock } {
@@ -1799,9 +2082,17 @@ priv fn rules_storage_decision(state: EmulatorState, req: HttpRequest) -> RulesD
     let decoded_path: str = http_percent_decode(req.target[..raw_q].clone()).clone()
     let segs: Vec<str> = decoded_path.split("/")
     let params: Map<str, Vec<str>> = http_query_params(req.query)
-    if segs.len() >= 5 && segs[1] == "v0" && segs[2] == "b" && segs[4] == "o" {
-        let bucket: str = segs[3].clone()
-        if segs.len() == 5 {
+    let bucket_idx: u64 = if segs.len() >= 5 && segs[1] == "v0" && segs[2] == "b" && segs[4] == "o" {
+        3
+    } else if segs.len() >= 6 && segs[1] == "storage" && segs[2] == "v1" && segs[3] == "b" && segs[5] == "o" {
+        4
+    } else {
+        0
+    }
+    if bucket_idx > 0 {
+        let bucket: str = segs[bucket_idx].clone()
+        let rest_start: u64 = bucket_idx + 2
+        if segs.len() == rest_start || (segs.len() == rest_start + 1 && segs[rest_start].len() == 0) {
             if req.method == "GET" {
                 let r: RulesRequest = rules_base(state, req, "storage")
                 r.method = "list"
@@ -1809,69 +2100,58 @@ priv fn rules_storage_decision(state: EmulatorState, req: HttpRequest) -> RulesD
                 r.path = http_query_first(params, "prefix") ?? ""
                 return rules_evaluate(state.rules, r, state.store)
             }
-            if req.method == "POST" {
-                let upload_type: str = http_query_first(params, "uploadType") ?? "media"
-                if upload_type == "resumable" { return .Allow }
-                match storage_upload_info(req) {
-                    .Some((name, content_type, size, custom)) => {
-                        let r: RulesRequest = rules_base(state, req, "storage")
-                        r.method = "create"
-                        r.bucket = bucket.clone()
-                        r.path = name.clone()
-                        r.resource = storage_rules_resource(state.storage, bucket, name)
-                        r.request_resource = .Some(storage_rules_map(name, bucket, content_type, size, custom, .None, .None, .None, .None))
-                        return rules_evaluate(state.rules, r, state.store)
-                    }
-                    .None => return .Deny
-                }
-            }
+            if req.method == "POST" { return rules_storage_upload_decision(state, req, bucket, params) }
             return .Allow
         }
-        let name: str = join_path(segs[5..].to_vec(), "")
-        if req.method == "GET" {
-            let r: RulesRequest = rules_base(state, req, "storage")
-            r.method = "get"
-            r.bucket = bucket.clone()
-            r.path = name.clone()
-            r.resource = storage_rules_resource(state.storage, bucket, name)
-            return rules_evaluate(state.rules, r, state.store)
+        match rules_storage_rewrite_decision(state, req, segs, rest_start, "rewriteTo", bucket_idx) {
+            .Some(d) => return d
+            .None => {}
         }
-        if req.method == "PATCH" {
-            let r: RulesRequest = rules_base(state, req, "storage")
-            r.method = "update"
-            r.bucket = bucket.clone()
-            r.path = name.clone()
-            r.resource = storage_rules_resource(state.storage, bucket, name)
-            r.request_resource = r.resource.clone()
-            return rules_evaluate(state.rules, r, state.store)
+        match rules_storage_rewrite_decision(state, req, segs, rest_start, "copyTo", bucket_idx) {
+            .Some(d) => return d
+            .None => {}
         }
-        if req.method == "DELETE" {
-            let r: RulesRequest = rules_base(state, req, "storage")
-            r.method = "delete"
-            r.bucket = bucket.clone()
-            r.path = name.clone()
-            r.resource = storage_rules_resource(state.storage, bucket, name)
-            return rules_evaluate(state.rules, r, state.store)
-        }
-        return .Allow
+        let name: str = join_path(segs[rest_start..].to_vec(), "")
+        return rules_storage_object_decision(state, req, bucket, name)
     }
     if segs.len() >= 7 && segs[1] == "upload" && segs[2] == "storage" && segs[3] == "v1" && segs[4] == "b" && segs[6] == "o" {
         let bucket: str = segs[5].clone()
-        let upload_id: str = http_query_first(params, "upload_id") ?? ""
-        match storage_pending_upload(state.storage, bucket, upload_id) {
-            .Some((name, content_type, size, custom)) => {
-                let r: RulesRequest = rules_base(state, req, "storage")
-                r.method = "create"
-                r.bucket = bucket.clone()
-                r.path = name.clone()
-                r.resource = storage_rules_resource(state.storage, bucket, name)
-                r.request_resource = .Some(storage_rules_map(name, bucket, content_type, size, custom, .None, .None, .None, .None))
-                return rules_evaluate(state.rules, r, state.store)
+        if req.method == "POST" {
+            match http_query_first(params, "upload_id") {
+                .Some(upload_id) => match rules_storage_pending_decision(state, req, bucket, upload_id) {
+                    .Some(d) => return d
+                    .None => return .Allow
+                },
+                .None => return rules_storage_upload_decision(state, req, bucket, params)
             }
+        }
+        let upload_id: str = http_query_first(params, "upload_id") ?? ""
+        match rules_storage_pending_decision(state, req, bucket, upload_id) {
+            .Some(d) => return d
             .None => return .Allow
         }
     }
     .Allow
+}
+
+/// Checks security rules for an explicit-mask document update (gRPC path).
+pub fn rules_allow_explicit_update(state: EmulatorState, headers: Map<str, str>, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>) -> bool needs { std.sys.Clock } {
+    if rules_is_empty(state.rules) || rules_is_admin(headers) { return true }
+    let json: std.json.Value = try { parse_body(body)? } catch { e => { let _ = e; return false } }
+    let fields: Map<str, Value> = try { decode_document_fields(json)? } catch { e => { let _ = e; return false } }
+    let cur: Option<Map<str, Value>> = rules_doc_fields(state, path)
+    let merged: Map<str, Value> = rules_merge_fields(cur, fields, mask_paths)
+    let req: HttpRequest = HttpRequest { method: "PATCH", target: "", path: "/v1/x", query: "", headers: headers.clone(), body: Vec.new<u8>() }
+    let r: RulesRequest = rules_base(state, req, "firestore")
+    r.method = if cur is .Some(_) { "update" } else { "create" }
+    r.path = path.clone()
+    r.resource = cur
+    r.request_resource = .Some(merged.clone())
+    r.pending.insert(path.clone(), .Some(merged))
+    match rules_evaluate(state.rules, r, state.store) {
+        .Allow => true,
+        .Deny => false
+    }
 }
 
 /// Routes one request to its handler.
@@ -1903,7 +2183,9 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
     // slashes and are dispatched above.
     let raw_q: u64 = try { req.target.find("?")? } catch { std.NotFound { .. } => req.target.len() }
     let raw_path: str = req.target[..raw_q].clone()
-    if raw_path.contains("%2F") || raw_path.contains("%2f") {
+    // Only real HTTP targets are URL-encoded; gRPC adapters leave target empty
+    // so literal `%2F` sequences in resource names stay valid.
+    if std.text.starts_with(raw_path, "/") && (raw_path.contains("%2F") || raw_path.contains("%2f")) {
         fail ApiError.InvalidArgument { message: "encoded slash in path" }
     }
     if req.path == "/" || req.path == "/health" {
@@ -2028,7 +2310,24 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState
         std.sys.IoError { .. } => return,
     }
     let .Some(req) = req_opt else { return }
-    let resp: HttpResponse = std.sync.Shared.with_mutex(state, { mut state => handle_request(mut state, req) })
+    // Bound the wait for the shared state mutex so a long-running request
+    // cannot leave other connections waiting forever.
+    let wait_deadline: u64 = std.perf.now_ns() + 60000000000
+    let resp_opt: Option<HttpResponse> = {
+        let done: Option<HttpResponse> = .None
+        loop {
+            let attempt: Option<HttpResponse> = std.sync.Shared.try_with_mutex(state, { mut state => handle_request(mut state, req.clone()) })
+            match attempt {
+                .Some(r) => { done = .Some(r); break }
+                .None => {
+                    if std.perf.now_ns() >= wait_deadline { done = .Some(http_error(503, "emulator busy")); break }
+                    std.time.sleep(std.time.millis(1))
+                }
+            }
+        }
+        done
+    }
+    let resp: HttpResponse = resp_opt ?? http_error(503, "emulator busy")
     let bytes: std.bytes.Bytes = http_render_bytes(resp, false)
     let deadline: u64 = std.perf.now_ns() + 10000000000
     let _ = try { http_send_bytes_all(fd, bytes, deadline)?; true } catch { e => { let _ = e; false } }

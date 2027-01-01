@@ -1001,7 +1001,9 @@ priv fn commit_inner(mut s: Store, move writes: Vec<Write>, noop_check: bool) ->
                 outcomes.push(WriteOutcome { update_time: .Some(Timestamp { seconds: new_rev.to_i64(), nanos: 0 }), transform_results: Vec.new<Value>() })
             }
             .Set { key, fields, transforms, .. } => {
-                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, noop_check)?
+                // Sets always preserved no-op update times, including in the
+                // legacy WAL format; only patches need the legacy switch.
+                let (did_change, results) = apply_set(mut s, key.path, fields, transforms, new_rev, true)?
                 if did_change { changed += 1 }
                 let doc: Option<Document> = s.current_doc(key.path)
                 let update_time: Option<Timestamp> = match doc {
@@ -1062,8 +1064,9 @@ priv fn validate_writes_inner(s: Store, writes: Vec<Write>, noop_check: bool) ->
                 let state: Option<Timestamp> = pending_state(s, pending, key.path)
                 check_precondition(state is .Some(_), state, key.path, precondition)?
                 validate_transforms(transforms, key.path)?
-                // A no-op set leaves the stored update time in place.
-                let unchanged: bool = if !noop_check || transforms.len() > 0 {
+                // A no-op set leaves the stored update time in place, including
+                // when replaying the legacy WAL format.
+                let unchanged: bool = if transforms.len() > 0 {
                     false
                 } else {
                     match pending.lookup(key.path) {

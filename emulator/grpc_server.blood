@@ -274,7 +274,11 @@ priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<EmulatorStat
 
 priv fn grpc_finish_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(call) = calls.lookup(stream) else { return }
-    let ctx: GrpcCall = GrpcCall { deadline: call.deadline, auth: call.auth.clone() }
+    let effective_deadline: Option<u64> = match call.deadline {
+        .Some(at) => .Some(at),
+        .None => .Some(call.started.saturating_add(GRPC_DEFAULT_CALL_NS))
+    }
+    let ctx: GrpcCall = GrpcCall { deadline: effective_deadline, auth: call.auth.clone() }
     let reply: GrpcReply = grpc_unary_reply(state, call.path, call.buffer, ctx)
     grpc_send_reply(mut conn, stream, mut output, reply)
     let _ = calls.remove(stream)
@@ -398,7 +402,10 @@ priv fn grpc_rest_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>
     if call.auth.len() > 0 { headers.insert("authorization", call.auth.clone()) }
     let req: HttpRequest = HttpRequest {
         method: method.clone()
-        target: path.clone()
+        // Synthetic requests carry the decoded resource name in `path`; an
+        // empty target keeps the raw-URL encoded-slash guard from rejecting
+        // literal `%2F` sequences in document IDs.
+        target: ""
         path: path.clone()
         query: query.clone()
         headers
@@ -772,7 +779,7 @@ priv fn grpc_update_document_inner(state: view std.sync.Shared<std.sync.Mutex<Em
     let (status, body) = if need_explicit {
         let upd: Option<Vec<str>> = if has_update_mask { .Some(update_mask) } else { .None }
         let resp_mask: Option<Vec<str>> = if has_mask { .Some(mask) } else { .None }
-        grpc_rest_update_explicit(state, name, body_bytes, upd, pre, resp_mask)
+        grpc_rest_update_explicit(state, name, body_bytes, upd, pre, resp_mask, call)
     } else {
         grpc_rest_call(state, "PATCH", path, q, body_bytes, call)
     }
@@ -795,7 +802,7 @@ priv fn grpc_decode_mask_list(list: Vec<str>) -> std.Result<Vec<Vec<str>>, ApiEr
     .Ok(segs)
 }
 
-priv fn grpc_update_explicit_inner(mut state: EmulatorState, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre_obj: Precondition, resp_mask: Option<Vec<str>>) -> HttpResponse needs { std.sys.Fs } {
+priv fn grpc_update_explicit_inner(mut state: EmulatorState, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre_obj: Precondition, resp_mask: Option<Vec<str>>, call: GrpcCall) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     let path: str = try { decode_document_name(state.store.database, name)? } catch { e => return api_error_response(e) }
     let mask_paths: Option<Vec<Vec<str>>> = match update_mask {
         .Some(list) => match grpc_decode_mask_list(list) {
@@ -811,14 +818,42 @@ priv fn grpc_update_explicit_inner(mut state: EmulatorState, name: str, body: Ve
         },
         .None => .None
     }
+    let headers: Map<str, str> = Map.new<str, str>()
+    if call.auth.len() > 0 { headers.insert("authorization", call.auth.clone()) }
+    if !rules_allow_explicit_update(state, headers, path, body, mask_paths) {
+        return http_error(403, "Missing or insufficient permissions.")
+    }
     try { update_document_explicit(mut state, path, body, mask_paths, pre_obj, resp_segs)? } catch { e => api_error_response(e) }
 }
 
-priv fn grpc_rest_update_explicit(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre: std.json.Value, resp_mask: Option<Vec<str>>) -> (u16, std.json.Value) needs { std.sys.Fs } {
+priv fn grpc_rest_update_explicit(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre: std.json.Value, resp_mask: Option<Vec<str>>, call: GrpcCall) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let pre_obj: Precondition = try { precondition_from_object(pre)? } catch { e => return grpc_parse_response(api_error_response(e)) }
-    let resp: HttpResponse = std.sync.Shared.with_mutex(state, { mut state =>
-        grpc_update_explicit_inner(mut state, name, body, update_mask, pre_obj, resp_mask)
-    })
+    let deadline: Option<u64> = call.deadline
+    let resp: HttpResponse = match deadline {
+        .Some(at) => {
+            let done: Option<HttpResponse> = .None
+            loop {
+                let attempt: Option<HttpResponse> = std.sync.Shared.try_with_mutex(state, { mut state =>
+                    if std.perf.now_ns() >= at {
+                        grpc_deadline_response()
+                    } else {
+                        grpc_update_explicit_inner(mut state, name.clone(), body.clone(), update_mask.clone(), pre_obj.clone(), resp_mask.clone(), call.clone())
+                    }
+                })
+                match attempt {
+                    .Some(r) => { done = .Some(r); break }
+                    .None => {
+                        if std.perf.now_ns() >= at { done = .Some(grpc_deadline_response()); break }
+                        std.time.sleep(std.time.millis(1))
+                    }
+                }
+            }
+            done ?? grpc_deadline_response()
+        }
+        .None => std.sync.Shared.with_mutex(state, { mut state =>
+            grpc_update_explicit_inner(mut state, name, body, update_mask, pre_obj, resp_mask, call)
+        })
+    }
     grpc_parse_response(resp)
 }
 
