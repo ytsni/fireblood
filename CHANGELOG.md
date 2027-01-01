@@ -1,3 +1,10 @@
+## [0.1.4](https://github.com/ytsni/fireblood/compare/v0.1.3...v0.1.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* harden the gRPC front and emulator concurrency ([e2bca92](https://github.com/ytsni/fireblood/commit/e2bca925fcf2d735d7167ab0ec3db8035986a2e6a9a4b1b9272dd73fa143b6fd))
+
 ## [0.1.3](https://github.com/ytsni/fireblood/compare/v0.1.2...v0.1.3) (2027-01-01)
 
 
