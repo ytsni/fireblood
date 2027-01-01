@@ -1,3 +1,10 @@
+## [0.1.3](https://github.com/ytsni/fireblood/compare/v0.1.2...v0.1.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* support kindless queries for recursive delete ([4574fd8](https://github.com/ytsni/fireblood/commit/4574fd8b92de0e648172023e45a96a2961f7c2acfbe4477323436fa4d6b7f7a9))
+
 ## [0.1.2](https://github.com/ytsni/fireblood/compare/v0.1.1...v0.1.2) (2027-01-01)
 
 
