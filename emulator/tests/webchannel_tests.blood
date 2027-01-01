@@ -343,6 +343,51 @@ test "webchannel replays unacknowledged frames on a replacement back channel" {
     }
 }
 
+test "webchannel history eviction keeps recent frames replayable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let path: str = "/google.firestore.v1.Firestore/Write/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let hs_body: str = "headers=Authorization%3ABearer%20owner%0D%0A&count=1&ofs=0&req0___data__=%7B%22database%22%3A%22projects%2Fdemo-project%2Fdatabases%2F(default)%22%7D"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (initial, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert initial.len() == 2
+        // Deliver frames in batches so pending drains like a live back channel.
+        for batch in 0..90 {
+            for i in 0..100 { webchannel_queue_to(mut server, sid, "\"noop\"") }
+            let (frames, alive) = webchannel_take_pending(mut server, sid, 0)
+            assert alive && frames.len() == 100
+        }
+        let .Some(ch) = server.channels.lookup(sid.clone()) else { assert false; return }
+        // Eviction triggers once history passes 8192 frames and trims back to
+        // 4096, so the retained window is the trimmed suffix plus later frames.
+        assert ch.history_base == 4097
+        assert ch.history.len() == 4905
+        assert ch.history_base + ch.history.len() == ch.last_msg_id
+        // An AID older than the retained history drops the session.
+        let (seq, replay) = webchannel_attach_back_channel(mut server, sid.clone(), .Some(1))
+        assert seq == 0 && replay.len() == 0
+        assert server.channels.lookup(sid.clone()) is .None
+        // A fresh session replays the retained window from its base.
+        let (st2, body2) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st2 == 200
+        let sid2: str = wc_sid(body2)
+        let (initial2, _) = webchannel_take_pending(mut server, sid2.clone(), 0)
+        assert initial2.len() == 2
+        for batch in 0..90 {
+            for i in 0..100 { webchannel_queue_to(mut server, sid2, "\"noop\"") }
+            let (frames, alive) = webchannel_take_pending(mut server, sid2, 0)
+            assert alive && frames.len() == 100
+        }
+        let (seq2, replay2) = webchannel_attach_back_channel(mut server, sid2.clone(), .Some(4097))
+        assert seq2 > 0 && replay2.len() == 4905
+        assert std.text.contains(replay2[0], "[[4098,[")
+        assert std.text.contains(replay2[4904], "[[9002,[")
+    }
+}
+
 test "webchannel validates write handshakes, listen databases and request fields" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let server: ServerState = server_state_new("demo-project", "(default)", .None)?
