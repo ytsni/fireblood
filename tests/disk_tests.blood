@@ -302,3 +302,38 @@ test "legacy WAL replay keeps no-op set update times" {
     let .Some(doc) = s.current_doc("orders/a") else { assert false }
     assert dint(doc, "n") == 1
 }
+
+test "disk snapshot preserves MVCC history across compaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_history")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let d: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        let _ = d.set("orders/a", dfields(1))?
+        let _ = d.set("orders/a", dfields(2))?
+        let _ = d.set("orders/b", dfields(10))?
+        let _ = d.delete("orders/b")?
+        // Revision 4: a=2, b deleted.
+        d.compact()?
+        d.close()?
+        let d2: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d2.store.revision == 4
+        let .Some(a1) = d2.store.get_at(1, "orders/a") else { assert false; return }
+        assert dint(a1, "n") == 1
+        let .Some(a2) = d2.store.get_at(2, "orders/a") else { assert false; return }
+        assert dint(a2, "n") == 2
+        let .Some(a4) = d2.store.get_at(4, "orders/a") else { assert false; return }
+        assert dint(a4, "n") == 2
+        let b3: Option<Document> = d2.store.get_at(3, "orders/b")
+        assert b3 is .Some(_)
+        let b4: Option<Document> = d2.store.get_at(4, "orders/b")
+        assert b4 is .None
+        // New writes after reopen still see the restored history.
+        let _ = d2.set("orders/a", dfields(3))?
+        let .Some(a5) = d2.store.get_at(5, "orders/a") else { assert false; return }
+        assert dint(a5, "n") == 3
+        let .Some(a2b) = d2.store.get_at(2, "orders/a") else { assert false; return }
+        assert dint(a2b, "n") == 2
+        d2.close()?
+    }
+}

@@ -482,37 +482,76 @@ pub fn decode_wal_record(text: str) -> (u64, Vec<Write>) fails { DiskError } {
     (revision, writes)
 }
 
-/// Encodes the store's current documents as a snapshot.
+/// Encodes the store's current documents and their version history as a snapshot.
 pub fn encode_snapshot(s: Store) -> str {
     let o = std.json.object()
     o.push("database", json_str(s.database))
     o.push("revision", json_str(json_utext(s.revision)))
     o.push("change_floor", json_str(json_utext(s.change_floor)))
     let docs = std.buf.new<std.json.Value>()
-    let paths: Vec<str> = s.all_paths()
+    let paths: Vec<str> = Vec.new<str>()
+    s.docs.for_each { path, _entry => paths.push(path.clone()) }
+    paths.sort_by { a, b => compare_document_paths(a, b) }
     for i in 0..paths.len() {
-        let .Some(doc) = s.current_doc(paths[i]) else { continue }
+        let .Some(entry) = s.docs.get_view(paths[i]) else { continue }
         let d = std.json.object()
         d.push("path", json_str(paths[i]))
-        d.push("fields", encode_fields(doc.fields))
-        d.push("create_time", encode_timestamp(doc.create_time))
-        d.push("update_time", encode_timestamp(doc.update_time))
+        match entry.current {
+            .Some(doc) => {
+                d.push("fields", encode_fields(doc.fields))
+                d.push("create_time", encode_timestamp(doc.create_time))
+                d.push("update_time", encode_timestamp(doc.update_time))
+            }
+            .None => { d.push("deleted", json_bool(true)) }
+        }
+        d.push("current_revision", json_str(json_utext(entry.current_revision)))
+        let hist = std.buf.new<std.json.Value>()
+        for j in 0..entry.history.len() {
+            let version = entry.history[j]
+            let vo = std.json.object()
+            vo.push("revision", json_str(json_utext(version.revision)))
+            match version.state {
+                .Some(hd) => {
+                    let ho = std.json.object()
+                    ho.push("fields", encode_fields(hd.fields))
+                    ho.push("create_time", encode_timestamp(hd.create_time))
+                    ho.push("update_time", encode_timestamp(hd.update_time))
+                    vo.push("state", json_obj(move ho))
+                }
+                .None => { vo.push("state", .Null) }
+            }
+            hist.push(json_obj(move vo))
+        }
+        d.push("history", json_list(move hist))
         docs.push(json_obj(move d))
     }
     o.push("documents", json_list(move docs))
     std.json.encode(json_obj(move o))
 }
 
-priv fn insert_loaded(mut s: Store, path: str, move doc: Document) {
-    let collection: str = collection_of(path)
-    let cid: str = collection_id_of(path)
-    if !s.collections.contains(collection) { s.collections.insert(collection.clone(), Vec.new<str>()) }
-    let _ = s.collections.modify(collection, { mut paths => insert_sorted_path(mut paths, path) })
-    if !s.collection_groups.contains(cid) { s.collection_groups.insert(cid.clone(), Vec.new<str>()) }
-    let _ = s.collection_groups.modify(cid, { mut paths => insert_sorted_path(mut paths, path) })
-    doc.fields.for_each { k, v => index_add(mut s, collection, k, path, v) }
-    let rev: u64 = if doc.update_time.seconds > 0 { doc.update_time.seconds.to_u64() } else { 0 }
-    s.docs.insert(path.clone(), DocEntry { current: .Some(doc), history: Vec.new<Version>(), current_revision: rev })
+priv fn decode_doc(v: std.json.Value) -> Document fails { DiskError } {
+    let fields: Map<str, Value> = decode_fields(field_value(v, "fields")?)? 
+    let create_time: Timestamp = decode_timestamp(field_value(v, "create_time")?)? 
+    let update_time: Timestamp = decode_timestamp(field_value(v, "update_time")?)? 
+    Document { fields, create_time, update_time }
+}
+
+priv fn insert_loaded(mut s: Store, path: str, move current: Option<Document>, current_revision: u64, move history: Vec<Version>) {
+    match move current {
+        .Some(doc) => {
+            let collection: str = collection_of(path)
+            let cid: str = collection_id_of(path)
+            if !s.collections.contains(collection) { s.collections.insert(collection.clone(), Vec.new<str>()) }
+            let _ = s.collections.modify(collection, { mut paths => insert_sorted_path(mut paths, path) })
+            if !s.collection_groups.contains(cid) { s.collection_groups.insert(cid.clone(), Vec.new<str>()) }
+            let _ = s.collection_groups.modify(cid, { mut paths => insert_sorted_path(mut paths, path) })
+            doc.fields.for_each { k, v => index_add(mut s, collection, k, path, v) }
+            s.docs.insert(path.clone(), DocEntry { current: .Some(doc), history, current_revision })
+        }
+        .None => {
+            s.docs.insert(path.clone(), DocEntry { current: .None, history, current_revision })
+        }
+    }
 }
 
 /// Rebuilds a store from a snapshot encoded by `encode_snapshot`.
@@ -528,10 +567,37 @@ pub fn decode_snapshot(database: str, text: str) -> Store fails { DiskError } {
     for i in 0..items.len() {
         let d: std.json.Value = items[i]
         let path: str = as_str(field_value(d, "path")?)? 
-        let fields: Map<str, Value> = decode_fields(field_value(d, "fields")?)? 
-        let create_time: Timestamp = decode_timestamp(field_value(d, "create_time")?)? 
-        let update_time: Timestamp = decode_timestamp(field_value(d, "update_time")?)? 
-        insert_loaded(mut s, path, Document { fields, create_time, update_time })
+        let current: Option<Document> = match d.get_view("deleted") {
+            .Some(dv) => if as_bool(dv.clone())? { .None } else { .Some(decode_doc(d)?) },
+            .None => .Some(decode_doc(d)?)
+        }
+        let current_revision: u64 = match d.get_view("current_revision") {
+            .Some(rv) => parse_u64_text(as_str(rv.clone())?)?,
+            .None => match current {
+                .Some(doc) => if doc.update_time.seconds > 0 { doc.update_time.seconds.to_u64() } else { 0 },
+                .None => 0
+            }
+        }
+        let history: Vec<Version> = Vec.new<Version>()
+        match d.get_view("history") {
+            .Some(hv) => {
+                let hitems: buf<std.json.Value> = as_list(hv.clone())? 
+                for j in 0..hitems.len() {
+                    let ho: std.json.Value = hitems[j]
+                    let rev: u64 = parse_u64_text(as_str(field_value(ho, "revision")?)?)? 
+                    let state: Option<Document> = match ho.get_view("state") {
+                        .Some(sv) => match sv.clone() {
+                            .Null => .None,
+                            _ => .Some(decode_doc(sv.clone())?)
+                        },
+                        .None => .None
+                    }
+                    history.push(Version { revision: rev, state })
+                }
+            }
+            .None => {}
+        }
+        insert_loaded(mut s, path, move current, current_revision, move history)
     }
     s
 }

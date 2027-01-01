@@ -18,6 +18,8 @@ pub struct GrpcCallState {
     pub deadline: Option<u64>
     pub started: u64
     pub auth: str
+    pub encoding: grpc.Compression
+    pub response_encoding: grpc.Compression
 }
 
 /// Per-call context forwarded from the HTTP/2 request headers to the REST
@@ -25,6 +27,7 @@ pub struct GrpcCallState {
 pub struct GrpcCall {
     pub deadline: Option<u64>
     pub auth: str
+    pub encoding: grpc.Compression
 }
 
 /// Calls without a `grpc-timeout` are abandoned after this long so a stuck
@@ -164,21 +167,28 @@ priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<EmulatorSta
                 .Some(ns) => .Some(std.perf.now_ns().saturating_add(ns)),
                 .None => .None
             }
+            let encoding: grpc.Compression = try { grpc.parse_encoding(headers)? } catch { e => {
+                grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: e }, .Identity)
+                return
+            } }
+            let response_encoding: grpc.Compression = grpc.negotiate_compression(.Gzip, headers)
             let call: GrpcCallState = GrpcCallState {
                 path: path.clone()
                 buffer: Vec.new<u8>()
                 deadline
                 started: std.perf.now_ns()
                 auth
+                encoding
+                response_encoding
             }
             calls.insert(stream, call)
             if method != "POST" || !std.text.starts_with(content_type, "application/grpc") {
-                grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Unimplemented, "unsupported request") })
+                grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Unimplemented, "unsupported request") }, .Identity)
                 let _ = calls.remove(stream)
                 return
             }
             if !grpc_known_method(path) {
-                grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.unimplemented("unknown method: ${path}") })
+                grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.unimplemented("unknown method: ${path}") }, .Identity)
                 let _ = calls.remove(stream)
                 return
             }
@@ -241,7 +251,7 @@ priv fn grpc_expire_calls(mut conn: http.H2Conn, mut output: std.bytes.Bytes, mu
     for i in 0..expired.len() {
         let stream: u32 = expired[i]
         let _ = calls.remove(stream)
-        grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") })
+        grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") }, .Identity)
     }
 }
 
@@ -258,8 +268,8 @@ priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<EmulatorStat
     }
     let compressed: u8 = buf[0]
     let len: u64 = (buf[1].to_u64() << 24) | (buf[2].to_u64() << 16) | (buf[3].to_u64() << 8) | buf[4].to_u64()
-    if compressed != 0 {
-        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Unimplemented, "compressed requests are not supported") }
+    if compressed != 0 && compressed != 1 {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Internal, "invalid compressed flag") }
     }
     if buf.len() < 5 + len {
         return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Internal, "Encountered end-of-stream mid-frame") }
@@ -269,7 +279,13 @@ priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<EmulatorStat
     }
     let payload: Vec<u8> = Vec.new<u8>()
     for i in 0..len { payload.push(buf[5 + i]) }
-    dispatch_grpc(state, path, payload, call)
+    let decoded: Vec<u8> = if compressed == 0 { payload } else {
+        match grpc_decompress(call.encoding, payload) {
+            .Ok(p) => p,
+            .Err(status) => return GrpcReply { messages: Vec.new<Vec<u8>>(), status }
+        }
+    }
+    dispatch_grpc(state, path, decoded, call)
 }
 
 priv fn grpc_finish_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32) needs { std.sys.Fs, std.sys.Clock } {
@@ -278,9 +294,9 @@ priv fn grpc_finish_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorStat
         .Some(at) => .Some(at),
         .None => .Some(call.started.saturating_add(GRPC_DEFAULT_CALL_NS))
     }
-    let ctx: GrpcCall = GrpcCall { deadline: effective_deadline, auth: call.auth.clone() }
+    let ctx: GrpcCall = GrpcCall { deadline: effective_deadline, auth: call.auth.clone(), encoding: call.encoding }
     let reply: GrpcReply = grpc_unary_reply(state, call.path, call.buffer, ctx)
-    grpc_send_reply(mut conn, stream, mut output, reply)
+    grpc_send_reply(mut conn, stream, mut output, reply, call.response_encoding)
     let _ = calls.remove(stream)
 }
 
@@ -296,20 +312,65 @@ priv fn grpc_frame(payload: Vec<u8>) -> Vec<u8> {
     out
 }
 
-priv fn grpc_send_reply(mut conn: http.H2Conn, stream: u32, mut output: std.bytes.Bytes, reply: GrpcReply) {
+/// Upper bound on a decoded gRPC message, matching the HTTP body limit.
+const GRPC_MAX_MESSAGE: u64 = 67_108_864
+
+priv fn grpc_decompress(encoding: grpc.Compression, payload: Vec<u8>) -> std.Result<Vec<u8>, grpc.Status> {
+    match encoding {
+        .Identity => .Err(grpc.Status.new(.Unimplemented, "compressed requests are not supported")),
+        .Gzip => {
+            let out: Vec<u8> = try { std.compress.gzip.decompress(payload.view_of(), GRPC_MAX_MESSAGE)? } catch { e => { let _ = e; return .Err(grpc.Status.new(.Internal, "corrupt gzip message")) } }
+            .Ok(out)
+        }
+        .Deflate => {
+            let opts: std.compress.deflate.Options = std.compress.deflate.Options { max_out: GRPC_MAX_MESSAGE, max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS, size_hint: 0 }
+            let out: Vec<u8> = try { std.compress.deflate.inflate_zlib(payload.view_of(), opts)? } catch { e => { let _ = e; return .Err(grpc.Status.new(.Internal, "corrupt deflate message")) } }
+            .Ok(out)
+        }
+        .Zstd => {
+            let out: Vec<u8> = try { std.compress.zstd.decompress(payload.view_of(), GRPC_MAX_MESSAGE)? } catch { e => { let _ = e; return .Err(grpc.Status.new(.Internal, "corrupt zstd message")) } }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn grpc_compress(encoding: grpc.Compression, payload: Vec<u8>) -> Vec<u8> {
+    match encoding {
+        .Identity => payload,
+        .Gzip => std.compress.gzip.compress(payload.view_of()),
+        .Deflate => std.compress.deflate.deflate_zlib(payload.view_of()),
+        .Zstd => std.compress.zstd.compress(payload.view_of()),
+    }
+}
+
+priv fn grpc_frame_encoded(payload: Vec<u8>, encoding: grpc.Compression) -> Vec<u8> {
+    if encoding is .Identity { return grpc_frame(payload) }
+    let compressed: Vec<u8> = grpc_compress(encoding, payload)
+    let out: Vec<u8> = Vec.new<u8>()
+    let n: u64 = compressed.len()
+    out.push(1u8)
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    for i in 0..n { out.push(compressed[i]) }
+    out
+}
+
+priv fn grpc_send_reply(mut conn: http.H2Conn, stream: u32, mut output: std.bytes.Bytes, reply: GrpcReply, encoding: grpc.Compression) {
     if reply.status.code is .Ok {
-        if reply.messages.len() == 1 {
+        if encoding is .Identity && reply.messages.len() == 1 {
             let ok: bool = try { conn.send_grpc_ok(stream, reply.messages[0].view_of(), mut output)? } catch { e => { let _ = e; false } }
             if ok { return }
         }
-        let headers: Vec<http.H2Field> = grpc.response_headers(.Identity, grpc.Metadata.new())
+        let headers: Vec<http.H2Field> = grpc.response_headers(encoding, grpc.Metadata.new())
         let sent_headers: bool = try { conn.send_headers(stream, headers, false, mut output)?; true } catch { e => { let _ = e; false } }
         if !sent_headers {
             conn.reset(stream, .Internal, mut output)
             return
         }
         for i in 0..reply.messages.len() {
-            let framed: Vec<u8> = grpc_frame(reply.messages[i].clone())
+            let framed: Vec<u8> = grpc_frame_encoded(reply.messages[i].clone(), encoding)
             let sent: bool = try { conn.send_data(stream, framed.view_of(), false, mut output)?; true } catch { e => { let _ = e; false } }
             if !sent {
                 conn.reset(stream, .Internal, mut output)

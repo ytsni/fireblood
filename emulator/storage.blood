@@ -94,21 +94,18 @@ priv fn object_key(bucket: str, name: str) -> str {
     "${bucket}/${name}"
 }
 
-priv fn storage_now() -> str {
-    let ns: u64 = std.perf.now_ns()
-    let seconds: i64 = (ns / 1_000_000_000).to_i64()
-    let millis: u32 = ((ns % 1_000_000_000) / 1_000_000).to_u32()
-    let ts: Timestamp = Timestamp { seconds, nanos: millis * 1_000_000 }
+priv fn storage_now() -> str needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    let seconds: i64 = ns / 1_000_000_000
+    let rem: i64 = ns % 1_000_000_000
+    let nanos: u32 = if rem < 0 { 0 } else { rem.to_u32() }
+    let ts: Timestamp = Timestamp { seconds, nanos }
     format_timestamp(ts)
 }
 
 priv fn storage_md5(bytes: [u8]) -> str {
-    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
-    std.crypto.Sha256.update(mut h, bytes)
-    let digest: [u8; 32] = std.crypto.Sha256.finish(mut h)
-    let first: Vec<u8> = Vec.new<u8>()
-    for i in 0..16 { first.push(digest[i]) }
-    std.enc.base64_str(first.view_of(), .Standard)
+    let digest: Vec<u8> = md5_digest(bytes)
+    std.enc.base64_str(digest.view_of(), .Standard)
 }
 
 priv fn storage_crc32c(bytes: [u8]) -> str {
@@ -275,7 +272,7 @@ priv fn apply_meta_overrides(meta_in: ObjectMeta, v: std.json.Value) -> ObjectMe
     meta
 }
 
-priv fn apply_metadata_patch(mut obj: StorageObject, v: std.json.Value) {
+priv fn apply_metadata_patch(mut obj: StorageObject, v: std.json.Value) needs { std.sys.Clock } {
     if !(v is .Object { .. }) { return }
     match v.get_view("contentType") {
         .Some(.Str { value }) => obj.content_type = value.clone()
@@ -514,7 +511,7 @@ priv fn apply_fields_projection(move resp: HttpResponse, params: Map<str, Vec<st
     http_json(resp.status, projected.encode())
 }
 
-priv fn store_object(mut state: StorageState, bucket: str, name: str, content: Vec<u8>, content_type: str, meta: ObjectMeta) -> std.json.Value {
+priv fn store_object(mut state: StorageState, bucket: str, name: str, content: Vec<u8>, content_type: str, meta: ObjectMeta) -> std.json.Value needs { std.sys.Clock } {
     let gen: u64 = state.next_generation
     state.next_generation += 1
     let now: str = storage_now()
@@ -624,7 +621,7 @@ priv fn split_part(part: Vec<u8>) -> (Map<str, str>, Vec<u8>) {
 
 // --- handlers ---
 
-priv fn handle_media_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+priv fn handle_media_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let name: str = match http_query_first(params, "name") {
         .Some(v) => v.clone()
         .None => fail ApiError.InvalidArgument { message: "name is required" }
@@ -647,7 +644,7 @@ priv fn handle_media_upload(mut state: StorageState, bucket: str, params: Map<st
     http_json(200, json.encode())
 }
 
-priv fn handle_multipart_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+priv fn handle_multipart_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let content_type: str = match req.headers.lookup("content-type") {
         .Some(v) => v.clone()
         .None => fail ApiError.InvalidArgument { message: "multipart upload requires Content-Type" }
@@ -754,7 +751,7 @@ priv fn handle_resumable_start(mut state: StorageState, bucket: str, params: Map
 /// Handles the Firebase Storage resumable protocol: POSTs to the upload URL
 /// with `X-Goog-Upload-Command` (upload, upload/finalize, query, cancel) and
 /// `X-Goog-Upload-Offset`.
-priv fn handle_firebase_resumable_post(mut state: StorageState, req: HttpRequest, bucket: str, upload_id: str) -> HttpResponse fails { ApiError } {
+priv fn handle_firebase_resumable_post(mut state: StorageState, req: HttpRequest, bucket: str, upload_id: str) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let command: str = header_lookup(req.headers, "x-goog-upload-command") ?? ""
     let pending_opt: Option<PendingUpload> = state.uploads.lookup(upload_id.clone())
     let .Some(pending) = pending_opt else { fail ApiError.NotFound { message: "upload not found" } }
@@ -796,7 +793,7 @@ priv fn handle_firebase_resumable_post(mut state: StorageState, req: HttpRequest
     fail ApiError.InvalidArgument { message: "unsupported X-Goog-Upload-Command: ${command}" }
 }
 
-priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: PendingUpload) -> HttpResponse fails { ApiError } {
+priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: PendingUpload) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let _ = state.uploads.remove(upload_id)
     match pending.if_generation_match {
         .Some(expected) => {
@@ -820,7 +817,7 @@ priv fn finalize_upload(mut state: StorageState, upload_id: str, pending: Pendin
     http_json(200, json.encode())
 }
 
-priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpResponse fails { ApiError } {
+priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let raw_path: str = raw_path_of(req)
     let segments: Vec<str> = raw_path.split("/")
     if segments.len() < 7 || segments[1] != "upload" || segments[2] != "storage" || segments[3] != "v1" || segments[4] != "b" || segments[6] != "o" {
@@ -916,7 +913,7 @@ priv fn handle_resumable_put(mut state: StorageState, req: HttpRequest) -> HttpR
     }
 }
 
-priv fn handle_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse fails { ApiError } {
+priv fn handle_upload(mut state: StorageState, bucket: str, params: Map<str, Vec<str>>, req: HttpRequest) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let upload_type: str = match http_query_first(params, "uploadType") {
         .Some(v) => v.clone()
         .None => "media"
@@ -1058,7 +1055,7 @@ priv fn handle_list(state: StorageState, bucket: str, params: Map<str, Vec<str>>
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_patch(mut state: StorageState, bucket: str, object: str, body: Vec<u8>, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn handle_patch(mut state: StorageState, bucket: str, object: str, body: Vec<u8>, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     check_generation_precondition(state, bucket, object, params)?
     let key: str = object_key(bucket, object)
     if !state.objects.contains(key.clone()) { fail ApiError.NotFound { message: "Not Found" } }
@@ -1081,7 +1078,7 @@ priv fn handle_delete(mut state: StorageState, bucket: str, object: str, params:
     HttpResponse { status: 204, content_type: "application/json", body: "", raw_body: .None, headers: Map.new<str, str>() }
 }
 
-priv fn handle_rewrite(mut state: StorageState, src: ObjectRef, dest: ObjectRef, body: Vec<u8>, is_copy: bool, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn handle_rewrite(mut state: StorageState, src: ObjectRef, dest: ObjectRef, body: Vec<u8>, is_copy: bool, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     check_generation_precondition(state, dest.bucket, dest.name, params)?
     let src_key: str = object_key(src.bucket, src.name)
     let src_opt: Option<StorageObject> = state.objects.lookup(src_key)
@@ -1178,7 +1175,7 @@ priv fn find_segment(segments: Vec<str>, start: u64, name: str) -> Option<u64> {
     .None
 }
 
-priv fn handle_bucket_api(mut state: StorageState, req: HttpRequest, bucket_idx: u64) -> HttpResponse fails { ApiError } {
+priv fn handle_bucket_api(mut state: StorageState, req: HttpRequest, bucket_idx: u64) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let raw_path: str = raw_path_of(req)
     let segments: Vec<str> = raw_path.split("/")
     let o_idx: u64 = bucket_idx + 1
@@ -1237,7 +1234,7 @@ priv fn handle_bucket_api(mut state: StorageState, req: HttpRequest, bucket_idx:
     fail ApiError.InvalidArgument { message: "unsupported method on object" }
 }
 
-priv fn handle_upload_endpoint(mut state: StorageState, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn handle_upload_endpoint(mut state: StorageState, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Clock } fails { ApiError } {
     let raw_path: str = raw_path_of(req)
     let segments: Vec<str> = raw_path.split("/")
     if segments.len() < 7 || segments[1] != "upload" || segments[2] != "storage" || segments[3] != "v1" || segments[4] != "b" || segments[6] != "o" {
@@ -1471,7 +1468,7 @@ pub fn storage_pending_upload(state: StorageState, bucket: str, upload_id: str) 
     }
 }
 
-priv fn storage_dispatch(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> fails { ApiError } {
+priv fn storage_dispatch(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Clock } fails { ApiError } {
     let raw_path: str = raw_path_of(req)
     let kind: u8 = if raw_path.starts_with("/v0/b/") {
         1
@@ -1505,7 +1502,7 @@ priv fn storage_dispatch(mut state: StorageState, req: HttpRequest) -> Option<Ht
 
 /// Handles Firebase Storage REST requests. Returns `.None` when `req.path` is
 /// not a Storage endpoint. Never fails: errors become JSON error responses.
-pub fn storage_route(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> {
+pub fn storage_route(mut state: StorageState, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Clock } {
     try {
         storage_dispatch(mut state, req)?
     } catch { e => .Some(storage_error_response(e)) }

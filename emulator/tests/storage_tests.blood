@@ -16,7 +16,7 @@ priv fn st_req(method: str, path: str, move body: Vec<u8>) -> HttpRequest {
     HttpRequest { method: method.clone(), target: path.clone(), path: p, query, headers: Map.new<str, str>(), body }
 }
 
-priv fn st_route(mut state: StorageState, req: HttpRequest) -> HttpResponse {
+priv fn st_route(mut state: StorageState, req: HttpRequest) -> HttpResponse needs { std.sys.Clock } {
     match storage_route(mut state, req) {
         .Some(resp) => resp
         .None => HttpResponse { status: 0, content_type: "", body: "", raw_body: .None, headers: Map.new<str, str>() }
@@ -32,13 +32,14 @@ priv fn st_str(v: std.json.Value, key: str) -> str {
     (v.get(key) ?? .Null).as_str() ?? ""
 }
 
-priv fn st_upload(mut state: StorageState, bucket: str, name: str, move content: Vec<u8>, content_type: str) -> HttpResponse {
+priv fn st_upload(mut state: StorageState, bucket: str, name: str, move content: Vec<u8>, content_type: str) -> HttpResponse needs { std.sys.Clock } {
     let req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=${name}&uploadType=media", content)
     req.headers.insert("content-type", content_type.clone())
     st_route(mut state, req)
 }
 
 test "storage media upload, metadata and download" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let raw: Vec<u8> = Vec.new<u8>()
@@ -88,9 +89,11 @@ test "storage media upload, metadata and download" {
     assert errs.len() == 1
     let miss_media: HttpRequest = st_req("GET", "/v0/b/${bucket}/o/nope.txt?alt=media", Vec.new<u8>())
     assert st_route(mut state, miss_media).status == 404
+    }
 }
 
 test "storage multipart upload stores metadata and binary media" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let body: Vec<u8> = Vec.new<u8>()
@@ -118,9 +121,11 @@ test "storage multipart upload stores metadata and binary media" {
     let .Some(raw) = dl_resp.raw_body else { assert false; return }
     assert raw.len() == 3
     assert raw[0] == 0u8 && raw[1] == 200u8 && raw[2] == 255u8
+    }
 }
 
 test "storage resumable upload start, status query and finalize" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let start_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?uploadType=resumable&name=res.txt", st_bytes("{\"metadata\":{\"k\":\"v\"}}"))
@@ -183,9 +188,11 @@ test "storage resumable upload start, status query and finalize" {
     let put2_resp: HttpResponse = st_route(mut state, put2)
     assert put2_resp.status == 200
     assert st_str(st_json(put2_resp), "size") == "5"
+    }
 }
 
 test "storage resumable start reads name from metadata and host header" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?uploadType=resumable", st_bytes("{\"name\":\"from-body.txt\",\"contentType\":\"text/csv\"}"))
@@ -209,9 +216,11 @@ test "storage resumable start reads name from metadata and host header" {
     assert st_str(meta, "name") == "from-body.txt"
     assert st_str(meta, "contentType") == "text/csv"
     assert st_str(meta, "size") == "8"
+    }
 }
 
 test "storage list supports prefix, delimiter, offsets and pagination" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let names: Vec<str> = ["a.txt", "b/one.txt", "b/sub/three.txt", "b/two.txt", "c.txt", "other.txt"]
@@ -296,9 +305,11 @@ test "storage list supports prefix, delimiter, offsets and pagination" {
     assert st_str(dp2_items.at(0) ?? .Null, "name") == "c.txt"
     assert st_str(dp2_items.at(1) ?? .Null, "name") == "other.txt"
     assert dp2.get_view("nextPageToken") is .None
+    }
 }
 
 test "storage patch metadata bumps metageneration" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let up: HttpResponse = st_upload(mut state, bucket, "patch.txt", st_bytes("hello"), "text/plain")
@@ -325,9 +336,11 @@ test "storage patch metadata bumps metageneration" {
     assert cm2.get_view("a") is .None
     let miss_req: HttpRequest = st_req("PATCH", "/v0/b/${bucket}/o/missing.txt", st_bytes("{\"contentType\":\"text/plain\"}"))
     assert st_route(mut state, miss_req).status == 404
+    }
 }
 
 test "storage delete returns 204 and then 404" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let up: HttpResponse = st_upload(mut state, bucket, "del.txt", st_bytes("bye"), "text/plain")
@@ -342,9 +355,11 @@ test "storage delete returns 204 and then 404" {
     assert st_route(mut state, get_req).status == 404
     let del2_req: HttpRequest = st_req("DELETE", "/v0/b/${bucket}/o/del.txt", Vec.new<u8>())
     assert st_route(mut state, del2_req).status == 404
+    }
 }
 
 test "storage rewriteTo and copyTo copy content and metadata" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let up: HttpResponse = st_upload(mut state, bucket, "src.txt", st_bytes("source data"), "text/plain")
@@ -389,9 +404,11 @@ test "storage rewriteTo and copyTo copy content and metadata" {
     assert xget_resp.status == 200
     let miss_req: HttpRequest = st_req("POST", "/v0/b/${bucket}/o/nope.txt/rewriteTo/b/${bucket}/o/x.txt", Vec.new<u8>())
     assert st_route(mut state, miss_req).status == 404
+    }
 }
 
 test "storage emulator clear endpoints empty buckets" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let b1: str = "demo-project.appspot.com"
     let b2: str = "demo-project.firebasestorage.appspot.com"
@@ -422,9 +439,11 @@ test "storage emulator clear endpoints empty buckets" {
     let l2c_req: HttpRequest = st_req("GET", "/v0/b/${b2}/o", Vec.new<u8>())
     let l2c: std.json.Value = st_json(st_route(mut state, l2c_req))
     assert (l2c.get("items") ?? .Null).len() == 0
+    }
 }
 
 test "storage route ignores non-storage paths" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let paths: Vec<str> = ["/", "/health", "/v1/projects/demo-project/databases/(default)/documents", "/emulator/v1/projects/demo-project/databases/(default)/documents", "/foo/bar"]
     for i in 0..paths.len() {
@@ -436,9 +455,11 @@ test "storage route ignores non-storage paths" {
     assert bad_resp is .Some(_)
     let .Some(resp) = bad_resp else { assert false; return }
     assert resp.status == 404
+    }
 }
 
 test "storage ifGenerationMatch precondition" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let r1: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=pre.txt&uploadType=media&ifGenerationMatch=0", st_bytes("one"))
@@ -453,6 +474,7 @@ test "storage ifGenerationMatch precondition" {
     assert st_str(st_json(resp3), "generation") == "2"
     let r4: HttpRequest = st_req("POST", "/v0/b/${bucket}/o?name=pre.txt&uploadType=media&ifGenerationMatch=1", st_bytes("three"))
     assert st_route(mut state, r4).status == 412
+    }
 }
 
 priv fn st_multipart_body(boundary: str, meta_json: str, move content: Vec<u8>) -> Vec<u8> {
@@ -468,6 +490,7 @@ priv fn st_multipart_body(boundary: str, meta_json: str, move content: Vec<u8>) 
 }
 
 test "storage JSON API upload, list, get, delete and fields projection" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-plates")
     let b1: str = "demo-plates.appspot.com"
     let b2: str = "demo-plates.firebasestorage.appspot.com"
@@ -538,9 +561,11 @@ test "storage JSON API upload, list, get, delete and fields projection" {
     let b2_items: std.json.Value = b2_json.get("items") ?? .Null
     assert b2_items.len() == 1
     assert st_str(b2_items.at(0) ?? .Null, "name") == "other.txt"
+    }
 }
 
 test "storage percent-decodes object names once" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let up: HttpRequest = st_req("POST", "/upload/storage/v1/b/${bucket}/o?uploadType=media&name=literal%252Fname.txt", st_bytes("x"))
@@ -556,9 +581,11 @@ test "storage percent-decodes object names once" {
     let v0_resp: HttpResponse = st_route(mut state, v0_req)
     assert v0_resp.status == 200
     assert st_str(st_json(v0_resp), "name") == "literal%2Fname.txt"
+    }
 }
 
 test "storage resumable upload validates ranges and final precondition" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     let start: HttpRequest = st_req("POST", "/upload/storage/v1/b/${bucket}/o?uploadType=resumable&name=res.bin&ifGenerationMatch=0", st_bytes("{\"contentType\":\"application/octet-stream\"}"))
@@ -597,6 +624,7 @@ test "storage resumable upload validates ranges and final precondition" {
     let fin: HttpRequest = st_req("PUT", "/upload/storage/v1/b/${bucket}/o${upload_path2}", st_bytes("xyz"))
     fin.headers.insert("content-range", "bytes 0-2/3")
     assert st_route(mut state, fin).status == 412
+    }
 }
 
 priv fn st_push_str(mut out: Vec<u8>, text: str) {
@@ -604,6 +632,7 @@ priv fn st_push_str(mut out: Vec<u8>, text: str) {
 }
 
 test "storage JSON API multipart upload and pagination" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-plates")
     let bucket: str = "demo-plates.appspot.com"
     let boundary: str = "fb-boundary"
@@ -638,9 +667,11 @@ test "storage JSON API multipart upload and pagination" {
     let p2_items: std.json.Value = p2.get("items") ?? .Null
     assert p2_items.len() == 1
     assert st_str(p2_items.at(0) ?? .Null, "name") == "z.txt"
+    }
 }
 
 test "storage supports the Firebase upload protocol" {
+    provide { std.sys.Clock.Fixed } {
     let state: StorageState = storage_state_new("demo-project")
     let bucket: str = "demo-project.appspot.com"
     // multipart via X-Goog-Upload-Protocol header (no uploadType).
@@ -684,4 +715,17 @@ test "storage supports the Firebase upload protocol" {
     assert get_resp.status == 200
     let raw: Vec<u8> = get_resp.raw_body ?? Vec.new<u8>()
     assert raw.len() == 6
+    }
+}
+
+test "storage md5Hash is the real MD5 digest and timestamps use the wall clock" {
+    provide { std.sys.Clock.Fixed } {
+        let state: StorageState = storage_state_new("demo-project")
+        let resp: HttpResponse = st_upload(mut state, "demo-project.appspot.com", "hello.txt", st_bytes("hello"), "text/plain")
+        assert resp.status == 200
+        let meta: std.json.Value = st_json(resp)
+        assert st_str(meta, "md5Hash") == "XUFAKrxLKna5cZ2REBfFkg=="
+        assert st_str(meta, "timeCreated") == "1970-01-01T00:00:00Z"
+        assert st_str(meta, "updated") == "1970-01-01T00:00:00Z"
+    }
 }
