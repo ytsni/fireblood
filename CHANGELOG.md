@@ -1,3 +1,10 @@
+## [0.1.5](https://github.com/ytsni/fireblood/compare/v0.1.4...v0.1.5) (2027-01-01)
+
+
+### Bug Fixes
+
+* keep no-op patch semantics consistent in validation and WAL replay ([373446b](https://github.com/ytsni/fireblood/commit/373446bc983cf1737adce31db1bd8dc20d123e512e1e7058493a1c1c3e3b70ad))
+
 ## [0.1.4](https://github.com/ytsni/fireblood/compare/v0.1.3...v0.1.4) (2027-01-01)
 
 
