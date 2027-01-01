@@ -69,6 +69,25 @@ test "http render writes status, length, cors and connection headers" {
     assert keep.contains("Connection: keep-alive\r\n")
 }
 
+test "http render bytes sends binary bodies with their length" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    raw.push(0u8)
+    raw.push(255u8)
+    raw.push(128u8)
+    let resp: HttpResponse = http_bytes(200, "application/octet-stream", move raw)
+    let bytes: std.bytes.Bytes = http_render_bytes(resp, false)
+    let view: [u8] = bytes.view_of()
+    let text: str = std.bytes.to_str_ascii(view[..view.len() - 3].to_vec()) ?? ""
+    assert text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert text.contains("Content-Type: application/octet-stream\r\n")
+    assert text.contains("Content-Length: 3\r\n")
+    assert view[view.len() - 3] == 0u8 && view[view.len() - 2] == 255u8 && view[view.len() - 1] == 128u8
+    let empty: std.bytes.Bytes = http_render_bytes(http_bytes(200, "application/octet-stream", Vec.new<u8>()), false)
+    let ev: [u8] = empty.view_of()
+    let et: str = std.bytes.to_str_ascii(ev[..ev.len()].to_vec()) ?? ""
+    assert et.contains("Content-Length: 0\r\n")
+}
+
 test "http decode chunked rejects malformed and oversized framing" {
     let bad: bool = try { let _ = http_decode_chunked(bytes_of("zz\r\nhello\r\n0\r\n\r\n"))?; false } catch { HttpError.Malformed { .. } => true, _ => ? }
     assert bad

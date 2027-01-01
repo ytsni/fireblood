@@ -340,6 +340,7 @@ priv fn grpc_internal_response() -> HttpResponse {
         status: 500
         content_type: "application/json"
         body: "{\"error\":{\"code\":500,\"message\":\"emulator state unavailable\",\"status\":\"INTERNAL\"}}"
+        raw_body: .None
         headers: Map.new<str, str>()
     }
 }

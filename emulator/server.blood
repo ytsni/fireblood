@@ -1341,7 +1341,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
 /// Handles one request, converting API errors to JSON error responses.
 pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
     if req.method == "OPTIONS" {
-        return HttpResponse { status: 204, content_type: "text/plain", body: "", headers: Map.new<str, str>() }
+        return HttpResponse { status: 204, content_type: "text/plain", body: "", raw_body: .None, headers: Map.new<str, str>() }
     }
     try { route(mut state, req)? } catch { e => api_error_response(e) }
 }
@@ -1375,7 +1375,7 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState
     }
     let .Some(req) = req_opt else { return }
     let resp: HttpResponse = std.sync.Shared.with_mutex(state, { mut state => handle_request(mut state, req) })
-    let text: str = http_render(resp, false)
+    let bytes: std.bytes.Bytes = http_render_bytes(resp, false)
     let deadline: u64 = std.perf.now_ns() + 10000000000
-    let _ = try { http_send_all(fd, text, deadline)?; true } catch { e => { let _ = e; false } }
+    let _ = try { http_send_bytes_all(fd, bytes, deadline)?; true } catch { e => { let _ = e; false } }
 }

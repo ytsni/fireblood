@@ -21,11 +21,13 @@ pub struct HttpRequest {
     pub body: Vec<u8>
 }
 
-/// One HTTP response to render.
+/// One HTTP response to render. `raw_body` carries binary content when set;
+/// otherwise `body` is sent.
 pub struct HttpResponse {
     pub status: u16
     pub content_type: str
     pub body: str
+    pub raw_body: Option<Vec<u8>>
     pub headers: Map<str, str>
 }
 
@@ -77,7 +79,12 @@ pub fn http_status_name(status: u16) -> str {
 
 /// A JSON response.
 pub fn http_json(status: u16, move body: str) -> HttpResponse {
-    HttpResponse { status, content_type: "application/json; charset=utf-8", body, headers: Map.new<str, str>() }
+    HttpResponse { status, content_type: "application/json; charset=utf-8", body, raw_body: .None, headers: Map.new<str, str>() }
+}
+
+/// A response with a binary body, such as a downloaded storage object.
+pub fn http_bytes(status: u16, move content_type: str, move body: Vec<u8>) -> HttpResponse {
+    HttpResponse { status, content_type, body: "", raw_body: .Some(body), headers: Map.new<str, str>() }
 }
 
 /// A JSON error response in the Google API error envelope.
@@ -91,8 +98,7 @@ pub fn http_error(status: u16, message: str) -> HttpResponse {
     http_json(status, o.finish().encode())
 }
 
-/// Renders a response as HTTP/1.1 text.
-pub fn http_render(resp: HttpResponse, keep_alive: bool) -> str {
+priv fn http_head(resp: HttpResponse, keep_alive: bool, body_len: u64) -> str {
     let out: str = "HTTP/1.1 "
     out.push_u64(resp.status.to_u64())
     out.push(" ")
@@ -100,7 +106,7 @@ pub fn http_render(resp: HttpResponse, keep_alive: bool) -> str {
     out.push("\r\nContent-Type: ")
     out.push(resp.content_type)
     out.push("\r\nContent-Length: ")
-    out.push_u64(resp.body.len())
+    out.push_u64(body_len)
     out.push("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-goog-api-client, x-goog-request-params, x-goog-api-key, x-firebase-gmpid, google-cloud-resource-prefix, x-firebase-appcheck\r\nAccess-Control-Max-Age: 3600\r\n")
     resp.headers.for_each { k, v => {
         out.push(k)
@@ -110,8 +116,30 @@ pub fn http_render(resp: HttpResponse, keep_alive: bool) -> str {
     } }
     if keep_alive { out.push("Connection: keep-alive\r\n") } else { out.push("Connection: close\r\n") }
     out.push("\r\n")
+    out
+}
+
+/// Renders a response as HTTP/1.1 text.
+pub fn http_render(resp: HttpResponse, keep_alive: bool) -> str {
+    let out: str = http_head(resp, keep_alive, resp.body.len())
     out.push(resp.body)
     out
+}
+
+/// Renders a response as HTTP/1.1 bytes, including a binary body when set.
+pub fn http_render_bytes(resp: HttpResponse, keep_alive: bool) -> std.bytes.Bytes {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    match resp.raw_body {
+        .Some(raw) => {
+            bytes.push_str(http_head(resp, keep_alive, raw.len()))
+            bytes.push_bytes(raw.view_of())
+        }
+        .None => {
+            bytes.push_str(http_head(resp, keep_alive, resp.body.len()))
+            bytes.push_str(resp.body)
+        }
+    }
+    bytes
 }
 
 /// Finds the byte offset of the `\r\n\r\n` header terminator.
@@ -290,6 +318,11 @@ pub fn http_send_all(fd: std.os.Fd, text: str, deadline_ns: u64) -> () needs { s
     let v: Vec<u8> = Vec.new<u8>()
     for i in 0..text.len() { v.push(text.byte(i)) }
     let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move v)
+    http_send_bytes_all(fd, bytes, deadline_ns)?
+}
+
+/// Sends raw response bytes, including binary bodies.
+pub fn http_send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
     std.sys.Net.set_nonblocking(fd, true)?
     defer { let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { e => { let _ = e; false } } }
     let sent: u64 = 0
