@@ -156,8 +156,9 @@ Limitations: security rules are enforced only when `--rules FILE` is passed
 (without it every request is allowed, and `Authorization: Bearer owner`
 always bypasses rules as admin), list rules that read `resource.data` are
 evaluated against each returned document (an empty result stays denied),
-exports use Fireblood JSON rather than the official LevelDB format, and one
-request per HTTP/1.1 connection (`Connection: close`). Connections are served
+exports use Fireblood JSON rather than the official LevelDB format. HTTP/1.1
+connections are kept alive until the client sends `Connection: close` or goes
+idle. Connections are served
 concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to
 32) over shared emulator state; idle gRPC connections are closed with GOAWAY
 after 30 seconds and calls without `grpc-timeout` expire after 60 seconds.

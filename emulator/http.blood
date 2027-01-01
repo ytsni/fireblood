@@ -193,6 +193,19 @@ priv fn http_form_decode(s: str) -> str {
     out
 }
 
+/// Whether the client wants the connection kept open after this response.
+/// HTTP/1.1 defaults to keep-alive unless `Connection: close` is sent.
+pub fn http_keep_alive(req: HttpRequest) -> bool {
+    match req.headers.lookup("connection") {
+        .Some(v) => {
+            let lower: str = std.text.lower(v.trim())
+            if std.text.contains(lower, "close") { return false }
+            true
+        }
+        .None => true
+    }
+}
+
 /// The first value of a query parameter, if present.
 pub fn http_query_first(params: Map<str, Vec<str>>, key: str) -> Option<str> {
     match params.lookup(key) {

@@ -128,7 +128,8 @@ streams:
 
 - `http.blood` parses request heads, `Content-Length` and chunked bodies,
   decodes URL/query parameters and renders responses with CORS headers and
-  `Connection: close`. `http_recv` switches the socket to non-blocking and
+  HTTP/1.1 keep-alive (`Connection: close` is honoured). `http_recv` switches
+  the socket to non-blocking and
   polls with a 10 second deadline (`HttpError.Timeout` becomes `408`).
   `http_read_preface` reads the first bytes of a connection and reports
   whether they are the HTTP/2 client preface; the bytes stay in the buffer so

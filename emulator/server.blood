@@ -2777,8 +2777,10 @@ pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpRespons
     try { route(mut state, req)? } catch { e => api_error_response(e) }
 }
 
-/// Reads one request from a connection, handles it and writes the response.
-/// Connections that open with the HTTP/2 preface are served by the gRPC front.
+/// Reads requests from a connection, handles each and writes the response.
+/// HTTP/1.1 connections are kept alive until the client sends
+/// `Connection: close` or goes idle. Connections that open with the HTTP/2
+/// preface are served by the gRPC front.
 pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let read_deadline: u64 = std.perf.now_ns() + 10000000000
@@ -2786,53 +2788,62 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>
         serve_grpc_connection(state, fd, move buf)
         return
     }
-    let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf, read_deadline)? } catch {
-        HttpError.Malformed { message } => {
-            let deadline: u64 = std.perf.now_ns() + 10000000000
-            let _ = try { http_send_all(fd, http_render(http_error(400, message), false), deadline)?; true } catch { e => { let _ = e; false } }
+    let keep_going: bool = true
+    while keep_going {
+        let req_deadline: u64 = std.perf.now_ns() + 10000000000
+        let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf, req_deadline)? } catch {
+            HttpError.Malformed { message } => {
+                let deadline: u64 = std.perf.now_ns() + 10000000000
+                let _ = try { http_send_all(fd, http_render(http_error(400, message), false), deadline)?; true } catch { e => { let _ = e; false } }
+                return
+            },
+            HttpError.TooLarge => {
+                let deadline: u64 = std.perf.now_ns() + 10000000000
+                let _ = try { http_send_all(fd, http_render(http_error(413, "request too large"), false), deadline)?; true } catch { e => { let _ = e; false } }
+                return
+            },
+            HttpError.Timeout => {
+                // An idle keep-alive connection that never sends another
+                // request is closed silently.
+                if buf.len() == 0 { return }
+                let deadline: u64 = std.perf.now_ns() + 10000000000
+                let _ = try { http_send_all(fd, http_render(http_error(408, "request timed out"), false), deadline)?; true } catch { e => { let _ = e; false } }
+                return
+            },
+            HttpError.Incomplete => return,
+            std.sys.IoError { .. } => return,
+        }
+        let .Some(req) = req_opt else { return }
+        if webchannel_is_back_channel(req) {
+            serve_webchannel_back_channel(state, fd, req)
             return
-        },
-        HttpError.TooLarge => {
-            let deadline: u64 = std.perf.now_ns() + 10000000000
-            let _ = try { http_send_all(fd, http_render(http_error(413, "request too large"), false), deadline)?; true } catch { e => { let _ = e; false } }
+        }
+        if rest_listen_is_request(req) {
+            serve_rest_listen(state, fd, req)
             return
-        },
-        HttpError.Timeout => {
-            let deadline: u64 = std.perf.now_ns() + 10000000000
-            let _ = try { http_send_all(fd, http_render(http_error(408, "request timed out"), false), deadline)?; true } catch { e => { let _ = e; false } }
-            return
-        },
-        HttpError.Incomplete => return,
-        std.sys.IoError { .. } => return,
-    }
-    let .Some(req) = req_opt else { return }
-    if webchannel_is_back_channel(req) {
-        serve_webchannel_back_channel(state, fd, req)
-        return
-    }
-    if rest_listen_is_request(req) {
-        serve_rest_listen(state, fd, req)
-        return
-    }
-    // Bound the wait for the shared state mutex so a long-running request
-    // cannot leave other connections waiting forever.
-    let wait_deadline: u64 = std.perf.now_ns() + 60000000000
-    let resp_opt: Option<HttpResponse> = {
-        let done: Option<HttpResponse> = .None
-        loop {
-            let attempt: Option<HttpResponse> = std.sync.Shared.try_with_mutex(state, { mut state => handle_request_server(mut state, req.clone()) })
-            match attempt {
-                .Some(r) => { done = .Some(r); break }
-                .None => {
-                    if std.perf.now_ns() >= wait_deadline { done = .Some(http_error(503, "emulator busy")); break }
-                    std.time.sleep(std.time.millis(1))
+        }
+        let keep_alive: bool = http_keep_alive(req)
+        // Bound the wait for the shared state mutex so a long-running request
+        // cannot leave other connections waiting forever.
+        let wait_deadline: u64 = std.perf.now_ns() + 60000000000
+        let resp_opt: Option<HttpResponse> = {
+            let done: Option<HttpResponse> = .None
+            loop {
+                let attempt: Option<HttpResponse> = std.sync.Shared.try_with_mutex(state, { mut state => handle_request_server(mut state, req.clone()) })
+                match attempt {
+                    .Some(r) => { done = .Some(r); break }
+                    .None => {
+                        if std.perf.now_ns() >= wait_deadline { done = .Some(http_error(503, "emulator busy")); break }
+                        std.time.sleep(std.time.millis(1))
+                    }
                 }
             }
+            done
         }
-        done
+        let resp: HttpResponse = resp_opt ?? http_error(503, "emulator busy")
+        let bytes: std.bytes.Bytes = http_render_bytes(resp, keep_alive)
+        let deadline: u64 = std.perf.now_ns() + 10000000000
+        let sent: bool = try { http_send_bytes_all(fd, bytes, deadline)?; true } catch { e => { let _ = e; false } }
+        if !sent || !keep_alive { return }
     }
-    let resp: HttpResponse = resp_opt ?? http_error(503, "emulator busy")
-    let bytes: std.bytes.Bytes = http_render_bytes(resp, false)
-    let deadline: u64 = std.perf.now_ns() + 10000000000
-    let _ = try { http_send_bytes_all(fd, bytes, deadline)?; true } catch { e => { let _ = e; false } }
 }

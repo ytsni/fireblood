@@ -123,3 +123,17 @@ test "http parse head rejects conflicting content-length headers" {
     let bad: bool = try { let _ = http_parse_head("POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 0\r\n\r\n")?; false } catch { HttpError.Malformed { .. } => true, _ => ? }
     assert bad
 }
+
+test "http keep alive defaults on and honours connection close" {
+    let headers: Map<str, str> = Map.new<str, str>()
+    let req: HttpRequest = HttpRequest { method: "GET", target: "/", path: "/", query: "", headers, body: Vec.new<u8>() }
+    assert http_keep_alive(req)
+    let close_headers: Map<str, str> = Map.new<str, str>()
+    close_headers.insert("connection", "close")
+    let close_req: HttpRequest = HttpRequest { method: "GET", target: "/", path: "/", query: "", headers: close_headers, body: Vec.new<u8>() }
+    assert !http_keep_alive(close_req)
+    let ka_headers: Map<str, str> = Map.new<str, str>()
+    ka_headers.insert("connection", "Keep-Alive")
+    let ka_req: HttpRequest = HttpRequest { method: "GET", target: "/", path: "/", query: "", headers: ka_headers, body: Vec.new<u8>() }
+    assert http_keep_alive(ka_req)
+}
