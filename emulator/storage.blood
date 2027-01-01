@@ -104,8 +104,8 @@ priv fn storage_now() -> str needs { std.sys.Clock } {
 }
 
 priv fn storage_md5(bytes: [u8]) -> str {
-    let digest: Vec<u8> = md5_digest(bytes)
-    std.enc.base64_str(digest.view_of(), .Standard)
+    let digest: [u8; 16] = std.crypto.md5(bytes)
+    std.enc.base64_str(digest, .Standard)
 }
 
 priv fn storage_crc32c(bytes: [u8]) -> str {

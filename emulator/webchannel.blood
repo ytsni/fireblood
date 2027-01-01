@@ -919,7 +919,11 @@ pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) 
         }
     }
     let now: u64 = std.perf.now_ns()
-    if !ch.failed && !ch.write_done && now.saturating_sub(ch.last_noop) > 10_000_000_000 {
+    let noop_due: bool = match server.channels.lookup(sid.clone()) {
+        .Some(c) => !c.failed && !c.write_done && now.saturating_sub(c.last_noop) > 10_000_000_000,
+        .None => false
+    }
+    if noop_due {
         let _ = server.channels.modify(sid.clone(), { mut c => { c.last_noop = now } })
         webchannel_queue_to(mut server, sid, "\"noop\"")
     }
@@ -929,27 +933,6 @@ pub fn webchannel_take_pending(mut server: ServerState, sid: str, back_id: u64) 
         c.pending.clear()
     })
     (frames, true)
-}
-
-priv fn webchannel_requeue(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, sid: str, back_id: u64, frames: Vec<str>) needs { std.sys.Clock } {
-    let deadline: u64 = std.perf.now_ns() + 10_000_000_000
-    while std.perf.now_ns() < deadline {
-        let attempt: Option<bool> = std.sync.Shared.try_with_mutex(state, { mut server =>
-            server.channels.modify(sid.clone(), { mut c =>
-                // A replacement back channel owns delivery now; it replays
-                // from history, so the old worker must not requeue.
-                if c.back_channel_id != back_id { return }
-                let restored: Vec<str> = Vec.new<str>()
-                for i in 0..frames.len() { restored.push(frames[i].clone()) }
-                for i in 0..c.pending.len() { restored.push(c.pending[i].clone()) }
-                c.pending = restored
-            })
-        })
-        match attempt {
-            .Some(_) => break,
-            .None => std.time.sleep(std.time.millis(1))
-        }
-    }
 }
 
 /// Attaches a back channel to `sid` and returns its id together with the
@@ -1091,25 +1074,15 @@ pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<
             }
         }
         if !alive { break }
-        let mut_sent: u64 = 0
         for i in 0..frames.len() {
             let frame: str = webchannel_frame(frames[i].clone())
             let chunk: str = "${webchannel_hex(frame.len)}\r\n${frame}\r\n"
             let d: u64 = std.perf.now_ns() + 10_000_000_000
             let ok: bool = try { http_send_all(fd, chunk, d)?; true } catch { e => { let _ = e; false } }
             if !ok { open = false; break }
-            mut_sent += 1
         }
-        if !open {
-            // Put frames that never reached the socket back for a replacement
-            // back channel.
-            if mut_sent < frames.len() {
-                let unsent: Vec<str> = Vec.new<str>()
-                for i in mut_sent..frames.len() { unsent.push(frames[i].clone()) }
-                webchannel_requeue(state, sid, back_id, unsent)
-            }
-            break
-        }
+        // Unsent frames stay in history; the next attach replays them.
+        if !open { break }
         // Detect a client disconnect on the idle back channel. Sending resets
         // the socket to blocking mode, so switch it back before probing.
         let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { e => { let _ = e; false } }
