@@ -1,0 +1,231 @@
+namespace fireblood;
+
+priv fn fields_n(n: i64) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("n", .Integer(n))
+    m
+}
+
+priv fn commit_outcome(move tx: Transaction, mut store: Store) -> str {
+    try { let _ = tx.commit(mut store)?; "ok" } catch {
+        TransactionError.Aborted { .. } => "aborted",
+        TransactionError.ReadOnly => "read_only",
+        CommitError.AlreadyExists { .. } => "already_exists",
+        CommitError.ExistencePrecondition { .. } => "existence_precondition",
+        CommitError.UpdateTimePrecondition { .. } => "update_time_precondition",
+        CommitError.RevisionExhausted => "revision_exhausted",
+        CommitError.PersistenceUnavailable { .. } => "persistence_unavailable",
+        CommitError.InvalidNumericTransformOperand { .. } => "invalid_operand",
+        CommitError.InvalidPath { .. } => "invalid_path",
+        QueryError.InvalidScope { .. } => "query",
+        QueryError.InvalidFieldPath => "query",
+        QueryError.DocumentKeyOrderNotLast => "query",
+        QueryError.DocumentKeyEqualityWithOtherInequality => "query",
+        QueryError.KindRequiredForOrder => "query",
+        QueryError.KindRequiredForFilter { .. } => "query",
+        QueryError.KeyFilterValueNotKey => "query",
+        QueryError.DescendingKeyScan => "query",
+        QueryError.CursorTooLong => "query",
+        QueryError.InvalidPartitionCount => "query",
+        QueryError.UnsupportedPartitionQuery => "query",
+        QueryError.InvalidVectorField => "query",
+        QueryError.InvalidQueryVectorDimension => "query",
+        QueryError.InvalidVectorLimit => "query",
+        QueryError.UnsupportedVectorShape => "query",
+    }
+}
+
+test "transaction read modify write commits" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let .Some(doc) = tx.get(s, "orders/a") else { assert false }
+    let next: i64 = match doc.fields.lookup("n") { .Some(.Integer(n)) => n + 1, _ => 0 }
+    tx.set("orders/a", fields_n(next))
+    let r: CommitResult = tx.commit(mut s)?
+    assert r.changed == 1
+    let .Some(after) = s.current_doc("orders/a") else { assert false }
+    assert after.fields.get("n")? == .Integer(2)
+}
+
+test "transaction aborts when a read document changed" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let _ = tx.get(s, "orders/a")
+    let _ = s.set("orders/a", fields_n(9))?
+    tx.set("orders/b", fields_n(1))
+    assert commit_outcome(tx, mut s) == "aborted"
+    assert !s.exists("orders/b")
+}
+
+test "transaction aborts when a read missing document is created" {
+    let s: Store = Store.new("demo/(default)")
+    let tx: Transaction = s.begin_transaction(false)
+    assert tx.get(s, "orders/missing") is .None
+    let _ = s.set("orders/missing", fields_n(1))?
+    tx.set("orders/b", fields_n(1))
+    assert commit_outcome(tx, mut s) == "aborted"
+    assert !s.exists("orders/b")
+}
+
+test "transaction aborts when query results changed" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let q: Query = Query.collection("orders")?
+    let before: Vec<str> = tx.execute_paths(s, q)?
+    assert before.len() == 1
+    let _ = s.set("orders/b", fields_n(2))?
+    tx.set("orders/c", fields_n(3))
+    assert commit_outcome(tx, mut s) == "aborted"
+    assert !s.exists("orders/c")
+}
+
+test "transaction query unchanged commits" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let q: Query = Query.collection("orders")?
+    let before: Vec<str> = tx.execute_paths(s, q)?
+    assert before.len() == 1
+    // A write outside the query's collection does not change its results.
+    let _ = s.set("customers/c1", fields_n(2))?
+    tx.set("orders/b", fields_n(3))
+    assert commit_outcome(tx, mut s) == "ok"
+    assert s.exists("orders/b")
+}
+
+test "read only transaction refuses writes" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(true)
+    let _ = tx.get(s, "orders/a")
+    tx.set("orders/b", fields_n(1))
+    assert commit_outcome(tx, mut s) == "read_only"
+    assert !s.exists("orders/b")
+}
+
+test "rollback discards writes" {
+    let s: Store = Store.new("demo/(default)")
+    let tx: Transaction = s.begin_transaction(false)
+    tx.set("orders/a", fields_n(1))
+    tx.rollback()
+    assert !s.exists("orders/a")
+}
+
+test "transaction reads its pinned snapshot" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let _ = s.set("orders/a", fields_n(2))?
+    let .Some(doc) = tx.get(s, "orders/a") else { assert false }
+    assert doc.fields.get("n")? == .Integer(1)
+    // The read set records the snapshot's update time, so the commit aborts.
+    tx.set("orders/b", fields_n(1))
+    assert commit_outcome(tx, mut s) == "aborted"
+}
+
+test "transaction aborts when a query result document changes" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let q: Query = Query.collection("orders")?
+    let before: Vec<str> = tx.execute_paths(s, q)?
+    assert before.len() == 1
+    // The document still matches the query, but its update time changed.
+    let _ = s.set("orders/a", fields_n(2))?
+    tx.set("orders/b", fields_n(3))
+    assert commit_outcome(tx, mut s) == "aborted"
+    assert !s.exists("orders/b")
+}
+
+test "rolled back transaction cannot commit" {
+    let s: Store = Store.new("demo/(default)")
+    let tx: Transaction = s.begin_transaction(false)
+    tx.set("orders/a", fields_n(1))
+    tx.rollback()
+    assert commit_outcome(tx, mut s) == "aborted"
+    assert !s.exists("orders/a")
+}
+
+test "read only transaction does not record queries" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(true)
+    let q: Query = Query.collection("orders")?
+    let before: Vec<str> = tx.execute_paths(s, q)?
+    assert before.len() == 1
+    let _ = s.set("orders/b", fields_n(2))?
+    assert commit_outcome(tx, mut s) == "ok"
+}
+
+test "transaction execute and get_all record reads and queries" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let _ = s.set("orders/b", fields_n(2))?
+    let _ = s.set("orders/c", fields_n(3))?
+    let tx: Transaction = s.begin_transaction(false)
+    let q: Query = Query.collection("orders")?
+    q.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
+    let docs: Vec<QueryDocument> = tx.execute(s, q)?
+    assert docs.len() == 2 && docs[0].path == "orders/b" && docs[1].path == "orders/c"
+    let got: Vec<Option<Document>> = tx.get_all(s, ["orders/a", "orders/missing"])
+    assert got.len() == 2 && got[0] is .Some(_) && got[1] is .None
+    tx.set("orders/d", fields_n(4))
+    let r: CommitResult = tx.commit(mut s)?
+    assert r.changed == 1 && s.exists("orders/d")
+    // A concurrent write to a document the query returned aborts the commit.
+    let tx2: Transaction = s.begin_transaction(false)
+    let q2: Query = Query.collection("orders")?
+    q2.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
+    let _ = tx2.execute(s, q2)?
+    let _ = s.set("orders/b", fields_n(20))?
+    tx2.set("orders/e", fields_n(5))
+    let aborted: bool = try { let _ = tx2.commit(mut s)?; false } catch { TransactionError.Aborted { .. } => true, _ => ? }
+    assert aborted
+    assert !s.exists("orders/e")
+    // A read-only transaction does not record queries, so a concurrent write does not abort it.
+    let tx3: Transaction = s.begin_transaction(true)
+    let _ = tx3.execute(s, q2)?
+    let _ = s.set("orders/c", fields_n(30))?
+    let r3: CommitResult = tx3.commit(mut s)?
+    assert r3.changed == 0
+}
+
+test "transaction patch and verify" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let tx: Transaction = s.begin_transaction(false)
+    let patch: Map<str, Value> = Map.new<str, Value>()
+    patch.insert("n", .Integer(9))
+    tx.patch("orders/a", patch, [["n"]])
+    tx.verify("orders/a", .Exists(true))
+    let r: CommitResult = tx.commit(mut s)?
+    assert r.changed == 1
+    let .Some(a) = s.current_doc("orders/a") else { assert false }
+    assert a.fields.get("n")? == .Integer(9)
+    let tx2: Transaction = s.begin_transaction(false)
+    tx2.verify("orders/missing", .Exists(true))
+    let failed: bool = try { let _ = tx2.commit(mut s)?; false } catch { CommitError.ExistencePrecondition { .. } => true, _ => ? }
+    assert failed
+}
+
+test "transactions at a revision or read time" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields_n(1))?
+    let _ = s.set("orders/a", fields_n(2))?
+    let _ = s.set("orders/a", fields_n(3))?
+    let tx: Transaction = s.begin_transaction_at(1, true)?
+    let .Some(d1) = tx.get(s, "orders/a") else { assert false }
+    assert d1.fields.get("n")? == .Integer(1)
+    let tx2: Transaction = s.begin_read_only_at(Timestamp { seconds: 2, nanos: 0 })?
+    let .Some(d2) = tx2.get(s, "orders/a") else { assert false }
+    assert d2.fields.get("n")? == .Integer(2)
+    let future: bool = try { let _ = s.begin_transaction_at(9, false)?; false } catch { SnapshotError.FutureRevision { .. } => true, _ => ? }
+    assert future
+    let tx3: Transaction = s.begin_read_only_at(Timestamp { seconds: 3, nanos: 0 })?
+    tx3.set("orders/b", fields_n(1))
+    let ro: bool = try { let _ = tx3.commit(mut s)?; false } catch { TransactionError.ReadOnly => true, _ => ? }
+    assert ro
+}

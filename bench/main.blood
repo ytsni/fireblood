@@ -1,0 +1,383 @@
+/// Benchmark CLI for Fireblood: generates the shared workload, ingests it,
+/// runs the 26 query shapes and prints the JSON report.
+namespace fireblood;
+
+priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fireblood: ${msg}")
+    std.sys.Stdio.eprintln("usage: fireblood [--docs N] [--queries Q] [--store memory] [--impl LABEL]")
+    2
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { e => { let _ = e; .None } }
+}
+
+priv fn collection_query(name: str) -> Query {
+    try { Query.collection(name)? } catch { e => { let _ = e; Query.all_descendants() } }
+}
+
+priv fn collection_group_query(name: str) -> Query {
+    try { Query.collection_group(name)? } catch { e => { let _ = e; Query.all_descendants() } }
+}
+
+priv fn run_query_shape(name: str, queries: u64, store: Store, query: Query) -> ShapeReport {
+    run_shape(name, queries, { => {
+        let snap: Snapshot = store.snapshot()
+        let t0: u64 = std.perf.now_ns()
+        let docs: Vec<QueryDocument> = try { execute(store, snap, query)? } catch { e => { let _ = e; Vec.new<QueryDocument>() } }
+        let dt: u64 = std.perf.now_ns() - t0
+        let input: str = ""
+        for i in 0..docs.len() {
+            input.push(document_line(docs[i].path, docs[i].document.fields))
+        }
+        (dt, docs.len(), input)
+    } })
+}
+
+priv fn run_execute_ids_shape(name: str, queries: u64, store: Store, query: Query) -> ShapeReport {
+    run_shape(name, queries, { => {
+        let snap: Snapshot = store.snapshot()
+        let t0: u64 = std.perf.now_ns()
+        let docs: Vec<QueryDocument> = try { execute(store, snap, query)? } catch { e => { let _ = e; Vec.new<QueryDocument>() } }
+        let dt: u64 = std.perf.now_ns() - t0
+        let input: str = ""
+        for i in 0..docs.len() {
+            input.push(docs[i].path)
+            input.push("\n")
+        }
+        (dt, docs.len(), input)
+    } })
+}
+
+priv fn run_count_shape(name: str, queries: u64, store: Store, query: Query) -> ShapeReport {
+    run_shape(name, queries, { => {
+        let snap: Snapshot = store.snapshot()
+        let t0: u64 = std.perf.now_ns()
+        let total: u64 = try { count(store, snap, query)? } catch { e => { let _ = e; 0 } }
+        let dt: u64 = std.perf.now_ns() - t0
+        let input: str = "count="
+        input.push_u64(total)
+        input.push("\n")
+        (dt, total, input)
+    } })
+}
+
+priv fn run_five_cursor_pages(name: str, queries: u64, store: Store) -> ShapeReport {
+    run_shape(name, queries, { => {
+        let snap: Snapshot = store.snapshot()
+        let elapsed_ns: u64 = 0
+        let input: str = ""
+        let total_count: u64 = 0
+        let cursor: Option<Vec<Value>> = .None
+        for _ in 0..5 {
+            let q: Query = collection_query("orders")
+            q.order_by(field("total"), .Ascending)
+            q.limit_first(20)
+            if cursor is .Some(values) {
+                q.start_after(values.clone())
+                cursor = .None
+            }
+            let t0: u64 = std.perf.now_ns()
+            let docs: Vec<QueryDocument> = try { execute(store, snap, q)? } catch { e => { let _ = e; Vec.new<QueryDocument>() } }
+            elapsed_ns += std.perf.now_ns() - t0
+            if docs.len() == 0 { break }
+            for i in 0..docs.len() {
+                input.push(document_line(docs[i].path, docs[i].document.fields))
+                total_count += 1
+            }
+            let last: QueryDocument = docs[docs.len() - 1].clone()
+            let last_total: i64 = match last.document.fields.lookup("total") {
+                .Some(.Integer(n)) => n,
+                _ => 0
+            }
+            cursor = .Some([.Integer(last_total), full_ref(last.path)])
+        }
+        (elapsed_ns, total_count, input)
+    } })
+}
+
+priv fn run_get_one(name: str, queries: u64, store: Store) -> ShapeReport {
+    run_shape(name, queries, { => {
+        let snap: Snapshot = store.snapshot()
+        let t0: u64 = std.perf.now_ns()
+        let doc: Option<Document> = snap.get(store, "orders/000123")
+        let dt: u64 = std.perf.now_ns() - t0
+        match doc {
+            .Some(d) => (dt, 1, document_line("orders/000123", d.fields)),
+            .None => (dt, 0, "missing\n")
+        }
+    } })
+}
+
+priv fn write_then_delete_once(mut store: Store) -> u64 {
+    let t0: u64 = std.perf.now_ns()
+    let fields: Map<str, Value> = Map.new<str, Value>()
+    fields.insert("total", .Integer(1))
+    fields.insert("status", .String("pending"))
+    let _ = try { store.set("orders/bench-tmp", fields)? } catch { e => { let _ = e; CommitResult { revision: 0, changed: 0 } } }
+    let _ = try { store.delete("orders/bench-tmp")? } catch { e => { let _ = e; CommitResult { revision: 0, changed: 0 } } }
+    std.perf.now_ns() - t0
+}
+
+priv fn run_write_then_delete(name: str, queries: u64, mut store: Store) -> ShapeReport {
+    let _ = write_then_delete_once(mut store)
+    let times: Vec<u64> = Vec.new<u64>()
+    for _ in 0..queries {
+        times.push(write_then_delete_once(mut store))
+    }
+    finish_shape(name, mut times, 1, "ok\n")
+}
+
+priv fn transaction_once(mut store: Store) -> u64 {
+    let t0: u64 = std.perf.now_ns()
+    let snap: Snapshot = store.snapshot()
+    if snap.get(store, "orders/000042") is .Some(doc) {
+        let fields: Map<str, Value> = doc.fields
+        let next_total: i64 = match fields.lookup("total") {
+            .Some(.Integer(n)) => n + 1,
+            _ => 1
+        }
+        fields.insert("total", .Integer(next_total))
+        let _ = try { store.set("orders/000042", fields)? } catch { e => { let _ = e; CommitResult { revision: 0, changed: 0 } } }
+    }
+    std.perf.now_ns() - t0
+}
+
+priv fn run_transaction(name: str, queries: u64, mut store: Store) -> ShapeReport {
+    let _ = transaction_once(mut store)
+    let times: Vec<u64> = Vec.new<u64>()
+    for _ in 0..queries {
+        times.push(transaction_once(mut store))
+    }
+    finish_shape(name, mut times, 1, "ok\n")
+}
+
+priv fn run_shapes(mut store: Store, queries: u64) -> Vec<ShapeReport> {
+    let shapes: Vec<ShapeReport> = Vec.new<ShapeReport>()
+
+    // 1. id_in_10
+    let paths10: Vec<str> = Vec.new<str>()
+    for index in 0..10 {
+        let path: str = "orders/"
+        push_pad_u64(mut path, index * 100, 6)
+        paths10.push(path)
+    }
+    let q1: Query = collection_query("orders")
+    q1.where(name_in_filter("demo-project/(default)", paths10))
+    shapes.push(run_query_shape("id_in_10", queries, store, q1))
+
+    // 2. collection_limit_1
+    let q2: Query = collection_query("orders")
+    q2.limit_first(1)
+    shapes.push(run_query_shape("collection_limit_1", queries, store, q2))
+
+    // 3. small_eq_string
+    let q3: Query = collection_query("customers")
+    q3.where(eq_filter("region", string_value("eu")))
+    q3.limit_first(20)
+    shapes.push(run_query_shape("small_eq_string", queries, store, q3))
+
+    // 4. count_collection
+    let q4: Query = collection_query("orders")
+    shapes.push(run_count_shape("count_collection", queries, store, q4))
+
+    // 5. array_contains
+    let q5: Query = collection_query("orders")
+    q5.where(array_contains_filter("tags", string_value("gamma")))
+    q5.limit_first(20)
+    shapes.push(run_query_shape("array_contains", queries, store, q5))
+
+    // 6. orderby_int_limit_20
+    let q6: Query = collection_query("orders")
+    q6.order_by(field("total"), .Ascending)
+    q6.limit_first(20)
+    shapes.push(run_query_shape("orderby_int_limit_20", queries, store, q6))
+
+    // 7. range_int_limit_20
+    let q7: Query = collection_query("orders")
+    q7.where(range_filter("total", .GreaterThanOrEqual, .Integer(50000)))
+    q7.order_by(field("total"), .Ascending)
+    q7.limit_first(20)
+    shapes.push(run_query_shape("range_int_limit_20", queries, store, q7))
+
+    // 8. eq_bool_limit_20
+    let q8: Query = collection_query("orders")
+    q8.where(eq_filter("active", .Boolean(true)))
+    q8.limit_first(20)
+    shapes.push(run_query_shape("eq_bool_limit_20", queries, store, q8))
+
+    // 9. eq_plus_orderby
+    let q9: Query = collection_query("orders")
+    q9.where(eq_filter("status", string_value("paid")))
+    q9.order_by(field("total"), .Descending)
+    q9.limit_first(20)
+    shapes.push(run_query_shape("eq_plus_orderby", queries, store, q9))
+
+    // 10. five_cursor_pages
+    shapes.push(run_five_cursor_pages("five_cursor_pages", queries, store))
+
+    // 11. eq_string_field
+    let q11: Query = collection_query("orders")
+    q11.where(eq_filter("customer", string_value("cust-0123")))
+    q11.limit_first(20)
+    shapes.push(run_query_shape("eq_string_field", queries, store, q11))
+
+    // 12. array_contains_any_5
+    let any_tags: Vec<Value> = [string_value("alpha"), string_value("beta"), string_value("gamma"), string_value("delta"), string_value("epsilon")]
+    let q12: Query = collection_query("orders")
+    q12.where(array_contains_any_filter("tags", any_tags))
+    q12.limit_first(20)
+    shapes.push(run_query_shape("array_contains_any_5", queries, store, q12))
+
+    // 13. second_collection_array_contains_orderby
+    let q13: Query = collection_query("customers")
+    q13.where(array_contains_filter("tags", string_value("alpha")))
+    q13.order_by(field("created"), .Descending)
+    q13.limit_first(20)
+    shapes.push(run_query_shape("second_collection_array_contains_orderby", queries, store, q13))
+
+    // 14. orderby_timestamp_desc_limit_20
+    let q14: Query = collection_query("orders")
+    q14.order_by(field("created"), .Descending)
+    q14.limit_first(20)
+    shapes.push(run_query_shape("orderby_timestamp_desc_limit_20", queries, store, q14))
+
+    // 15. collection_group_limit_20
+    let q15: Query = collection_group_query("items")
+    q15.limit_first(20)
+    shapes.push(run_query_shape("collection_group_limit_20", queries, store, q15))
+
+    // 16. count_eq_bool
+    let q16: Query = collection_query("orders")
+    q16.where(eq_filter("active", .Boolean(true)))
+    shapes.push(run_count_shape("count_eq_bool", queries, store, q16))
+
+    // 17. offset_1000_limit_20
+    let q17: Query = collection_query("orders")
+    q17.order_by(field("total"), .Ascending)
+    q17.skip(1000)
+    q17.limit_first(20)
+    shapes.push(run_query_shape("offset_1000_limit_20", queries, store, q17))
+
+    // 18. collection_limit_100
+    let q18: Query = collection_query("orders")
+    q18.limit_first(100)
+    shapes.push(run_query_shape("collection_limit_100", queries, store, q18))
+
+    // 19. second_collection_eq_bool_limit_50
+    let q19: Query = collection_query("customers")
+    q19.where(eq_filter("active", .Boolean(true)))
+    q19.limit_first(50)
+    shapes.push(run_query_shape("second_collection_eq_bool_limit_50", queries, store, q19))
+
+    // 20. second_collection_eq_plus_neq
+    let q20: Query = collection_query("customers")
+    q20.where(.And([eq_filter("active", .Boolean(true)), range_filter("region", .NotEqual, string_value("eu"))]))
+    q20.limit_first(50)
+    shapes.push(run_query_shape("second_collection_eq_plus_neq", queries, store, q20))
+
+    // 21. listener_first_snapshot_20
+    let q21: Query = collection_query("orders")
+    q21.where(eq_filter("status", string_value("paid")))
+    q21.limit_first(20)
+    shapes.push(run_query_shape("listener_first_snapshot_20", queries, store, q21))
+
+    // 22. batch_get_50
+    let paths50: Vec<str> = Vec.new<str>()
+    for index in 0..50 {
+        let path: str = "orders/"
+        push_pad_u64(mut path, index * 200, 6)
+        paths50.push(path)
+    }
+    let q22: Query = collection_query("orders")
+    q22.where(name_in_filter("demo-project/(default)", paths50))
+    shapes.push(run_query_shape("batch_get_50", queries, store, q22))
+
+    // 23. get_one_by_id
+    shapes.push(run_get_one("get_one_by_id", queries, store))
+
+    // 24. write_then_delete
+    shapes.push(run_write_then_delete("write_then_delete", queries, mut store))
+
+    // 25. transaction_read_modify_write
+    shapes.push(run_transaction("transaction_read_modify_write", queries, mut store))
+
+    // 26. ids_only_limit_500
+    let q26: Query = collection_query("orders")
+    q26.select([.DocumentId])
+    q26.limit_first(500)
+    shapes.push(run_execute_ids_shape("ids_only_limit_500", queries, store, q26))
+
+    shapes
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = std.os.args()
+        let docs: u64 = 20000
+        let queries: u64 = 25
+        let implementation: str = "fireblood-memory"
+        let i: u64 = 0
+        while i < args.len() {
+            let arg: str = args[i]
+            let flag: str = arg.clone()
+            let inline: Option<str> = .None
+            let _ = try {
+                let at: u64 = std.text.find(arg, "=")?
+                flag = arg[..at].clone()
+                inline = .Some(arg[at + 1..].clone())
+                true
+            } catch { e => { let _ = e; false } }
+            let value: str = ""
+            let has_value: bool = false
+            if inline is .Some(v) {
+                value = v
+                has_value = true
+            } else if i + 1 < args.len() {
+                value = args[i + 1].clone()
+                has_value = true
+                i += 1
+            }
+            i += 1
+            if flag == "--docs" {
+                if !has_value { return usage_error("missing value for --docs") }
+                match parse_u64_opt(value) {
+                    .Some(n) => docs = n,
+                    .None => return usage_error("invalid --docs value")
+                }
+            } else if flag == "--queries" {
+                if !has_value { return usage_error("missing value for --queries") }
+                match parse_u64_opt(value) {
+                    .Some(n) => queries = n,
+                    .None => return usage_error("invalid --queries value")
+                }
+            } else if flag == "--impl" {
+                if !has_value { return usage_error("missing value for --impl") }
+                implementation = value
+            } else if flag == "--store" {
+                if !has_value { return usage_error("missing value for --store") }
+                if value != "memory" { return usage_error("the Blood port is in-memory only; use --store memory") }
+            } else {
+                return usage_error("unknown argument: ${flag}")
+            }
+        }
+        if queries == 0 { return usage_error("--queries must be at least 1") }
+
+        let store: Store = Store.new("demo-project/(default)")
+        let generated: Vec<GeneratedDoc> = generate_documents(docs)
+        let written: u64 = generated.len()
+        let ingest_start: u64 = std.perf.now_ns()
+        for g in move generated {
+            let path: str = g.path.clone()
+            let _ = try { store.set(path, g.fields)? } catch { e => { let _ = e; CommitResult { revision: 0, changed: 0 } } }
+        }
+        let ingest_ns: u64 = std.perf.now_ns() - ingest_start
+        let ingest_digest: str = store_digest(store)
+        let shapes: Vec<ShapeReport> = run_shapes(mut store, queries)
+        let final_digest: str = store_digest(store)
+        let json: str = render_report(implementation, docs, written, queries, ingest_ns, ingest_digest, shapes, final_digest)
+        std.sys.Stdio.write_out(json) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        0
+    }
+}

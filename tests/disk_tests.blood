@@ -1,0 +1,240 @@
+namespace fireblood;
+
+priv fn dfields(n: i64) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("n", .Integer(n))
+    m
+}
+
+priv fn dint(d: Document, name: str) -> i64 {
+    match d.fields.lookup(name) {
+        .Some(.Integer(n)) => n
+        _ => { assert false; 0 }
+    }
+}
+
+priv fn ddoc(s: Store, path: str) -> Document {
+    match s.current_doc(path) {
+        .Some(d) => d
+        .None => { assert false; Document { fields: Map.new<str, Value>(), create_time: Timestamp { seconds: 0, nanos: 0 }, update_time: Timestamp { seconds: 0, nanos: 0 } } }
+    }
+}
+
+test "disk store persists commits across reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_disk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let d: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        let _ = d.set("orders/a", dfields(1))?
+        let _ = d.set("orders/b", dfields(2))?
+        let writes: Vec<Write> = [
+            Write.Set { key: DocumentKey { path: "orders/c" }, fields: dfields(3), transforms: Vec.new<FieldTransform>(), precondition: .None },
+            Write.Delete { key: DocumentKey { path: "orders/b" }, precondition: .None },
+        ]
+        let r: CommitResult = d.commit(writes)?
+        assert r.revision == 3 && r.changed == 2
+        d.close()?
+        let d2: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d2.store.revision == 3
+        assert dint(ddoc(d2.store, "orders/a"), "n") == 1
+        assert dint(ddoc(d2.store, "orders/c"), "n") == 3
+        assert !d2.store.exists("orders/b")
+        // Indexes are rebuilt from the snapshot and WAL.
+        let q: Query = Query.collection("orders")?
+        q.where(range_filter("n", .GreaterThanOrEqual, .Integer(2)))
+        let paths: Vec<str> = execute_paths(d2.store, d2.store.snapshot(), q)?
+        assert paths.len() == 1 && paths[0] == "orders/c"
+        let _ = d2.set("orders/d", dfields(4))?
+        d2.close()?
+        let d3: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d3.store.revision == 4
+        assert dint(ddoc(d3.store, "orders/d"), "n") == 4
+        d3.close()?
+    }
+}
+
+test "disk store compacts snapshot and truncates the wal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_compact")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let d: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        let _ = d.set("orders/a", dfields(1))?
+        let _ = d.set("orders/b", dfields(2))?
+        let before: Option<u64> = d.file_bytes()
+        assert before is .Some(_)
+        d.compact()?
+        let wal_file: str = dir.clone()
+        wal_file.push("/wal.log")
+        let wal_bytes: Vec<u8> = std.sys.Fs.read(wal_file)?
+        assert wal_bytes.len() == 0
+        let snap_file: str = dir.clone()
+        snap_file.push("/snapshot.json")
+        assert std.sys.Fs.exists(snap_file)?
+        let after: Option<u64> = d.file_bytes()
+        assert after is .Some(_)
+        d.close()?
+        let d2: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d2.store.revision == 2
+        assert dint(ddoc(d2.store, "orders/a"), "n") == 1
+        assert dint(ddoc(d2.store, "orders/b"), "n") == 2
+        // A commit after compaction appends to the fresh WAL.
+        let _ = d2.set("orders/c", dfields(3))?
+        d2.close()?
+        let d3: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d3.store.revision == 3
+        assert dint(ddoc(d3.store, "orders/c"), "n") == 3
+        d3.close()?
+    }
+}
+
+test "wal replay stops at a truncated tail and rewrites the log" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_wal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let d: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        let _ = d.set("orders/a", dfields(1))?
+        let _ = d.set("orders/b", dfields(2))?
+        d.close()?
+        let wal_file: str = dir.clone()
+        wal_file.push("/wal.log")
+        let good: Vec<u8> = std.sys.Fs.read(wal_file)?
+        // Append a torn record: a valid prefix of a JSON line with no newline.
+        let torn: std.bytes.Bytes = std.bytes.Bytes.new()
+        torn.push_bytes(good.view_of())
+        torn.push_str("{\"revision\":\"3\",\"writes\":[{\"k\":\"set\",\"path\":\"orders/c\"")
+        std.sys.Fs.write_atomic(wal_file, torn.view_of())?
+        let d2: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d2.store.revision == 2
+        assert dint(ddoc(d2.store, "orders/a"), "n") == 1
+        assert dint(ddoc(d2.store, "orders/b"), "n") == 2
+        assert !d2.store.exists("orders/c")
+        // The torn tail was removed, so the next commit replays cleanly.
+        let _ = d2.set("orders/d", dfields(4))?
+        d2.close()?
+        let d3: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d3.store.revision == 3
+        assert dint(ddoc(d3.store, "orders/d"), "n") == 4
+        d3.close()?
+    }
+}
+
+test "disk store rejects invalid writes without touching the wal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fireblood_reject")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let d: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        let _ = d.set("orders/a", dfields(1))?
+        let bad: Vec<Write> = [Write.Create { key: DocumentKey { path: "orders/a" }, fields: dfields(2) }]
+        let rejected: bool = try { let _ = d.commit(bad)?; false } catch { CommitError.AlreadyExists { .. } => true, _ => ? }
+        assert rejected
+        assert d.store.revision == 1
+        let bad2: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/b" }, fields: dfields(2), transforms: Vec.new<FieldTransform>(), precondition: .Exists(true) }]
+        let rejected2: bool = try { let _ = d.commit(bad2)?; false } catch { CommitError.ExistencePrecondition { .. } => true, _ => ? }
+        assert rejected2
+        assert d.store.revision == 1
+        d.close()?
+        let d2: DiskStore = DiskStore.open(dir, "demo/(default)")?
+        assert d2.store.revision == 1
+        assert dint(ddoc(d2.store, "orders/a"), "n") == 1
+        assert !d2.store.exists("orders/b")
+        d2.close()?
+    }
+}
+
+test "disk value codec round-trips every value kind" {
+    let inner: Map<str, Value> = Map.new<str, Value>()
+    inner.insert("k", .String("v"))
+    inner.insert("n", .Integer(-7))
+    let values: Vec<Value> = [
+        .Null,
+        .Boolean(true),
+        .Boolean(false),
+        .Integer(0),
+        .Integer(-9223372036854775808),
+        .Integer(9223372036854775807),
+        .Double(1.5),
+        .Double(-0.25),
+        .Double(0.0 / 0.0),
+        .Double(1.0 / 0.0),
+        .Double(-1.0 / 0.0),
+        .Timestamp(Timestamp { seconds: 1700000000, nanos: 123456789 }),
+        .Timestamp(Timestamp { seconds: -5, nanos: 0 }),
+        .String("héllo ✓"),
+        .Bytes([1u8, 2u8, 3u8, 255u8]),
+        .Reference("orders/a"),
+        .GeoPoint { latitude: 37.774, longitude: -122.419 },
+        .Array([.Integer(1), .String("two"), .Null]),
+        .Vector([1.0, -2.5, 3.25]),
+        .Map(Box.new(inner)),
+    ]
+    for i in 0..values.len() {
+        let encoded: std.json.Value = encode_value(values[i])
+        let text: str = std.json.encode(encoded)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(text.len())
+        for j in 0..text.len() { raw.push(text.byte(j)) }
+        let dom: std.json.Value = std.json.decode_value_bytes(raw.view_of(), 64)?
+        let decoded: Value = decode_value(dom)?
+        assert values_equal(decoded, values[i])
+    }
+}
+
+test "disk write and snapshot codecs round-trip" {
+    let fields: Map<str, Value> = Map.new<str, Value>()
+    fields.insert("n", .Integer(5))
+    fields.insert("tags", .Array([.String("a"), .String("b")]))
+    let transforms: Vec<FieldTransform> = [
+        FieldTransform { path: ["n"], operation: .Increment(.Integer(2)) },
+        FieldTransform { path: ["ts"], operation: .ServerTimestamp },
+        FieldTransform { path: ["tags"], operation: .ArrayUnion([.String("c")]) },
+        FieldTransform { path: ["tags"], operation: .ArrayRemove([.String("a")]) },
+        FieldTransform { path: ["n"], operation: .Maximum(.Integer(9)) },
+        FieldTransform { path: ["n"], operation: .Minimum(.Integer(1)) },
+    ]
+    let writes: Vec<Write> = [
+        Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields.clone() },
+        Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields.clone(), transforms: transforms.clone(), precondition: .None },
+        Write.Patch { key: DocumentKey { path: "orders/c" }, fields: fields.clone(), update_mask: [["n"], ["tags"]], transforms: transforms.clone(), precondition: .None },
+        Write.Delete { key: DocumentKey { path: "orders/d" }, precondition: .Exists(false) },
+        Write.Verify { key: DocumentKey { path: "orders/e" }, precondition: .None },
+    ]
+    let record: str = encode_wal_record(42, writes)
+    let (revision, decoded) = decode_wal_record(record)?
+    assert revision == 42 && decoded.len() == 5
+    assert decoded[0] is .Create { .. }
+    assert decoded[1] is .Set { .. }
+    assert decoded[2] is .Patch { .. }
+    assert decoded[3] is .Delete { .. }
+    assert decoded[4] is .Verify { .. }
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.commit(writes)?
+    let text: str = encode_snapshot(s)
+    let restored: Store = decode_snapshot("demo/(default)", text)?
+    assert restored.revision == s.revision
+    assert restored.all_paths().len() == s.all_paths().len()
+    let .Some(a) = restored.current_doc("orders/a") else { assert false }
+    assert dint(a, "n") == 5
+    let .Some(b) = restored.current_doc("orders/b") else { assert false }
+    // Transforms apply in order: 5 + 2 = 7, max(7, 9) = 9, min(9, 1) = 1.
+    assert dint(b, "n") == 1
+    assert b.fields.lookup("ts") is .Some(.Timestamp(_))
+    let .Some(c) = restored.current_doc("orders/c") else { assert false }
+    assert dint(c, "n") == 1
+    // The restored store answers queries through its rebuilt indexes.
+    let q: Query = Query.collection("orders")?
+    q.where(range_filter("n", .GreaterThanOrEqual, .Integer(1)))
+    let paths: Vec<str> = execute_paths(restored, restored.snapshot(), q)?
+    assert paths.len() == 3 && paths[0] == "orders/b" && paths[1] == "orders/c" && paths[2] == "orders/a"
+}
+
+test "disk snapshot rejects corrupt input" {
+    let bad: bool = try { let _ = decode_snapshot("demo/(default)", "not json")?; false } catch { DiskError.Corrupt { .. } => true, DiskError.Io { .. } => false }
+    assert bad
+    let bad2: bool = try { let _ = decode_wal_record("{\"revision\":\"x\",\"writes\":[]}")?; false } catch { DiskError.Corrupt { .. } => true, DiskError.Io { .. } => false }
+    assert bad2
+    let bad3: bool = try { let _ = decode_value(std.json.Value.Str { value: "nope" })?; false } catch { DiskError.Corrupt { .. } => true, DiskError.Io { .. } => false }
+    assert bad3
+}

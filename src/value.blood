@@ -1,0 +1,563 @@
+/// Firestore values, the query order and the workload digest key.
+namespace fireblood;
+
+/// A Firestore timestamp normalized to a valid nanosecond value.
+@derive(Copy, Eq, Ord, std.Show)
+pub struct Timestamp {
+    pub seconds: i64
+    pub nanos: u32
+}
+
+/// A typed Firestore value.
+pub enum Value {
+    Null
+    Boolean(bool)
+    Integer(i64)
+    Double(f64)
+    Timestamp(Timestamp)
+    String(str)
+    Bytes(Vec<u8>)
+    Reference(str)
+    GeoPoint { latitude: f64, longitude: f64 }
+    Array(Vec<Value>)
+    Vector(Vec<f64>)
+    Map(Box<Map<str, Value>>)
+}
+
+/// The type rank of a value in Firestore's query order.
+pub fn Value.type_rank(v: Value) -> u8 {
+    match v {
+        .Null => 0
+        .Boolean(_) => 1
+        .Integer(_) | .Double(_) => 2
+        .Timestamp(_) => 3
+        .String(_) => 4
+        .Bytes(_) => 5
+        .Reference(_) => 6
+        .GeoPoint { .. } => 7
+        .Array(_) => 8
+        .Vector(_) => 9
+        .Map(_) => 10
+    }
+}
+
+/// Compares two doubles with all NaNs equal and before negative infinity.
+pub fn compare_doubles(left: f64, right: f64) -> Ordering {
+    let ln: bool = left.is_nan()
+    let rn: bool = right.is_nan()
+    if ln && rn { return .Equal }
+    if ln { return .Less }
+    if rn { return .Greater }
+    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+}
+
+/// Compares an integer with a double in the shared numeric domain.
+pub fn compare_integer_double(integer: i64, double: f64) -> Ordering {
+    if double.is_nan() { return .Greater }
+    if double >= 9223372036854775808.0 { return .Less }
+    if double < -9223372036854775808.0 { return .Greater }
+    let truncated: i64 = double.trunc().to_i64()
+    if integer < truncated { return .Less }
+    if integer > truncated { return .Greater }
+    let fract: f64 = double.fract()
+    if fract > 0.0 { return .Less }
+    if fract < 0.0 { return .Greater }
+    .Equal
+}
+
+/// Compares the first 1,500 bytes of two byte values (Standard edition).
+pub fn compare_indexed_bytes(left: [u8], right: [u8]) -> Ordering {
+    let ln: u64 = left.len()
+    let rn: u64 = right.len()
+    let lm: u64 = if ln < 1500 { ln } else { 1500 }
+    let rm: u64 = if rn < 1500 { rn } else { 1500 }
+    let m: u64 = if lm < rm { lm } else { rm }
+    for i in 0..m {
+        if left[i] < right[i] { return .Less }
+        if left[i] > right[i] { return .Greater }
+    }
+    if lm < rm { .Less } else if lm > rm { .Greater } else { .Equal }
+}
+
+/// Compares the first 1,500 bytes of two strings (Standard edition).
+pub fn compare_indexed_str(left: str, right: str) -> Ordering {
+    let ln: u64 = left.len()
+    let rn: u64 = right.len()
+    let lm: u64 = if ln < 1500 { ln } else { 1500 }
+    let rm: u64 = if rn < 1500 { rn } else { 1500 }
+    let m: u64 = if lm < rm { lm } else { rm }
+    for i in 0..m {
+        let a: u8 = left.byte(i)
+        let b: u8 = right.byte(i)
+        if a < b { return .Less }
+        if a > b { return .Greater }
+    }
+    if lm < rm { .Less } else if lm > rm { .Greater } else { .Equal }
+}
+
+/// Lexicographic comparison of two strings by UTF-8 bytes.
+pub fn compare_str(left: str, right: str) -> Ordering {
+    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..n {
+        let a: u8 = left.byte(i)
+        let b: u8 = right.byte(i)
+        if a < b { return .Less }
+        if a > b { return .Greater }
+    }
+    if left.len() < right.len() { .Less } else if left.len() > right.len() { .Greater } else { .Equal }
+}
+
+/// Compares two resource paths, ordering numeric `__idN__` segments by value.
+pub fn compare_resource_paths(left: str, right: str) -> Ordering {
+    if left == right { return .Equal }
+    if !left.contains("__id") && !right.contains("__id") {
+        return compare_path_segments(left, right)
+    }
+    let ls: Vec<str> = left.split("/")
+    let rs: Vec<str> = right.split("/")
+    let n: u64 = if ls.len() < rs.len() { ls.len() } else { rs.len() }
+    for i in 0..n {
+        let o: Ordering = compare_resource_ids(ls[i], rs[i])
+        if o != .Equal { return o }
+    }
+    if ls.len() < rs.len() { .Less } else if ls.len() > rs.len() { .Greater } else { .Equal }
+}
+
+/// Segment-wise comparison of two paths with no numeric ids, without splitting.
+priv fn compare_path_segments(left: str, right: str) -> Ordering {
+    let li: u64 = 0
+    let ri: u64 = 0
+    loop {
+        let le: u64 = next_slash(left, li)
+        let re: u64 = next_slash(right, ri)
+        let o: Ordering = compare_str(left[li..le], right[ri..re])
+        if o != .Equal { return o }
+        let lend: bool = le == left.len()
+        let rend: bool = re == right.len()
+        if lend && rend { return .Equal }
+        if lend { return .Less }
+        if rend { return .Greater }
+        li = le + 1
+        ri = re + 1
+    }
+}
+
+priv fn next_slash(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() {
+        if s.byte(i) == 47 { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// Total order of document paths: resource-path order, then byte order for
+/// distinct paths that compare equal (such as `__id5__` and `__id05__`).
+pub fn compare_document_paths(left: str, right: str) -> Ordering {
+    let o: Ordering = compare_resource_paths(left, right)
+    if o != .Equal { o } else { compare_str(left, right) }
+}
+
+/// Parses a numeric Datastore resource id (`__idN__`), if it is one.
+pub fn numeric_resource_id(id: str) -> Option<i64> {
+    if !id.starts_with("__id") || !id.ends_with("__") { return .None }
+    let digits: str = id[4..id.len() - 2]
+    if digits.len() == 0 { return .None }
+    let magnitude: str = if digits.starts_with("-") { digits[1..] } else { digits }
+    if magnitude.len() == 0 { return .None }
+    for i in 0..magnitude.len() {
+        let c: u8 = magnitude.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let parsed: i64 = std.num.parse_i64(digits) ?? return .None
+    .Some(parsed)
+}
+
+/// Compares two resource ids: numeric ids by value, before ordinary strings.
+pub fn compare_resource_ids(left: str, right: str) -> Ordering {
+    let ln: Option<i64> = numeric_resource_id(left)
+    let rn: Option<i64> = numeric_resource_id(right)
+    match (ln, rn) {
+        (.Some(a), .Some(b)) => {
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.None, .None) => compare_str(left, right)
+    }
+}
+
+/// Lexicographic byte comparison.
+pub fn compare_bytes(left: [u8], right: [u8]) -> Ordering {
+    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..n {
+        if left[i] < right[i] { return .Less }
+        if left[i] > right[i] { return .Greater }
+    }
+    if left.len() < right.len() { .Less } else if left.len() > right.len() { .Greater } else { .Equal }
+}
+
+/// Compares two Firestore values using the production query order.
+pub fn compare_values(left: Value, right: Value) -> Ordering {
+    let lr: u8 = Value.type_rank(left)
+    let rr: u8 = Value.type_rank(right)
+    if lr != rr { return if lr < rr { .Less } else { .Greater } }
+    match (left, right) {
+        (.Null, .Null) => .Equal
+        (.Boolean(a), .Boolean(b)) => { if a == b { .Equal } else if !a { .Less } else { .Greater } }
+        (.Integer(a), .Integer(b)) => { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        (.Double(a), .Double(b)) => compare_doubles(a, b)
+        (.Integer(a), .Double(b)) => compare_integer_double(a, b)
+        (.Double(a), .Integer(b)) => compare_integer_double(b, a).reverse()
+        (.Timestamp(a), .Timestamp(b)) => a.cmp(b)
+        (.String(a), .String(b)) => compare_indexed_str(a, b)
+        (.Bytes(a), .Bytes(b)) => compare_indexed_bytes(a.view_of(), b.view_of())
+        (.Reference(a), .Reference(b)) => compare_resource_paths(a, b)
+        (.GeoPoint { latitude: la, longitude: loa }, .GeoPoint { latitude: lb, longitude: lob }) => {
+            let o: Ordering = compare_doubles(la, lb)
+            if o != .Equal { o } else { compare_doubles(loa, lob) }
+        }
+        (.Array(a), .Array(b)) => compare_arrays(a, b)
+        (.Vector(a), .Vector(b)) => compare_vectors(a, b)
+        (.Map(a), .Map(b)) => compare_maps(a.view(), b.view())
+        _ => .Equal
+    }
+}
+
+/// Element-wise array comparison, then length.
+pub fn compare_arrays(left: Vec<Value>, right: Vec<Value>) -> Ordering {
+    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..n {
+        let o: Ordering = compare_values(left[i], right[i])
+        if o != .Equal { return o }
+    }
+    if left.len() < right.len() { .Less } else if left.len() > right.len() { .Greater } else { .Equal }
+}
+
+/// Length first, then element-wise vector comparison.
+pub fn compare_vectors(left: Vec<f64>, right: Vec<f64>) -> Ordering {
+    if left.len() < right.len() { return .Less }
+    if left.len() > right.len() { return .Greater }
+    for i in 0..left.len() {
+        let o: Ordering = compare_doubles(left[i], right[i])
+        if o != .Equal { return o }
+    }
+    .Equal
+}
+
+/// Sorted-key map comparison: key bytes, then value.
+pub fn compare_maps(left: Map<str, Value>, right: Map<str, Value>) -> Ordering {
+    let lk: Vec<str> = left.keys_view().to_vec()
+    let rk: Vec<str> = right.keys_view().to_vec()
+    lk.sort()
+    rk.sort()
+    let n: u64 = if lk.len() < rk.len() { lk.len() } else { rk.len() }
+    for i in 0..n {
+        let ko: Ordering = compare_str(lk[i], rk[i])
+        if ko != .Equal { return ko }
+        let lv: Value = left.lookup(lk[i]) ?? return .Equal
+        let rv: Value = right.lookup(rk[i]) ?? return .Equal
+        let vo: Ordering = compare_values(lv, rv)
+        if vo != .Equal { return vo }
+    }
+    if lk.len() < rk.len() { .Less } else if lk.len() > rk.len() { .Greater } else { .Equal }
+}
+
+/// Whether two doubles are equal, treating NaN as equal to NaN.
+pub fn doubles_equal(left: f64, right: f64) -> bool {
+    left == right || (left.is_nan() && right.is_nan())
+}
+
+/// Whether an integer equals a double numerically.
+pub fn integer_double_equal(integer: i64, double: f64) -> bool {
+    if !double.is_finite() || double < -9223372036854775808.0 || double >= 9223372036854775808.0 {
+        return false
+    }
+    double.fract() == 0.0 && integer == double.to_i64()
+}
+
+/// Firestore value equality: numeric int/double equality, NaN equal to NaN,
+/// exact string, bytes and reference equality, recursive arrays and maps.
+pub fn values_equal(left: Value, right: Value) -> bool {
+    match (left, right) {
+        (.Null, .Null) => true
+        (.Boolean(a), .Boolean(b)) => a == b
+        (.Integer(a), .Integer(b)) => a == b
+        (.Double(a), .Double(b)) => doubles_equal(a, b)
+        (.Integer(a), .Double(b)) => integer_double_equal(a, b)
+        (.Double(a), .Integer(b)) => integer_double_equal(b, a)
+        (.Timestamp(a), .Timestamp(b)) => a == b
+        (.String(a), .String(b)) => a == b
+        (.Bytes(a), .Bytes(b)) => a == b
+        (.Reference(a), .Reference(b)) => a == b
+        (.GeoPoint { latitude: la, longitude: loa }, .GeoPoint { latitude: lb, longitude: lob }) => doubles_equal(la, lb) && doubles_equal(loa, lob)
+        (.Array(a), .Array(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !values_equal(a[i], b[i]) { return false }
+            }
+            true
+        }
+        (.Vector(a), .Vector(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !doubles_equal(a[i], b[i]) { return false }
+            }
+            true
+        }
+        (.Map(a), .Map(b)) => {
+            let av: view Map<str, Value> = a.view()
+            let bv: view Map<str, Value> = b.view()
+            if av.len() != bv.len() { return false }
+            let same: bool = true
+            av.for_each { k, v => {
+                if same {
+                    match bv.get_view(k) {
+                        .Some(other) => { if !values_equal(v, other) { same = false } }
+                        .None => { same = false }
+                    }
+                }
+            } }
+            same
+        }
+        _ => false
+    }
+}
+
+/// Exact structural equality (derived `PartialEq` semantics): NaN differs from
+/// itself, integers never equal doubles, strings and references compare byte for byte.
+pub fn values_identical(left: Value, right: Value) -> bool {
+    match (left, right) {
+        (.Null, .Null) => true
+        (.Boolean(a), .Boolean(b)) => a == b
+        (.Integer(a), .Integer(b)) => a == b
+        (.Double(a), .Double(b)) => a == b
+        (.Timestamp(a), .Timestamp(b)) => a == b
+        (.String(a), .String(b)) => a == b
+        (.Bytes(a), .Bytes(b)) => a == b
+        (.Reference(a), .Reference(b)) => a == b
+        (.GeoPoint { latitude: la, longitude: loa }, .GeoPoint { latitude: lb, longitude: lob }) => la == lb && loa == lob
+        (.Array(a), .Array(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !values_identical(a[i], b[i]) { return false }
+            }
+            true
+        }
+        (.Vector(a), .Vector(b)) => {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if a[i] != b[i] { return false }
+            }
+            true
+        }
+        (.Map(a), .Map(b)) => maps_identical(a.view(), b.view())
+        _ => false
+    }
+}
+
+/// Exact structural equality of two field maps.
+pub fn maps_identical(left: Map<str, Value>, right: Map<str, Value>) -> bool {
+    if left.len() != right.len() { return false }
+    let same: bool = true
+    left.for_each { k, v => {
+        if same {
+            match right.get_view(k) {
+                .Some(other) => { if !values_identical(v, other) { same = false } }
+                .None => { same = false }
+            }
+        }
+    } }
+    same
+}
+
+impl std.Eq for Value {
+    fn eq(a: Self, b: Self) -> bool { compare_values(a, b) == .Equal }
+}
+
+impl std.Ord for Value {
+    fn cmp(a: Self, b: Self) -> Ordering { compare_values(a, b) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+/// Whether a value is null or NaN (the membership sentinels).
+pub fn is_membership_sentinel(v: Value) -> bool {
+    match v {
+        .Null => true
+        .Double(d) => d.is_nan()
+        _ => false
+    }
+}
+
+/// Whether two values share a range domain (same type, numbers excluding NaN).
+pub fn values_share_range_domain(left: Value, right: Value) -> bool {
+    match (left, right) {
+        (.Integer(_), .Double(r)) => !r.is_nan()
+        (.Double(l), .Integer(_)) => !l.is_nan()
+        (.Double(l), .Double(r)) => !l.is_nan() && !r.is_nan()
+        (.Integer(_), .Integer(_)) => true
+        (.Null, .Null) => true
+        (.Boolean(_), .Boolean(_)) => true
+        (.Timestamp(_), .Timestamp(_)) => true
+        (.String(_), .String(_)) => true
+        (.Bytes(_), .Bytes(_)) => true
+        (.Reference(_), .Reference(_)) => true
+        (.GeoPoint { .. }, .GeoPoint { .. }) => true
+        (.Array(_), .Array(_)) => true
+        (.Vector(_), .Vector(_)) => true
+        (.Map(_), .Map(_)) => true
+        _ => false
+    }
+}
+
+/// Appends one byte as two lowercase hex digits.
+pub fn push_hex_byte(mut out: str, b: u8) {
+    let hi: u8 = b >> 4
+    let lo: u8 = b & 0x0f
+    let h: u8 = if hi < 10 { '0' + hi } else { 'a' + (hi - 10) }
+    let l: u8 = if lo < 10 { '0' + lo } else { 'a' + (lo - 10) }
+    out.push_byte(h & 127)
+    out.push_byte(l & 127)
+}
+
+/// Appends the lowercase hex of up to `limit` bytes of `s` to `out`.
+pub fn push_hex_str(mut out: str, s: str, limit: u64) {
+    let n: u64 = if s.len() < limit { s.len() } else { limit }
+    for i in 0..n { push_hex_byte(mut out, s.byte(i)) }
+}
+
+/// Appends the lowercase hex of up to `limit` bytes of `xs` to `out`.
+pub fn push_hex_bytes(mut out: str, xs: [u8], limit: u64) {
+    let n: u64 = if xs.len() < limit { xs.len() } else { limit }
+    for i in 0..n { push_hex_byte(mut out, xs[i]) }
+}
+
+/// Canonical resource path: numeric `__idN__` segments become their integer value.
+pub fn canonical_resource_path(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        match numeric_resource_id(parts[i]) {
+            .Some(n) => {
+                out.push("__id")
+                out.push_i64(n)
+                out.push("__")
+            }
+            .None => out.push(parts[i])
+        }
+    }
+    out
+}
+
+/// Canonical key string for a double in the shared numeric domain.
+pub fn double_key(d: f64) -> str {
+    if d.is_nan() { return "nan" }
+    if d == 0.0 { return "i0" }
+    if d >= -9223372036854775808.0 && d < 9223372036854775808.0 {
+        let t: f64 = d.trunc()
+        if t == d {
+            let n: i64 = d.to_i64()
+            let s = "i"
+            s.push_i64(n)
+            return s
+        }
+    }
+    let s = "d"
+    push_hex_u64(mut s, d.to_bits())
+    s
+}
+
+/// Appends `x` as 16 lowercase hex digits.
+pub fn push_hex_u64(mut out: str, x: u64) {
+    for i in 0..8 {
+        let shift: u64 = (7 - i) * 8
+        push_hex_byte(mut out, ((x >> shift) & 255).to_u8())
+    }
+}
+
+/// Canonical key string for a value under Firestore equality (Standard edition).
+pub fn value_key(v: Value) -> str {
+    match v {
+        .Null => "n"
+        .Boolean(b) => if b { "bt" } else { "bf" }
+        .Integer(n) => {
+            let s = "i"
+            s.push_i64(n)
+            s
+        }
+        .Double(d) => double_key(d)
+        .Timestamp(t) => {
+            let s = "t"
+            s.push_i64(t.seconds)
+            s.push(":")
+            s.push_u64(t.nanos.to_u64())
+            s
+        }
+        .String(text) => {
+            let s = "s"
+            push_hex_str(mut s, text, 1500)
+            s
+        }
+        .Bytes(xs) => {
+            let s = "b"
+            push_hex_bytes(mut s, xs.view_of(), 1500)
+            s
+        }
+        .Reference(path) => {
+            let s = "r"
+            s.push(canonical_resource_path(path))
+            s
+        }
+        .GeoPoint { latitude, longitude } => {
+            let s = "g"
+            s.push(double_key(latitude))
+            s.push(":")
+            s.push(double_key(longitude))
+            s
+        }
+        .Array(items) => {
+            let s = "a["
+            for i in 0..items.len() {
+                let k: str = value_key(items[i])
+                s.push_u64(k.len())
+                s.push(":")
+                s.push(k)
+            }
+            s.push("]")
+            s
+        }
+        .Vector(items) => {
+            let s = "v["
+            for i in 0..items.len() {
+                let k: str = double_key(items[i])
+                s.push_u64(k.len())
+                s.push(":")
+                s.push(k)
+            }
+            s.push("]")
+            s
+        }
+        .Map(m) => value_key_map(m.view())
+    }
+}
+
+/// Canonical key string for a map value: keys sorted by UTF-8 bytes.
+pub fn value_key_map(m: Map<str, Value>) -> str {
+    let keys: Vec<str> = m.keys_view().to_vec()
+    keys.sort()
+    let s = "m{"
+    for i in 0..keys.len() {
+        let k: str = keys[i]
+        s.push_u64(k.len())
+        s.push(":")
+        push_hex_str(mut s, k, k.len())
+        let val: Value = m.lookup(k) ?? .Null
+        let vk: str = value_key(val)
+        s.push_u64(vk.len())
+        s.push(":")
+        s.push(vk)
+    }
+    s.push("}")
+    s
+}

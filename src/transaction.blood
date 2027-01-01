@@ -1,0 +1,166 @@
+/// Read-write and read-only transactions with read-set conflict detection.
+namespace fireblood;
+
+/// Why a transaction commit was refused.
+pub enum TransactionError {
+    Aborted { reason: str }
+    ReadOnly
+}
+
+/// A transaction pinned to one snapshot, with its read set, queries and writes.
+pub struct Transaction {
+    pub snapshot: Snapshot
+    pub read_only: bool
+    reads: Map<str, Option<Timestamp>>
+    queries: Vec<Query>
+    writes: Vec<Write>
+    rolled_back: bool
+}
+
+/// Starts a transaction pinned at the store's current revision.
+pub fn Store.begin_transaction(s: Store, read_only: bool) -> Transaction {
+    Transaction {
+        snapshot: s.snapshot()
+        read_only
+        reads: Map.new<str, Option<Timestamp>>()
+        queries: Vec.new<Query>()
+        writes: Vec.new<Write>()
+        rolled_back: false
+    }
+}
+
+/// Starts a transaction pinned at a specific revision.
+pub fn Store.begin_transaction_at(s: Store, revision: u64, read_only: bool) -> Transaction fails { SnapshotError } {
+    let snapshot: Snapshot = s.snapshot_at(revision)?
+    Transaction {
+        snapshot
+        read_only
+        reads: Map.new<str, Option<Timestamp>>()
+        queries: Vec.new<Query>()
+        writes: Vec.new<Write>()
+        rolled_back: false
+    }
+}
+
+/// Starts a read-only transaction pinned at the latest snapshot no newer than `read_time`.
+pub fn Store.begin_read_only_at(s: Store, read_time: Timestamp) -> Transaction fails { SnapshotError } {
+    let snapshot: Snapshot = s.snapshot_at_time(read_time)?
+    Transaction {
+        snapshot
+        read_only: true
+        reads: Map.new<str, Option<Timestamp>>()
+        queries: Vec.new<Query>()
+        writes: Vec.new<Write>()
+        rolled_back: false
+    }
+}
+
+/// Reads a document at the transaction's snapshot and records it for conflict detection.
+pub fn Transaction.get(mut t: Transaction, store: Store, path: str) -> Option<Document> {
+    let doc: Option<Document> = t.snapshot.get(store, path)
+    let stamp: Option<Timestamp> = match doc {
+        .Some(d) => .Some(d.update_time)
+        .None => .None
+    }
+    t.reads.insert(path.clone(), stamp)
+    doc
+}
+
+/// Runs a query at the transaction's snapshot and records it for conflict detection.
+pub fn Transaction.execute_paths(mut t: Transaction, store: Store, query: Query) -> Vec<str> fails { QueryError } {
+    let paths: Vec<str> = execute_paths(store, t.snapshot, query)?
+    if !t.read_only { t.queries.push(query.clone()) }
+    paths
+}
+
+/// Runs a query at the transaction's snapshot and returns full documents.
+pub fn Transaction.execute(mut t: Transaction, store: Store, query: Query) -> Vec<QueryDocument> fails { QueryError } {
+    let docs: Vec<QueryDocument> = execute(store, t.snapshot, query)?
+    if !t.read_only { t.queries.push(query.clone()) }
+    docs
+}
+
+/// Reads several documents at the transaction's snapshot, recording each read.
+pub fn Transaction.get_all(mut t: Transaction, store: Store, paths: Vec<str>) -> Vec<Option<Document>> {
+    let out: Vec<Option<Document>> = Vec.new<Option<Document>>()
+    for i in 0..paths.len() {
+        out.push(t.get(store, paths[i]))
+    }
+    out
+}
+
+/// Buffers a set write.
+pub fn Transaction.set(mut t: Transaction, path: str, move fields: Map<str, Value>) {
+    t.writes.push(Write.Set { key: DocumentKey { path: path.clone() }, fields, transforms: Vec.new<FieldTransform>(), precondition: .None })
+}
+
+/// Buffers a set write with transforms.
+pub fn Transaction.set_with_transforms(mut t: Transaction, path: str, move fields: Map<str, Value>, move transforms: Vec<FieldTransform>) {
+    t.writes.push(Write.Set { key: DocumentKey { path: path.clone() }, fields, transforms, precondition: .None })
+}
+
+/// Buffers a delete write.
+pub fn Transaction.delete(mut t: Transaction, path: str) {
+    t.writes.push(Write.Delete { key: DocumentKey { path: path.clone() }, precondition: .None })
+}
+
+/// Buffers a patch write with an update mask.
+pub fn Transaction.patch(mut t: Transaction, path: str, move fields: Map<str, Value>, move update_mask: Vec<Vec<str>>) {
+    t.writes.push(Write.Patch { key: DocumentKey { path: path.clone() }, fields, update_mask, transforms: Vec.new<FieldTransform>(), precondition: .None })
+}
+
+/// Buffers a precondition check without mutating the document.
+pub fn Transaction.verify(mut t: Transaction, path: str, precondition: Precondition) {
+    t.writes.push(Write.Verify { key: DocumentKey { path: path.clone() }, precondition })
+}
+
+/// Discards the transaction's buffered writes and ends it.
+pub fn Transaction.rollback(mut t: Transaction) {
+    t.rolled_back = true
+    t.writes = Vec.new<Write>()
+}
+
+/// Validates the read set and queries against the current store, then commits.
+pub fn Transaction.commit(move t: Transaction, mut store: Store) -> CommitResult fails { CommitError, TransactionError, QueryError } {
+    if t.rolled_back { fail TransactionError.Aborted { reason: "transaction rolled back" } }
+    if t.read_only && t.writes.len() > 0 { fail TransactionError.ReadOnly }
+    if store.revision != t.snapshot.revision {
+        let conflict: Option<str> = .None
+        t.reads.for_each { path, expected => {
+            if conflict is .None {
+                let actual: Option<Timestamp> = match store.get_view_at(store.revision, path) {
+                    .Some(doc) => .Some(doc.update_time)
+                    .None => .None
+                }
+                if !same_stamp(actual, expected) { conflict = .Some(path.clone()) }
+            }
+        } }
+        if conflict is .Some(p) {
+            fail TransactionError.Aborted { reason: "transaction document changed: ${p}" }
+        }
+        let current: Snapshot = store.snapshot()
+        for i in 0..t.queries.len() {
+            let before: Vec<QueryDocument> = execute(store, t.snapshot, t.queries[i])?
+            let after: Vec<QueryDocument> = execute(store, current, t.queries[i])?
+            let n: u64 = if before.len() < after.len() { before.len() } else { after.len() }
+            for j in 0..n {
+                if before[j].path != after[j].path || before[j].document.update_time != after[j].document.update_time {
+                    fail TransactionError.Aborted { reason: "transaction query results changed: ${before[j].path}" }
+                }
+            }
+            if before.len() != after.len() {
+                fail TransactionError.Aborted { reason: "transaction query results changed" }
+            }
+        }
+    }
+    let writes: Vec<Write> = t.writes
+    store.commit(writes)?
+}
+
+priv fn same_stamp(a: Option<Timestamp>, b: Option<Timestamp>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}

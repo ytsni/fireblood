@@ -1,0 +1,513 @@
+namespace fireblood;
+
+priv fn empty_doc() -> Document {
+    Document { fields: Map.new<str, Value>(), create_time: Timestamp { seconds: 0, nanos: 0 }, update_time: Timestamp { seconds: 0, nanos: 0 } }
+}
+
+priv fn doc_at(s: Store, path: str) -> Document {
+    match s.current_doc(path) {
+        .Some(d) => d
+        .None => { assert false; empty_doc() }
+    }
+}
+
+priv fn snap_doc(snap: Snapshot, s: Store, path: str) -> Document {
+    match snap.get(s, path) {
+        .Some(d) => d
+        .None => { assert false; empty_doc() }
+    }
+}
+
+priv fn int_field(d: Document, name: str) -> i64 {
+    match d.fields.lookup(name) {
+        .Some(.Integer(n)) => n
+        _ => { assert false; 0 }
+    }
+}
+
+priv fn fields1(n: i64) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("n", .Integer(n))
+    m
+}
+
+priv fn fields2(n: i64, tag: str) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.new<str, Value>()
+    m.insert("n", .Integer(n))
+    m.insert("tag", .String(tag.clone()))
+    m
+}
+
+test "create set get delete" {
+    let s: Store = Store.new("demo/(default)")
+    let r: CommitResult = s.set("orders/a", fields1(1))?
+    assert r.revision == 1 && r.changed == 1
+    assert s.exists("orders/a")
+    let d: Document = doc_at(s, "orders/a")
+    assert int_field(d, "n") == 1
+    assert d.create_time.seconds == 1 && d.update_time.seconds == 1
+    let r2: CommitResult = s.set("orders/a", fields1(2))?
+    assert r2.revision == 2
+    let d2: Document = doc_at(s, "orders/a")
+    assert int_field(d2, "n") == 2
+    assert d2.create_time.seconds == 1 && d2.update_time.seconds == 2
+    let r3: CommitResult = s.delete("orders/a")?
+    assert r3.revision == 3 && r3.changed == 1
+    assert !s.exists("orders/a")
+    let r4: CommitResult = s.delete("orders/a")?
+    assert r4.changed == 0
+}
+
+test "preconditions" {
+    let s: Store = Store.new("demo/(default)")
+    let w: Vec<Write> = [Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields1(1) }]
+    let _ = s.commit(w)?
+    let w2: Vec<Write> = [Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields1(2) }]
+    let dup: bool = try { let _ = s.commit(w2)?; false } catch { CommitError.AlreadyExists { .. } => true, CommitError.ExistencePrecondition { .. } => false, CommitError.UpdateTimePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
+    assert dup
+    let w3: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/missing" }, fields: fields1(1), transforms: Vec.new<FieldTransform>(), precondition: .Exists(true) }]
+    let missing: bool = try { let _ = s.commit(w3)?; false } catch { CommitError.ExistencePrecondition { .. } => true, CommitError.AlreadyExists { .. } => false, CommitError.UpdateTimePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
+    assert missing
+    let d: Document = doc_at(s, "orders/a")
+    let w4: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields1(5), transforms: Vec.new<FieldTransform>(), precondition: .UpdateTime(d.update_time) }]
+    let _ = s.commit(w4)?
+    let w5: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields1(6), transforms: Vec.new<FieldTransform>(), precondition: .UpdateTime(d.update_time) }]
+    let stale: bool = try { let _ = s.commit(w5)?; false } catch { CommitError.UpdateTimePrecondition { .. } => true, CommitError.AlreadyExists { .. } => false, CommitError.ExistencePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
+    assert stale
+    // A failed batch applies nothing.
+    let w6: Vec<Write> = [
+        Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields1(1), transforms: Vec.new<FieldTransform>(), precondition: .None },
+        Write.Set { key: DocumentKey { path: "orders/c" }, fields: fields1(1), transforms: Vec.new<FieldTransform>(), precondition: .Exists(true) },
+    ]
+    let failed: bool = try { let _ = s.commit(w6)?; false } catch { CommitError.ExistencePrecondition { .. } => true, CommitError.AlreadyExists { .. } => false, CommitError.UpdateTimePrecondition { .. } => false, CommitError.InvalidNumericTransformOperand { .. } => false, CommitError.InvalidPath { .. } => false, CommitError.RevisionExhausted => false, CommitError.PersistenceUnavailable { .. } => false }
+    assert failed
+    assert !s.exists("orders/b")
+}
+
+test "mvcc snapshots read their revision" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let snap1: Snapshot = s.snapshot()
+    let _ = s.set("orders/a", fields1(2))?
+    let snap2: Snapshot = s.snapshot()
+    let _ = s.delete("orders/a")?
+    let snap3: Snapshot = s.snapshot()
+    assert snap1.revision == 1 && snap2.revision == 2 && snap3.revision == 3
+    assert int_field(snap_doc(snap1, s, "orders/a"), "n") == 1
+    assert int_field(snap_doc(snap2, s, "orders/a"), "n") == 2
+    assert snap3.get(s, "orders/a") is .None
+    // A document created after a snapshot is invisible to it.
+    let _ = s.set("orders/b", fields1(9))?
+    let snap4: Snapshot = s.snapshot()
+    assert snap1.get(s, "orders/b") is .None
+    assert snap3.get(s, "orders/b") is .None
+    assert int_field(snap_doc(snap4, s, "orders/b"), "n") == 9
+}
+
+test "collections and collection groups stay sorted" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/0002", fields1(1))?
+    let _ = s.set("orders/0001", fields1(1))?
+    let _ = s.set("orders/0001/items/i2", fields1(1))?
+    let _ = s.set("orders/0001/items/i1", fields1(1))?
+    let _ = s.set("customers/c1", fields1(1))?
+    let paths: Vec<str> = s.collection_paths("orders")
+    assert paths.len() == 2 && paths[0] == "orders/0001" && paths[1] == "orders/0002"
+    let items: Vec<str> = s.collection_group_paths("items")
+    assert items.len() == 2 && items[0] == "orders/0001/items/i1" && items[1] == "orders/0001/items/i2"
+    let _ = s.delete("orders/0001")?
+    assert s.collection_paths("orders").len() == 1
+    assert s.collection_group_paths("items").len() == 2
+    let _ = s.delete("orders/0001/items/i1")?
+    assert s.collection_group_paths("items").len() == 1
+}
+
+test "field index orders values and paths" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/b", fields2(2, "x"))?
+    let _ = s.set("orders/a", fields2(1, "x"))?
+    let _ = s.set("orders/c", fields2(2, "y"))?
+    let _ = s.set("orders/d", fields2(3, "x"))?
+    let ix: view FieldIndex = s.index_view("orders", "n") ?? return
+    assert ix.len() == 3
+    let eq1: Vec<str> = ix.lookup_equal(.Integer(1))
+    assert eq1.len() == 1 && eq1[0] == "orders/a"
+    let eq2: Vec<str> = ix.lookup_equal(.Integer(2))
+    assert eq2.len() == 2 && eq2[0] == "orders/b" && eq2[1] == "orders/c"
+    let all: Vec<str> = ix.walk(.None, .None, false, 0)
+    assert all.len() == 4
+    assert all[0] == "orders/a" && all[1] == "orders/b" && all[2] == "orders/c" && all[3] == "orders/d"
+    let desc: Vec<str> = ix.walk(.None, .None, true, 0)
+    assert desc[0] == "orders/d" && desc[3] == "orders/a"
+    let lim: Vec<str> = ix.walk(.None, .None, false, 2)
+    assert lim.len() == 2 && lim[0] == "orders/a" && lim[1] == "orders/b"
+    let range: Vec<str> = ix.walk(.Some(ValueBound { value: .Integer(2), inclusive: true }), .Some(ValueBound { value: .Integer(3), inclusive: false }), false, 0)
+    assert range.len() == 2 && range[0] == "orders/b" && range[1] == "orders/c"
+    let range_desc: Vec<str> = ix.walk(.Some(ValueBound { value: .Integer(2), inclusive: false }), .None, true, 0)
+    assert range_desc.len() == 1 && range_desc[0] == "orders/d"
+    // Updating a document moves it in the index.
+    let _ = s.set("orders/a", fields2(4, "x"))?
+    let ix2: view FieldIndex = s.index_view("orders", "n") ?? return
+    assert ix2.lookup_equal(.Integer(1)).len() == 0
+    let all2: Vec<str> = ix2.walk(.None, .None, false, 0)
+    assert all2[0] == "orders/b" && all2[3] == "orders/a"
+    // Deleting removes it.
+    let _ = s.delete("orders/b")?
+    let ix3: view FieldIndex = s.index_view("orders", "n") ?? return
+    assert ix3.lookup_equal(.Integer(2)).len() == 1
+    assert ix3.walk(.None, .None, false, 0).len() == 3
+}
+
+test "field index handles many distinct values and block splits" {
+    let s: Store = Store.new("demo/(default)")
+    for i in 0..600u64 {
+        let path = "orders/"
+        path.push_u64(i)
+        let _ = s.set(path, fields1((i * 37 % 600).to_i64()))?
+    }
+    let ix: view FieldIndex = s.index_view("orders", "n") ?? return
+    assert ix.len() == 600
+    let all: Vec<str> = ix.walk(.None, .None, false, 0)
+    assert all.len() == 600
+    // Values come out in ascending order.
+    let prev: i64 = -1
+    for p in 0..all.len() {
+        let d: Document = doc_at(s, all[p])
+        let n: i64 = int_field(d, "n")
+        assert n >= prev
+        prev = n
+    }
+    let desc: Vec<str> = ix.walk(.None, .None, true, 0)
+    assert desc.len() == 600
+    let first: Document = doc_at(s, desc[0])
+    assert int_field(first, "n") == 599
+    // Remove half and check the index shrinks.
+    for i in 0..300u64 {
+        let path = "orders/"
+        path.push_u64(i)
+        let _ = s.delete(path)?
+    }
+    let ix2: view FieldIndex = s.index_view("orders", "n") ?? return
+    assert ix2.len() == 300
+    assert ix2.walk(.None, .None, false, 0).len() == 300
+}
+
+test "snapshot reads a document created before the snapshot" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let snap1: Snapshot = s.snapshot()
+    let _ = s.set("orders/b", fields1(2))?
+    let snap2: Snapshot = s.snapshot()
+    let _ = s.set("orders/a", fields1(3))?
+    let .Some(a1) = snap1.get(s, "orders/a") else { assert false }
+    assert a1.fields.get("n")? == .Integer(1)
+    assert snap1.get(s, "orders/b") is .None
+    let .Some(a2) = snap2.get(s, "orders/a") else { assert false }
+    assert a2.fields.get("n")? == .Integer(1)
+    let .Some(b2) = snap2.get(s, "orders/b") else { assert false }
+    assert b2.fields.get("n")? == .Integer(2)
+    let snap0: Snapshot = Snapshot { revision: 0 }
+    assert snap0.get(s, "orders/a") is .None
+    assert snap0.get(s, "orders/b") is .None
+    let .Some(a3) = s.current_doc("orders/a") else { assert false }
+    assert a3.fields.get("n")? == .Integer(3)
+}
+
+test "snapshot reads survive unrelated writes and updates" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let snap1: Snapshot = s.snapshot()
+    let _ = s.set("orders/b", fields1(2))?
+    let _ = s.set("orders/a", fields1(3))?
+    let snap3: Snapshot = s.snapshot()
+    let _ = s.set("orders/b", fields1(4))?
+    let _ = s.set("orders/b", fields1(5))?
+    let .Some(a1) = snap1.get(s, "orders/a") else { assert false }
+    assert a1.fields.get("n")? == .Integer(1)
+    assert snap1.get(s, "orders/b") is .None
+    let .Some(a3) = snap3.get(s, "orders/a") else { assert false }
+    assert a3.fields.get("n")? == .Integer(3)
+    let .Some(b3) = snap3.get(s, "orders/b") else { assert false }
+    assert b3.fields.get("n")? == .Integer(2)
+    let .Some(b5) = s.current_doc("orders/b") else { assert false }
+    assert b5.fields.get("n")? == .Integer(5)
+}
+
+test "snapshot sees deletes and recreations" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let snap1: Snapshot = s.snapshot()
+    let _ = s.delete("orders/a")?
+    let snap2: Snapshot = s.snapshot()
+    let _ = s.set("orders/a", fields1(2))?
+    let snap3: Snapshot = s.snapshot()
+    let _ = s.set("orders/a", fields1(3))?
+    let .Some(a1) = snap1.get(s, "orders/a") else { assert false }
+    assert a1.fields.get("n")? == .Integer(1)
+    assert snap2.get(s, "orders/a") is .None
+    let .Some(a3) = snap3.get(s, "orders/a") else { assert false }
+    assert a3.fields.get("n")? == .Integer(2)
+    let .Some(a4) = s.current_doc("orders/a") else { assert false }
+    assert a4.fields.get("n")? == .Integer(3)
+}
+
+test "batch preconditions see earlier writes" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let dup: Vec<Write> = [
+        Write.Create { key: DocumentKey { path: "orders/new" }, fields: fields1(1) },
+        Write.Create { key: DocumentKey { path: "orders/new" }, fields: fields1(2) },
+    ]
+    let dup_failed: bool = try { let _ = s.commit(dup)?; false } catch {
+        CommitError.AlreadyExists { .. } => true,
+        CommitError.ExistencePrecondition { .. } => false,
+        CommitError.UpdateTimePrecondition { .. } => false,
+        CommitError.InvalidNumericTransformOperand { .. } => false,
+        CommitError.InvalidPath { .. } => false,
+        CommitError.RevisionExhausted => false,
+        CommitError.PersistenceUnavailable { .. } => false,
+    }
+    assert dup_failed
+    assert !s.exists("orders/new")
+    let recreate: Vec<Write> = [
+        Write.Delete { key: DocumentKey { path: "orders/a" }, precondition: .None },
+        Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields1(9) },
+    ]
+    let r: CommitResult = s.commit(recreate)?
+    assert r.changed == 2
+    let .Some(a) = s.current_doc("orders/a") else { assert false }
+    assert a.fields.get("n")? == .Integer(9)
+    let bad: Vec<Write> = [
+        Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields1(1), transforms: Vec.new<FieldTransform>(), precondition: .None },
+        Write.Delete { key: DocumentKey { path: "orders/missing" }, precondition: .Exists(true) },
+    ]
+    let bad_failed: bool = try { let _ = s.commit(bad)?; false } catch {
+        CommitError.ExistencePrecondition { .. } => true,
+        CommitError.AlreadyExists { .. } => false,
+        CommitError.UpdateTimePrecondition { .. } => false,
+        CommitError.InvalidNumericTransformOperand { .. } => false,
+        CommitError.InvalidPath { .. } => false,
+        CommitError.RevisionExhausted => false,
+        CommitError.PersistenceUnavailable { .. } => false,
+    }
+    assert bad_failed
+    assert !s.exists("orders/b")
+}
+
+test "no-op set keeps update time and reports no change" {
+    let s: Store = Store.new("demo/(default)")
+    let r: CommitResult = s.set("orders/a", fields1(1))?
+    assert r.changed == 1
+    let r2: CommitResult = s.set("orders/a", fields1(1))?
+    assert r2.revision == 2 && r2.changed == 0
+    let d: Document = doc_at(s, "orders/a")
+    assert d.update_time.seconds == 1
+    let r3: CommitResult = s.set("orders/a", fields1(2))?
+    assert r3.changed == 1
+    assert doc_at(s, "orders/a").update_time.seconds == 3
+    // A transform always writes, even when the result is unchanged.
+    let f: Map<str, Value> = fields1(2)
+    let writes: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: f, transforms: [transform("n", .Increment(.Integer(0)))], precondition: .None }]
+    let r4: CommitResult = s.commit(writes)?
+    assert r4.changed == 1
+    assert doc_at(s, "orders/a").update_time.seconds == 4
+}
+
+test "invalid document paths are rejected" {
+    let s: Store = Store.new("demo/(default)")
+    let bad: bool = try { let _ = s.set("orders", fields1(1))?; false } catch { CommitError.InvalidPath { .. } => true, _ => ? }
+    assert bad
+    let bad2: bool = try { let _ = s.set("orders/", fields1(1))?; false } catch { CommitError.InvalidPath { .. } => true, _ => ? }
+    assert bad2
+    let bad3: bool = try { let _ = s.set("orders/__reserved__", fields1(1))?; false } catch { CommitError.InvalidPath { .. } => true, _ => ? }
+    assert bad3
+    let bad4: bool = try { let _ = s.set("orders/a/items", fields1(1))?; false } catch { CommitError.InvalidPath { .. } => true, _ => ? }
+    assert bad4
+    let _ = s.set("orders/__id5__", fields1(1))?
+    assert s.exists("orders/__id5__")
+}
+
+test "batch validation keeps update time after a no-op set" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let t1: Timestamp = Timestamp { seconds: 1, nanos: 0 }
+    let writes: Vec<Write> = [
+        Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields1(1), transforms: Vec.new<FieldTransform>(), precondition: .None },
+        Write.Delete { key: DocumentKey { path: "orders/a" }, precondition: .UpdateTime(t1) },
+    ]
+    let r: CommitResult = s.commit(writes)?
+    assert r.changed == 1
+    assert !s.exists("orders/a")
+    // A guard on the commit time fails because the no-op set kept the old time.
+    let _ = s.set("orders/b", fields1(1))?
+    let writes2: Vec<Write> = [
+        Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields1(1), transforms: Vec.new<FieldTransform>(), precondition: .None },
+        Write.Delete { key: DocumentKey { path: "orders/b" }, precondition: .UpdateTime(Timestamp { seconds: 4, nanos: 0 }) },
+    ]
+    let bad: bool = try { let _ = s.commit(writes2)?; false } catch { CommitError.UpdateTimePrecondition { .. } => true, _ => ? }
+    assert bad
+    assert s.exists("orders/b")
+}
+
+test "gc keeps the state at the horizon and forgets deleted documents" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let _ = s.set("orders/a", fields1(2))?
+    let _ = s.set("orders/a", fields1(3))?
+    let _ = s.set("orders/b", fields1(1))?
+    let _ = s.delete("orders/b")?
+    // a: history [(1, 1), (2, 2)], current 3 at rev 3. b: history [(4, 1), (5, None)].
+    assert s.history_len("orders/a") == 2
+    assert s.history_len("orders/b") == 2
+    // Horizon 2 keeps the state at revision 2 (n=2) and drops the rev-1 version.
+    let removed: u64 = s.gc(2)
+    assert removed == 1
+    assert s.history_len("orders/a") == 1
+    let at2: Document = snap_doc(Snapshot { revision: 2 }, s, "orders/a")
+    assert int_field(at2, "n") == 2
+    let at3: Document = snap_doc(Snapshot { revision: 3 }, s, "orders/a")
+    assert int_field(at3, "n") == 3
+    // Horizon 5 drops the rest of a's history and forgets deleted b.
+    let removed2: u64 = s.gc(5)
+    assert removed2 == 3
+    assert s.history_len("orders/a") == 0
+    assert s.history_len("orders/b") == 0
+    assert !s.exists("orders/b")
+    assert s.exists("orders/a")
+    let at5: Document = snap_doc(Snapshot { revision: 5 }, s, "orders/a")
+    assert int_field(at5, "n") == 3
+}
+
+test "changes since returns later revisions" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let _ = s.set("orders/b", fields1(2))?
+    let _ = s.delete("orders/a")?
+    let all: Vec<Change> = s.changes_since(0)
+    assert all.len() == 3
+    let later: Vec<Change> = s.changes_since(1)
+    assert later.len() == 2 && later[0].path == "orders/b" && later[1].deleted
+    assert s.changes_since(3).len() == 0
+}
+
+test "snapshots at revision and read time" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let _ = s.set("orders/a", fields1(2))?
+    let _ = s.set("orders/a", fields1(3))?
+    let snap1: Snapshot = s.snapshot_at(1)?
+    assert snap1.revision == 1
+    let d1: Document = snap_doc(snap1, s, "orders/a")
+    assert int_field(d1, "n") == 1
+    let future: bool = try { let _ = s.snapshot_at(9)?; false } catch { SnapshotError.FutureRevision { .. } => true, _ => ? }
+    assert future
+    // Commit time of revision r is Timestamp { seconds: r, nanos: 0 }.
+    let t2: Snapshot = s.snapshot_at_time(Timestamp { seconds: 2, nanos: 0 })?
+    assert t2.revision == 2
+    let d2: Document = snap_doc(t2, s, "orders/a")
+    assert int_field(d2, "n") == 2
+    let t2b: Snapshot = s.snapshot_at_time(Timestamp { seconds: 2, nanos: 500 })?
+    assert t2b.revision == 2
+    let t0: Snapshot = s.snapshot_at_time(Timestamp { seconds: 0, nanos: 0 })?
+    assert t0.revision == 0
+    assert s.get_at(0, "orders/a") is .None
+    let t9: Snapshot = s.snapshot_at_time(Timestamp { seconds: 99, nanos: 0 })?
+    assert t9.revision == 3
+    let expired: bool = try { let _ = s.snapshot_at_time(Timestamp { seconds: -1, nanos: 0 })?; false } catch { SnapshotError.ReadTimeExpired { .. } => true, _ => ? }
+    assert expired
+}
+
+test "changes since reports a reset after trimming" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let _ = s.set("orders/b", fields1(2))?
+    let all: ChangesSince = s.changes_since_checked(0)
+    assert !all.reset_required && all.changes.len() == 2
+    let later: ChangesSince = s.changes_since_checked(1)
+    assert !later.reset_required && later.changes.len() == 1 && later.changes[0].path == "orders/b"
+    // Force a trim by lowering the bound.
+    s.max_change_log = 2
+    let _ = s.set("orders/c", fields1(3))?
+    let _ = s.set("orders/d", fields1(4))?
+    let _ = s.set("orders/e", fields1(5))?
+    let trimmed: ChangesSince = s.changes_since_checked(0)
+    assert trimmed.reset_required
+    assert trimmed.oldest_available > 0
+    let resumed: ChangesSince = s.changes_since_checked(trimmed.oldest_available)
+    assert !resumed.reset_required
+    assert resumed.changes.len() > 0
+}
+
+test "direct collection ids and children" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let _ = s.set("orders/b", fields1(2))?
+    let _ = s.set("orders/a/items/i1", fields1(3))?
+    let _ = s.set("customers/c1", fields1(4))?
+    let _ = s.set("orders/a/items/i1/tags/t1", fields1(5))?
+    let roots: Vec<str> = s.direct_collection_ids(.None)
+    assert roots.len() == 2 && roots[0] == "customers" && roots[1] == "orders"
+    let under_a: Vec<str> = s.direct_collection_ids(.Some("orders/a"))
+    assert under_a.len() == 1 && under_a[0] == "items"
+    let under_i1: Vec<str> = s.direct_collection_ids(.Some("orders/a/items/i1"))
+    assert under_i1.len() == 1 && under_i1[0] == "tags"
+    let root_children: Vec<ChildEntry> = s.direct_children(.None, .None)
+    assert root_children.len() == 3
+    assert root_children[0].path == "customers/c1" && root_children[0].present
+    assert root_children[1].path == "orders/a" && root_children[1].present
+    assert root_children[2].path == "orders/b" && root_children[2].present
+    let items: Vec<ChildEntry> = s.direct_children(.Some("orders/a"), .Some("items"))
+    assert items.len() == 1 && items[0].path == "orders/a/items/i1" && items[0].present
+    // A placeholder exists only because of its subcollection.
+    let s2: Store = Store.new("demo/(default)")
+    let _ = s2.set("orders/a/items/i1", fields1(1))?
+    let placeholders: Vec<ChildEntry> = s2.direct_children(.None, .None)
+    assert placeholders.len() == 1 && placeholders[0].path == "orders/a" && !placeholders[0].present
+    assert s2.count_collection_group("items", .None) == 1
+    assert s2.count_collection_group("items", .Some("orders/a")) == 1
+    assert s2.count_collection_group("items", .Some("orders/b")) == 0
+    assert s2.has_documents()
+    let s3: Store = Store.new("demo/(default)")
+    assert !s3.has_documents()
+}
+
+test "memory usage and write preview" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let _ = s.set("orders/a", fields1(2))?
+    let usage: StoreMemoryUsage = s.memory_usage()
+    assert usage.documents > 0 && usage.history > 0 && usage.total == usage.documents + usage.history + usage.indexes + usage.change_log
+    let writes: Vec<Write> = [
+        Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields1(9), transforms: Vec.new<FieldTransform>(), precondition: .None },
+        Write.Set { key: DocumentKey { path: "orders/b" }, fields: fields1(4), transforms: Vec.new<FieldTransform>(), precondition: .None },
+    ]
+    let preview: WritePreview = s.preview_writes(writes, Timestamp { seconds: 10, nanos: 0 })?
+    let .Some(a) = preview.get("orders/a") else { assert false }
+    assert int_field(a, "n") == 9
+    let .Some(b) = preview.get("orders/b") else { assert false }
+    assert int_field(b, "n") == 4
+    // The store itself is unchanged.
+    let .Some(real) = s.current_doc("orders/a") else { assert false }
+    assert int_field(real, "n") == 2
+    assert !s.exists("orders/b")
+    // A failing write set is rejected by the preview.
+    let bad: Vec<Write> = [Write.Create { key: DocumentKey { path: "orders/a" }, fields: fields1(1) }]
+    let rejected: bool = try { let _ = s.preview_writes(bad, Timestamp { seconds: 10, nanos: 0 })?; false } catch { CommitError.AlreadyExists { .. } => true, _ => ? }
+    assert rejected
+}
+
+test "precondition errors carry expected and actual state" {
+    let s: Store = Store.new("demo/(default)")
+    let _ = s.set("orders/a", fields1(1))?
+    let w: Vec<Write> = [Write.Set { key: DocumentKey { path: "orders/a" }, fields: fields1(2), transforms: Vec.new<FieldTransform>(), precondition: .Exists(false) }]
+    let exists_err: bool = try { let _ = s.commit(w)?; false } catch { CommitError.ExistencePrecondition { path, expected } => path == "orders/a" && expected == false, _ => ? }
+    assert exists_err
+    let w2: Vec<Write> = [Write.Delete { key: DocumentKey { path: "orders/missing" }, precondition: .UpdateTime(Timestamp { seconds: 1, nanos: 0 }) }]
+    let time_err: bool = try { let _ = s.commit(w2)?; false } catch { CommitError.UpdateTimePrecondition { path, expected, actual } => path == "orders/missing" && expected.seconds == 1 && actual is .None, _ => ? }
+    assert time_err
+    // Revision exhaustion is reported instead of wrapping.
+    let s2: Store = Store.new("demo/(default)")
+    s2.revision = 18446744073709551615
+    let exhausted: bool = try { let _ = s2.set("orders/a", fields1(1))?; false } catch { CommitError.RevisionExhausted => true, _ => ? }
+    assert exhausted
+}

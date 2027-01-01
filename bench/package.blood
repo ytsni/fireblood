@@ -1,0 +1,8 @@
+/// `fireblood-bench`: the benchmark CLI for the `fireblood` library.
+Package {
+    name: "fireblood-bench"
+    src: "."
+    entry: "fireblood.main"
+    deps: [Dep { name: "fireblood" }]
+    caps: [.Fs, .Env, .Stdio]
+}

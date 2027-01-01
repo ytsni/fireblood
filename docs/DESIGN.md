@@ -1,0 +1,116 @@
+# Design
+
+Fireblood is a Firestore-compatible document store core written in Blood. It
+is a library (`package fireblood`) plus a benchmark CLI (`fireblood-bench`).
+
+## Value model
+
+`Value` is a 32-byte enum covering the Firestore value types: `Null`,
+`Boolean`, `Integer` (i64), `Double` (f64), `Timestamp` (seconds + nanos),
+`String`, `Bytes`, `Reference`, `GeoPoint`, `Array`, `Vector` (f64 list) and
+`Map` (boxed `Map<str, Value>`).
+
+- `compare_values` implements Firestore's type order and numeric-domain
+  comparison: `Integer` and `Double` compare numerically across the two types,
+  with NaN ordered before all numbers.
+- `compare_resource_paths` compares document paths segment by segment, with
+  `__idN__` segments compared numerically; `compare_document_paths` adds a
+  string tiebreak so path lists, index buckets, sorts and cursors have a total
+  order.
+- `values_equal` and `values_identical` implement Firestore equality (numeric
+  cross-type equality, NaN equal to NaN for `values_equal`).
+- `value_key` produces the canonical digest key used by the benchmark workload.
+
+## Store and MVCC
+
+`Store` holds a database name, a monotonically increasing `revision`, and:
+
+- `docs: Map<str, DocEntry>` — each document's current state, its superseded
+  versions (`Version { revision, state }` in increasing revision order) and the
+  revision at which the current state became current.
+- `collections` and `collection_groups` — sorted path lists per collection and
+  per collection id.
+- `indexes` — per collection, per top-level field, a `FieldIndex`: sorted
+  blocks of 256 `IndexEntry { value, paths }` with equality lookup and a
+  bounded ordered walk. Map values are not indexed as whole values; a
+  `has_maps` flag disables the ordered walk and falls back to a scan.
+- `change_log` — a bounded list of `Change { revision, path, deleted }` with a
+  `change_floor` watermark; `changes_since_checked` reports a reset when the
+  requested revision has been trimmed.
+
+A `Snapshot` is a revision number. Reads at a snapshot reconstruct the document
+state from the current state and the version history. `snapshot_at` and
+`snapshot_at_time` validate the requested revision or read time; commit time
+of revision `r` is `Timestamp { seconds: r, nanos: 0 }`.
+
+Writes are `Create`, `Set`, `Patch`, `Delete` and `Verify`, each with an
+optional `Precondition` (`None`, `Exists(bool)`, `UpdateTime(Timestamp)`).
+`Store.validate_writes` checks a whole write set in order against the state
+left by earlier writes without mutating the store; `Store.commit` validates
+and then applies. `apply_set` diffs fields so only index entries whose value
+changed are touched, and a no-op set leaves the stored update time, history
+and change log untouched. `Store.preview_writes` returns a `WritePreview` that
+reads the post-write state from a copy of the store.
+
+`Store.gc(horizon)` drops history older than the horizon; `history_len` reports
+the number of versions for a path; `memory_usage` reports approximate bytes
+held by documents, history, indexes and the change log.
+
+## Query engine
+
+`Query` supports collection, collection-group and all-descendants scopes,
+`under_ancestor`, filters (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`,
+`not-in`, `array-contains`, `array-contains-any`, plus `__name__` filters),
+AND/OR composition, ordering, cursors (`start_at`, `start_after`, `end_at`,
+`end_before`), offset, limit (first or last), projection and `count`.
+
+Execution chooses between:
+
+- equality index buckets for equality and `in` filters,
+- a lazy ordered index walk for range filters and ordering,
+- named candidates for `__name__` filters,
+- a collection scan fallback when no index applies (including map values and
+  `__id`-containing paths).
+
+`find_nearest` performs vector nearest-neighbor search with `Euclidean`,
+`Cosine` or `DotProduct` distance, a distance threshold, offset/limit and
+projection with a distance result field. `aggregate` computes `Count`, `Sum`
+and `Average` over a query. `partition` produces deterministic split points
+for supported collection-group queries. `plan` reports the chosen
+`QueryStrategy`, `IndexScope` and candidate counts. `IncrementalQuery` keeps a
+window of a query's results and tests whether a changed document enters,
+leaves or moves within the window.
+
+## Transactions
+
+`Transaction` pins a snapshot, records document reads (path and update time)
+and, for read-write transactions, queries. Writes are buffered and applied on
+`commit`, which aborts if any read document's update time changed or any
+recorded query's result changed since the snapshot. Read-only transactions
+reject writes and skip query conflict recording. `begin_transaction_at` and
+`begin_read_only_at` pin a transaction at a revision or read time.
+
+## Disk persistence
+
+`DiskStore` wraps a `Store` with a directory containing:
+
+- `snapshot.json` — the current documents, revision and change floor, written
+  atomically.
+- `wal.log` — one JSON line per commit (`revision` + encoded writes), appended
+  and synced before the in-memory commit is applied.
+
+`DiskStore.commit` validates the write set, appends the WAL record, then
+commits in memory. `DiskStore.open` loads the snapshot, replays the WAL in
+revision order and rewrites the log to the valid prefix when it finds a
+truncated or corrupt tail. `DiskStore.compact` writes a fresh snapshot and
+truncates the WAL. Values are encoded as tagged JSON objects so every value
+kind (including NaN/Infinity doubles, bytes, timestamps, vectors and maps)
+round-trips exactly.
+
+## Testing
+
+`tests/` covers value ordering and digests, store/MVCC/index/GC, query
+semantics (including vector, aggregation, partition, plan and incremental
+queries), transforms, transactions, disk persistence and codecs, and
+randomized differential tests that compare the indexed engine against a
+brute-force scan/sort/slice implementation and MVCC history against a model.

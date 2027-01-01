@@ -1,0 +1,53 @@
+/// Nested document field access, shared by queries, transforms and patches.
+namespace fireblood;
+
+/// Reads the value at `segments` inside `fields`.
+pub fn nested_value(fields: Map<str, Value>, segments: Vec<str>) -> Option<Value> {
+    if segments.len() == 0 { return .None }
+    let first: str = segments[0]
+    let .Some(current) = fields.lookup(first) else { return .None }
+    let value: Value = current
+    for i in 1..segments.len() {
+        let next: Option<Value> = match value {
+            .Map(m) => m.view().lookup(segments[i])
+            _ => .None
+        }
+        let .Some(v) = next else { return .None }
+        value = v
+    }
+    .Some(value)
+}
+
+/// Writes `value` at `segments[at..]`, creating or replacing intermediate maps
+/// with maps when they are missing or not maps.
+pub fn set_nested_value(mut fields: Map<str, Value>, segments: Vec<str>, at: u64, move value: Value) {
+    if at >= segments.len() { return }
+    let key: str = segments[at]
+    if at + 1 == segments.len() {
+        fields.insert(key.clone(), value)
+        return
+    }
+    let child: Map<str, Value> = match fields.get_view(key) {
+        .Some(.Map(m)) => m.view().to_owned()
+        _ => Map.new<str, Value>()
+    }
+    set_nested_value(mut child, segments, at + 1, value)
+    fields.insert(key.clone(), .Map(Box.new(child)))
+}
+
+/// Removes the leaf at `segments[at..]`; missing paths and non-map parents are
+/// left unchanged.
+pub fn delete_nested_value(mut fields: Map<str, Value>, segments: Vec<str>, at: u64) {
+    if at >= segments.len() { return }
+    let key: str = segments[at]
+    if at + 1 == segments.len() {
+        let _ = fields.remove(key)
+        return
+    }
+    let child: Map<str, Value> = match fields.get_view(key) {
+        .Some(.Map(m)) => m.view().to_owned()
+        _ => return
+    }
+    delete_nested_value(mut child, segments, at + 1)
+    fields.insert(key.clone(), .Map(Box.new(child)))
+}

@@ -1,0 +1,2053 @@
+/// Firestore query evaluation: filters, ordering, cursors, limits and projection.
+namespace fireblood;
+
+/// A document field or the special document-name field.
+pub enum FieldPath {
+    DocumentId
+    Field(Vec<str>)
+}
+
+/// The documents a query ranges over.
+pub enum QueryScope {
+    Collection(str)
+    CollectionGroup(str)
+    AllDescendants
+}
+
+/// Firestore field-filter operator.
+@derive(Copy, Eq)
+pub enum FieldOperator {
+    Equal
+    LessThan
+    LessThanOrEqual
+    GreaterThan
+    GreaterThanOrEqual
+    NotEqual
+    In
+    NotIn
+    ArrayContains
+    ArrayContainsAny
+}
+
+/// One field predicate.
+pub struct FieldFilter {
+    pub path: FieldPath
+    pub operator: FieldOperator
+    pub value: Value
+}
+
+/// A field or composite query predicate.
+pub enum Filter {
+    Field(FieldFilter)
+    And(Vec<Filter>)
+    Or(Vec<Filter>)
+}
+
+/// Sort direction.
+@derive(Copy, Eq)
+pub enum Direction {
+    Ascending
+    Descending
+}
+
+/// One explicit or normalized sort key.
+pub struct Order {
+    pub path: FieldPath
+    pub direction: Direction
+}
+
+/// A start or end position.
+pub struct Cursor {
+    pub values: Vec<Value>
+    pub inclusive: bool
+}
+
+/// Which side of the ordered result a limit retains.
+@derive(Copy)
+pub enum Limit {
+    First(u64)
+    Last(u64)
+}
+
+/// Why a query was refused.
+pub enum QueryError {
+    InvalidScope { path: str }
+    InvalidFieldPath
+    DocumentKeyOrderNotLast
+    DocumentKeyEqualityWithOtherInequality
+    KindRequiredForOrder
+    KindRequiredForFilter { path: str }
+    KeyFilterValueNotKey
+    DescendingKeyScan
+    CursorTooLong
+    InvalidPartitionCount
+    UnsupportedPartitionQuery
+    InvalidVectorField
+    InvalidQueryVectorDimension
+    InvalidVectorLimit
+    UnsupportedVectorShape
+}
+
+/// An executable structured query.
+pub struct Query {
+    pub scope: QueryScope
+    pub filter: Option<Filter>
+    pub orders: Vec<Order>
+    pub start: Option<Cursor>
+    pub end: Option<Cursor>
+    pub offset: u64
+    pub limit: Option<Limit>
+    pub projection: Option<Vec<FieldPath>>
+    pub ancestor: Option<str>
+    pub nearest: Option<Nearest>
+}
+
+/// One query result.
+pub struct QueryDocument {
+    pub path: str
+    pub document: Document
+    pub projected: Option<Map<str, Value>>
+}
+
+/// One candidate's precomputed order key part.
+pub enum OrderKeyPart {
+    Name
+    Value(Value)
+}
+
+/// A candidate document path with its precomputed order keys.
+pub struct Candidate {
+    pub path: str
+    pub keys: Vec<OrderKeyPart>
+}
+
+/// Creates a field path from segments.
+pub fn field_path(move segments: Vec<str>) -> FieldPath {
+    .Field(segments)
+}
+
+/// Creates a single-segment field path.
+pub fn field(name: str) -> FieldPath {
+    .Field([name.clone()])
+}
+
+/// Parses the protobuf field-path syntax, including backtick-quoted segments.
+pub fn parse_field_path(path: str) -> FieldPath fails { QueryError } {
+    if path == "__name__" { return .DocumentId }
+    let segments: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    let n: u64 = path.len()
+    while i < n {
+        let segment: str = ""
+        if path.byte(i) == 96 {
+            i += 1
+            let closed: bool = false
+            while i < n {
+                let c: u8 = path.byte(i)
+                if c == 96 {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if c == 92 {
+                    i += 1
+                    if i >= n { fail QueryError.InvalidFieldPath }
+                    let len: u64 = utf8_len(path.byte(i))
+                    if i + len > n { fail QueryError.InvalidFieldPath }
+                    std.text.push(mut segment, path[i..i + len])
+                    i += len
+                } else {
+                    let start: u64 = i
+                    while i < n && path.byte(i) != 96 && path.byte(i) != 92 { i += 1 }
+                    std.text.push(mut segment, path[start..i])
+                }
+            }
+            if !closed { fail QueryError.InvalidFieldPath }
+        } else {
+            let start: u64 = i
+            while i < n && path.byte(i) != 46 { i += 1 }
+            segment = path[start..i].clone()
+            if !is_simple_field_segment(segment) { fail QueryError.InvalidFieldPath }
+        }
+        if segment.len() == 0 { fail QueryError.InvalidFieldPath }
+        segments.push(segment)
+        if i >= n { break }
+        if path.byte(i) != 46 { fail QueryError.InvalidFieldPath }
+        i += 1
+        if i >= n { fail QueryError.InvalidFieldPath }
+    }
+    if segments.len() == 0 { fail QueryError.InvalidFieldPath }
+    .Field(segments)
+}
+
+priv fn utf8_len(first: u8) -> u64 {
+    if first < 128 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+}
+
+priv fn is_simple_field_segment(segment: str) -> bool {
+    if segment.len() == 0 { return false }
+    let first: u8 = segment.byte(0)
+    if !(first == 95 || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return false }
+    for i in 1..segment.len() {
+        let c: u8 = segment.byte(i)
+        if !(c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+/// Creates a collection-scoped query.
+pub fn Query.collection(path: str) -> Query fails { QueryError } {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0 || parts.len() % 2 == 0 { fail QueryError.InvalidScope { path: path.clone() } }
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 { fail QueryError.InvalidScope { path: path.clone() } }
+    }
+    Query {
+        scope: .Collection(path.clone())
+        filter: .None
+        orders: Vec.new<Order>()
+        start: .None
+        end: .None
+        offset: 0
+        limit: .None
+        projection: .None
+        ancestor: .None
+        nearest: .None
+    }
+}
+
+/// Creates a collection-group-scoped query.
+pub fn Query.collection_group(collection_id: str) -> Query fails { QueryError } {
+    if collection_id.len() == 0 || collection_id.contains("/") {
+        fail QueryError.InvalidScope { path: collection_id.clone() }
+    }
+    Query {
+        scope: .CollectionGroup(collection_id.clone())
+        filter: .None
+        orders: Vec.new<Order>()
+        start: .None
+        end: .None
+        offset: 0
+        limit: .None
+        projection: .None
+        ancestor: .None
+        nearest: .None
+    }
+}
+
+/// Creates an all-descendants query.
+pub fn Query.all_descendants() -> Query {
+    Query {
+        scope: .AllDescendants
+        filter: .None
+        orders: Vec.new<Order>()
+        start: .None
+        end: .None
+        offset: 0
+        limit: .None
+        projection: .None
+        ancestor: .None
+        nearest: .None
+    }
+}
+
+/// Restricts a collection-group or all-descendants query to descendants of one document path.
+pub fn Query.under_ancestor(mut q: Query, path: str) -> () fails { QueryError } {
+    let parts: Vec<str> = path.split("/")
+    let valid_scope: bool = match q.scope {
+        .CollectionGroup(_) | .AllDescendants => true
+        _ => false
+    }
+    if !valid_scope || parts.len() == 0 || parts.len() % 2 != 0 { fail QueryError.InvalidScope { path: path.clone() } }
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 { fail QueryError.InvalidScope { path: path.clone() } }
+    }
+    q.ancestor = .Some(path.clone())
+}
+
+/// Adds a filter conjunct (AND) to the query.
+pub fn Query.where(mut q: Query, move filter: Filter) {
+    match q.filter {
+        .None => q.filter = .Some(filter)
+        .Some(existing) => q.filter = .Some(.And([existing.clone(), filter]))
+    }
+}
+
+/// Adds an explicit sort key.
+pub fn Query.order_by(mut q: Query, move path: FieldPath, direction: Direction) {
+    q.orders.push(Order { path, direction })
+}
+
+/// Sets an inclusive start cursor.
+pub fn Query.start_at(mut q: Query, move values: Vec<Value>) {
+    q.start = .Some(Cursor { values, inclusive: true })
+}
+
+/// Sets an exclusive start cursor.
+pub fn Query.start_after(mut q: Query, move values: Vec<Value>) {
+    q.start = .Some(Cursor { values, inclusive: false })
+}
+
+/// Sets an inclusive end cursor.
+pub fn Query.end_at(mut q: Query, move values: Vec<Value>) {
+    q.end = .Some(Cursor { values, inclusive: true })
+}
+
+/// Sets an exclusive end cursor.
+pub fn Query.end_before(mut q: Query, move values: Vec<Value>) {
+    q.end = .Some(Cursor { values, inclusive: false })
+}
+
+/// Sets the offset.
+pub fn Query.skip(mut q: Query, offset: u64) {
+    q.offset = offset
+}
+
+/// Keeps the first `n` results.
+pub fn Query.limit_first(mut q: Query, n: u64) {
+    q.limit = .Some(.First(n))
+}
+
+/// Keeps the last `n` results.
+pub fn Query.limit_last(mut q: Query, n: u64) {
+    q.limit = .Some(.Last(n))
+}
+
+/// Sets the projection.
+pub fn Query.select(mut q: Query, move fields: Vec<FieldPath>) {
+    q.projection = .Some(fields)
+}
+
+/// A field filter with the reference unary-filter normalization.
+pub fn FieldFilter.compared(move path: FieldPath, operator: FieldOperator, move value: Value) -> FieldFilter {
+    match (path, operator) {
+        (.Field(_), .Equal) if is_membership_sentinel(value) => {
+            FieldFilter { path, operator: .In, value: .Array([value]) }
+        }
+        (.Field(_), .NotEqual) if value is .Null => {
+            FieldFilter { path, operator: .NotIn, value: .Array([.Null]) }
+        }
+        (.Field(_), .NotEqual) if is_membership_sentinel(value) => {
+            FieldFilter { path, operator: .NotEqual, value: .Null }
+        }
+        _ => FieldFilter { path, operator, value }
+    }
+}
+
+/// A field equality filter.
+pub fn eq_filter(name: str, move value: Value) -> Filter {
+    .Field(FieldFilter.compared(field(name), .Equal, value))
+}
+
+/// A field range filter.
+pub fn range_filter(name: str, operator: FieldOperator, move value: Value) -> Filter {
+    .Field(FieldFilter.compared(field(name), operator, value))
+}
+
+/// A field membership filter.
+pub fn in_filter(name: str, move values: Vec<Value>) -> Filter {
+    .Field(FieldFilter.compared(field(name), .In, .Array(values)))
+}
+
+/// A field array-contains filter.
+pub fn array_contains_filter(name: str, move value: Value) -> Filter {
+    .Field(FieldFilter.compared(field(name), .ArrayContains, value))
+}
+
+/// A field array-contains-any filter.
+pub fn array_contains_any_filter(name: str, move values: Vec<Value>) -> Filter {
+    .Field(FieldFilter.compared(field(name), .ArrayContainsAny, .Array(values)))
+}
+
+/// A document-name equality filter.
+pub fn name_filter(database: str, path: str) -> Filter {
+    .Field(FieldFilter.compared(.DocumentId, .Equal, .Reference(resource_name(database, path))))
+}
+
+/// A document-name membership filter.
+pub fn name_in_filter(database: str, paths: Vec<str>) -> Filter {
+    let refs: Vec<Value> = Vec.new<Value>()
+    for i in 0..paths.len() {
+        refs.push(.Reference(resource_name(database, paths[i])))
+    }
+    .Field(FieldFilter.compared(.DocumentId, .In, .Array(refs)))
+}
+
+/// Combines filters with AND.
+pub fn all_of(move filters: Vec<Filter>) -> Filter {
+    .And(filters)
+}
+
+/// Combines filters with OR.
+pub fn any_of(move filters: Vec<Filter>) -> Filter {
+    .Or(filters)
+}
+
+/// Whether a document has the field at `path`.
+pub fn has_field(doc: Document, path: FieldPath) -> bool {
+    match path {
+        .DocumentId => true
+        .Field(segments) => nested_value(doc.fields, segments) is .Some(_)
+    }
+}
+
+/// Compares a document's field (or name) with a value.
+pub fn compare_field_value(database: str, path: str, doc: Document, field_path: FieldPath, right: Value) -> Ordering {
+    match field_path {
+        .DocumentId => {
+            let name: str = resource_name(database, path)
+            match right {
+                .Reference(r) => compare_document_paths(name, r)
+                .String(s) => compare_document_paths(name, s)
+                _ => .Greater
+            }
+        }
+        .Field(segments) => {
+            let .Some(left) = nested_value(doc.fields, segments) else { return .Less }
+            compare_values(left, right)
+        }
+    }
+}
+
+/// Range comparison: only values in the same range domain compare.
+pub fn range_compare_field_value(database: str, path: str, doc: Document, field_path: FieldPath, right: Value) -> Option<Ordering> {
+    match field_path {
+        .DocumentId => {
+            let name: str = resource_name(database, path)
+            match right {
+                .Reference(r) => .Some(compare_resource_paths(name, r))
+                .String(s) => .Some(compare_resource_paths(name, s))
+                _ => .None
+            }
+        }
+        .Field(segments) => {
+            let .Some(left) = nested_value(doc.fields, segments) else { return .None }
+            if !values_share_range_domain(left, right) { return .None }
+            .Some(compare_values(left, right))
+        }
+    }
+}
+
+/// Evaluates one field filter on a document.
+pub fn field_filter_matches(filter: FieldFilter, database: str, path: str, doc: Document) -> bool {
+    match filter.path {
+        .DocumentId => document_id_filter_matches(filter, database, path)
+        .Field(segments) => {
+            let .Some(left) = nested_value(doc.fields, segments) else { return false }
+            field_value_filter_matches(filter, left)
+        }
+    }
+}
+
+priv fn document_id_filter_matches(filter: FieldFilter, database: str, path: str) -> bool {
+    let name: str = resource_name(database, path)
+    match filter.operator {
+        .Equal => match filter.value {
+            .Reference(r) => compare_resource_paths(name, r) == .Equal
+            .String(s) => compare_resource_paths(name, s) == .Equal
+            _ => false
+        }
+        .NotEqual => match filter.value {
+            .Reference(r) => compare_resource_paths(name, r) != .Equal
+            .String(s) => compare_resource_paths(name, s) != .Equal
+            _ => true
+        }
+        .In => match filter.value {
+            .Array(values) => {
+                for i in 0..values.len() {
+                    if is_membership_sentinel(values[i]) { continue }
+                    match values[i] {
+                        .Reference(r) => { if compare_resource_paths(name, r) == .Equal { return true } }
+                        .String(s) => { if compare_resource_paths(name, s) == .Equal { return true } }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+        .NotIn => match filter.value {
+            .Array(values) => {
+                for i in 0..values.len() {
+                    if values[i] is .Null { return false }
+                }
+                for i in 0..values.len() {
+                    if is_membership_sentinel(values[i]) { continue }
+                    match values[i] {
+                        .Reference(r) => { if compare_resource_paths(name, r) == .Equal { return false } }
+                        .String(s) => { if compare_resource_paths(name, s) == .Equal { return false } }
+                        _ => {}
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        .LessThan => match filter.value {
+            .Reference(r) => compare_resource_paths(name, r) == .Less
+            .String(s) => compare_resource_paths(name, s) == .Less
+            _ => false
+        }
+        .LessThanOrEqual => match filter.value {
+            .Reference(r) => compare_resource_paths(name, r) != .Greater
+            .String(s) => compare_resource_paths(name, s) != .Greater
+            _ => false
+        }
+        .GreaterThan => match filter.value {
+            .Reference(r) => compare_resource_paths(name, r) == .Greater
+            .String(s) => compare_resource_paths(name, s) == .Greater
+            _ => false
+        }
+        .GreaterThanOrEqual => match filter.value {
+            .Reference(r) => compare_resource_paths(name, r) != .Less
+            .String(s) => compare_resource_paths(name, s) != .Less
+            _ => false
+        }
+        .ArrayContains | .ArrayContainsAny => false
+    }
+}
+
+priv fn field_value_filter_matches(filter: FieldFilter, left: Value) -> bool {
+    match filter.operator {
+        .LessThan | .LessThanOrEqual | .GreaterThan | .GreaterThanOrEqual | .ArrayContains
+            if is_membership_sentinel(filter.value) => false,
+        .Equal => compare_values(left, filter.value) == .Equal,
+        .LessThan => range_compare_values(left, filter.value) == .Some(.Less),
+        .LessThanOrEqual => {
+            let o: Option<Ordering> = range_compare_values(left, filter.value)
+            o is .Some(ord) && ord != .Greater
+        }
+        .GreaterThan => range_compare_values(left, filter.value) == .Some(.Greater),
+        .GreaterThanOrEqual => {
+            let o: Option<Ordering> = range_compare_values(left, filter.value)
+            o is .Some(ord) && ord != .Less
+        }
+        .NotEqual => {
+            if left is .Null { return false }
+            compare_values(left, filter.value) != .Equal
+        }
+        .In => match filter.value {
+            .Array(values) => {
+                for i in 0..values.len() {
+                    if is_membership_sentinel(values[i]) { continue }
+                    if compare_values(left, values[i]) == .Equal { return true }
+                }
+                false
+            }
+            _ => false
+        }
+        .NotIn => match filter.value {
+            .Array(values) => {
+                for i in 0..values.len() {
+                    if values[i] is .Null { return false }
+                }
+                if left is .Null { return false }
+                for i in 0..values.len() {
+                    if is_membership_sentinel(values[i]) { continue }
+                    if compare_values(left, values[i]) == .Equal { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .ArrayContains => match left {
+            .Array(values) => {
+                for i in 0..values.len() {
+                    if compare_values(values[i], filter.value) == .Equal { return true }
+                }
+                false
+            }
+            _ => false
+        }
+        .ArrayContainsAny => match (left, filter.value) {
+            (.Array(lefts), .Array(rights)) => {
+                for i in 0..lefts.len() {
+                    for j in 0..rights.len() {
+                        if is_membership_sentinel(rights[j]) { continue }
+                        if compare_values(lefts[i], rights[j]) == .Equal { return true }
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+    }
+}
+
+/// Range comparison of two values in the same range domain.
+pub fn range_compare_values(left: Value, right: Value) -> Option<Ordering> {
+    if !values_share_range_domain(left, right) { return .None }
+    .Some(compare_values(left, right))
+}
+
+/// Evaluates a filter tree on a document.
+pub fn filter_matches(filter: Filter, database: str, path: str, doc: Document) -> bool {
+    match filter {
+        .Field(f) => field_filter_matches(f, database, path, doc)
+        .And(filters) => {
+            for i in 0..filters.len() {
+                if !filter_matches(filters[i], database, path, doc) { return false }
+            }
+            true
+        }
+        .Or(filters) => {
+            for i in 0..filters.len() {
+                if filter_matches(filters[i], database, path, doc) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Collects the inequality fields of a filter tree (in first-seen order).
+priv fn collect_inequality_fields(filter: Filter, mut out: Vec<FieldPath>) {
+    match filter {
+        .Field(f) => {
+            let is_inequality: bool = match f.operator {
+                .LessThan | .LessThanOrEqual | .GreaterThan | .GreaterThanOrEqual | .NotEqual | .NotIn => true
+                _ => false
+            }
+            if is_inequality {
+                let seen: bool = false
+                for i in 0..out.len() {
+                    if field_path_eq(out[i], f.path) { seen = true }
+                }
+                if !seen { out.push(f.path.clone()) }
+            }
+        }
+        .And(filters) | .Or(filters) => {
+            for i in 0..filters.len() { collect_inequality_fields(filters[i], mut out) }
+        }
+    }
+}
+
+/// Whether two field paths are the same.
+pub fn field_path_eq(a: FieldPath, b: FieldPath) -> bool {
+    match (a, b) {
+        (.DocumentId, .DocumentId) => true
+        (.Field(x), .Field(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if x[i] != y[i] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether a filter tree contains a field filter with `path` and `operator`.
+priv fn contains_field_filter(filter: Filter, path: FieldPath, operator: FieldOperator) -> bool {
+    match filter {
+        .Field(f) => field_path_eq(f.path, path) && f.operator == operator
+        .And(filters) | .Or(filters) => {
+            for i in 0..filters.len() {
+                if contains_field_filter(filters[i], path, operator) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// Orders field paths by their segments' UTF-8 bytes, document name first.
+priv fn compare_field_paths(a: FieldPath, b: FieldPath) -> Ordering {
+    match (a, b) {
+        (.Field(x), .Field(y)) => {
+            let n: u64 = if x.len() < y.len() { x.len() } else { y.len() }
+            for i in 0..n {
+                let o: Ordering = compare_str(x[i], y[i])
+                if o != .Equal { return o }
+            }
+            if x.len() < y.len() { .Less } else if x.len() > y.len() { .Greater } else { .Equal }
+        }
+        (.DocumentId, .DocumentId) => .Equal
+        (.DocumentId, .Field(_)) => .Less
+        (.Field(_), .DocumentId) => .Greater
+    }
+}
+
+/// Rejects empty field-path segments in the query's filters, orders and projection.
+pub fn validate_query_paths(query: Query) -> () fails { QueryError } {
+    if query.filter is .Some(f) { validate_filter_paths(f)? }
+    for i in 0..query.orders.len() { validate_field_path(query.orders[i].path)? }
+    if query.projection is .Some(fields) {
+        for i in 0..fields.len() { validate_field_path(fields[i])? }
+    }
+    if query.nearest is .Some(n) {
+        validate_field_path(n.vector_field)?
+        if n.distance_result_field is .Some(f) { validate_field_path(f)? }
+    }
+}
+
+priv fn validate_field_path(path: FieldPath) -> () fails { QueryError } {
+    match path {
+        .DocumentId => {}
+        .Field(segments) => {
+            if segments.len() == 0 { fail QueryError.InvalidFieldPath }
+            for i in 0..segments.len() {
+                if segments[i].len() == 0 { fail QueryError.InvalidFieldPath }
+            }
+        }
+    }
+}
+
+priv fn validate_filter_paths(filter: Filter) -> () fails { QueryError } {
+    match filter {
+        .And(filters) | .Or(filters) => {
+            for i in 0..filters.len() { validate_filter_paths(filters[i])? }
+        }
+        .Field(f) => validate_field_path(f.path)?
+    }
+}
+
+/// Normalizes the query's sort keys: explicit orders, then inequality fields in
+/// field-name order, then the document name, all in the last explicit direction.
+pub fn normalized_orders(query: Query) -> Vec<Order> fails { QueryError } {
+    validate_query_paths(query)?
+    if query.filter is .None && query.orders.len() == 0 {
+        return [Order { path: .DocumentId, direction: .Ascending }]
+    }
+    let inequality_fields: Vec<FieldPath> = Vec.new<FieldPath>()
+    if query.filter is .Some(f) { collect_inequality_fields(f, mut inequality_fields) }
+    inequality_fields.sort_by { a, b => compare_field_paths(a, b) }
+    if query.filter is .Some(f) {
+        if contains_field_filter(f, .DocumentId, .Equal) {
+            let other: bool = false
+            let has_name: bool = false
+            for i in 0..inequality_fields.len() {
+                if field_path_eq(inequality_fields[i], .DocumentId) { has_name = true } else { other = true }
+            }
+            if other && !has_name { fail QueryError.DocumentKeyEqualityWithOtherInequality }
+        }
+    }
+    let orders: Vec<Order> = Vec.new<Order>()
+    for i in 0..query.orders.len() {
+        orders.push(Order { path: query.orders[i].path.clone(), direction: query.orders[i].direction })
+    }
+    let direction: Direction = if orders.len() > 0 { orders[orders.len() - 1].direction } else { .Ascending }
+    for i in 0..inequality_fields.len() {
+        if field_path_eq(inequality_fields[i], .DocumentId) { continue }
+        let present: bool = false
+        for j in 0..orders.len() {
+            if field_path_eq(orders[j].path, inequality_fields[i]) { present = true }
+        }
+        if !present {
+            orders.push(Order { path: inequality_fields[i].clone(), direction })
+        }
+    }
+    let has_name: bool = false
+    for j in 0..orders.len() {
+        if field_path_eq(orders[j].path, .DocumentId) { has_name = true }
+    }
+    if !has_name {
+        orders.push(Order { path: .DocumentId, direction })
+    }
+    // The document name must be the last order.
+    for j in 0..orders.len() {
+        if field_path_eq(orders[j].path, .DocumentId) && j + 1 != orders.len() {
+            fail QueryError.DocumentKeyOrderNotLast
+        }
+    }
+    if query.scope is .AllDescendants {
+        for j in 0..orders.len() {
+            if !field_path_eq(orders[j].path, .DocumentId) { fail QueryError.KindRequiredForOrder }
+            if orders[j].direction == .Descending { fail QueryError.DescendingKeyScan }
+        }
+        if query.filter is .Some(f) { validate_all_descendants_filter(f)? }
+    }
+    orders
+}
+
+priv fn validate_all_descendants_filter(filter: Filter) -> () fails { QueryError } {
+    match filter {
+        .And(filters) | .Or(filters) => {
+            for i in 0..filters.len() { validate_all_descendants_filter(filters[i])? }
+        }
+        .Field(f) => {
+            match f.path {
+                .Field(_) => fail QueryError.KindRequiredForFilter { path: "field" }
+                .DocumentId => {
+                    match f.value {
+                        .Reference(_) => {}
+                        .Array(values) => {
+                            if f.operator != .In && f.operator != .NotIn { fail QueryError.KeyFilterValueNotKey }
+                            for i in 0..values.len() {
+                                if !(values[i] is .Reference(_)) { fail QueryError.KeyFilterValueNotKey }
+                            }
+                        }
+                        _ => fail QueryError.KeyFilterValueNotKey
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates a cursor against the normalized orders.
+priv fn validate_cursor(cursor: Option<Cursor>, orders: Vec<Order>) -> () fails { QueryError } {
+    if cursor is .Some(c) {
+        if c.values.len() > orders.len() { fail QueryError.CursorTooLong }
+    }
+}
+
+/// Applies a direction to an ordering.
+pub fn apply_direction(ordering: Ordering, direction: Direction) -> Ordering {
+    match direction {
+        .Ascending => ordering
+        .Descending => ordering.reverse()
+    }
+}
+
+/// Compares a document with a cursor.
+pub fn compare_document_cursor(database: str, path: str, doc: Document, cursor: Cursor, orders: Vec<Order>) -> Ordering {
+    for i in 0..cursor.values.len() {
+        let o: Ordering = compare_field_value(database, path, doc, orders[i].path, cursor.values[i])
+        let d: Ordering = apply_direction(o, orders[i].direction)
+        if d != .Equal { return d }
+    }
+    .Equal
+}
+
+/// Extracts a candidate's order keys; fails when an order field is missing.
+pub fn order_keys(database: str, path: str, doc: Document, orders: Vec<Order>) -> Option<Vec<OrderKeyPart>> {
+    let keys: Vec<OrderKeyPart> = Vec.new<OrderKeyPart>()
+    for i in 0..orders.len() {
+        match orders[i].path {
+            .DocumentId => keys.push(.Name)
+            .Field(segments) => {
+                let .Some(v) = nested_value(doc.fields, segments) else { return .None }
+                keys.push(.Value(v))
+            }
+        }
+    }
+    .Some(keys)
+}
+
+/// Compares two candidates by their order keys.
+pub fn compare_candidates(a: Candidate, b: Candidate, orders: Vec<Order>) -> Ordering {
+    for i in 0..orders.len() {
+        let o: Ordering = compare_key_parts(a.keys[i], b.keys[i], a.path, b.path)
+        let d: Ordering = apply_direction(o, orders[i].direction)
+        if d != .Equal { return d }
+    }
+    .Equal
+}
+
+priv fn compare_key_parts(a: OrderKeyPart, b: OrderKeyPart, a_path: str, b_path: str) -> Ordering {
+    match (a, b) {
+        (.Name, .Name) => compare_document_paths(a_path, b_path)
+        (.Value(x), .Value(y)) => compare_values(x, y)
+        (.Value(_), .Name) => .Less
+        (.Name, .Value(_)) => .Greater
+    }
+}
+
+/// Whether a candidate passes the filter, order-field presence and cursors.
+pub fn candidate_matches(query: Query, orders: Vec<Order>, database: str, path: str, doc: Document) -> bool {
+    candidate_matches_with(query, orders, database, path, doc, true)
+}
+
+/// Whether a candidate matches the query; `check_filter` is false when the
+/// candidate source already guaranteed the filter (named candidates).
+priv fn candidate_matches_with(query: Query, orders: Vec<Order>, database: str, path: str, doc: Document, check_filter: bool) -> bool {
+    if check_filter {
+        if query.filter is .Some(f) {
+            if !filter_matches(f, database, path, doc) { return false }
+        }
+    }
+    for i in 0..orders.len() {
+        if field_path_eq(orders[i].path, .DocumentId) { continue }
+        if !has_field(doc, orders[i].path) { return false }
+    }
+    if query.start is .Some(c) {
+        let o: Ordering = compare_document_cursor(database, path, doc, c, orders)
+        if o == .Less || (o == .Equal && !c.inclusive) { return false }
+    }
+    if query.end is .Some(c) {
+        let o: Ordering = compare_document_cursor(database, path, doc, c, orders)
+        if o == .Greater || (o == .Equal && !c.inclusive) { return false }
+    }
+    true
+}
+
+/// Top-level equality lookups (`==` and `in`) from the AND conjuncts of a filter.
+pub struct EqualityLookup {
+    pub field: str
+    pub values: Vec<Value>
+}
+
+priv fn collect_equality_lookups(filter: Filter, mut out: Vec<EqualityLookup>) {
+    match filter {
+        .And(filters) => {
+            for i in 0..filters.len() { collect_equality_lookups(filters[i], mut out) }
+        }
+        .Field(f) => {
+            let .Field(segments) = f.path else { return }
+            if segments.len() != 1 { return }
+            match f.operator {
+                .Equal => out.push(EqualityLookup { field: segments[0].clone(), values: [f.value.clone()] })
+                .In => match f.value {
+                    .Array(values) => {
+                        let kept: Vec<Value> = Vec.new<Value>()
+                        for i in 0..values.len() {
+                            if !is_membership_sentinel(values[i]) { kept.push(values[i].clone()) }
+                        }
+                        out.push(EqualityLookup { field: segments[0].clone(), values: kept })
+                    }
+                    _ => {}
+                }
+                _ => {}
+            }
+        }
+        .Or(_) => {}
+    }
+}
+
+/// Whether the query's filter is exactly one document-name equality or `in` filter.
+priv fn filter_is_only_name(query: Query) -> bool {
+    let .Some(filter) = query.filter else { return false }
+    let conjuncts: Vec<Filter> = Vec.new<Filter>()
+    flatten_and(filter, mut conjuncts)
+    if conjuncts.len() != 1 { return false }
+    match conjuncts[0] {
+        .Field(f) => field_path_eq(f.path, .DocumentId) && (f.operator == .Equal || f.operator == .In)
+        _ => false
+    }
+}
+
+/// Flattens nested `And` nodes into their conjuncts.
+priv fn flatten_and(filter: Filter, mut out: Vec<Filter>) {
+    match filter {
+        .And(items) => { for i in 0..items.len() { flatten_and(items[i], mut out) } }
+        other => out.push(other.clone())
+    }
+}
+
+/// Document paths named by a top-level `__name__` equality or membership filter.
+priv fn named_candidates(query: Query, database: str) -> Option<Vec<str>> {
+    let .Some(filter) = query.filter else { return .None }
+    let conjuncts: Vec<Filter> = Vec.new<Filter>()
+    flatten_and(filter, mut conjuncts)
+    let filters: Vec<FieldFilter> = Vec.new<FieldFilter>()
+    for i in 0..conjuncts.len() {
+        match conjuncts[i] {
+            .Field(f) => filters.push(f.clone())
+            _ => {}
+        }
+    }
+    let chosen: Option<FieldFilter> = .None
+    for i in 0..filters.len() {
+        if field_path_eq(filters[i].path, .DocumentId) && (filters[i].operator == .Equal || filters[i].operator == .In) {
+            chosen = .Some(filters[i].clone())
+            break
+        }
+    }
+    let .Some(f) = chosen else { return .None }
+    let names: Vec<str> = Vec.new<str>()
+    match (f.operator, f.value) {
+        (.Equal, .Reference(r)) => names.push(r.clone())
+        (.Equal, .String(s)) => names.push(s.clone())
+        (.In, .Array(values)) => {
+            for i in 0..values.len() {
+                match values[i] {
+                    .Reference(r) => names.push(r.clone())
+                    .String(s) => names.push(s.clone())
+                    _ => return .None
+                }
+            }
+        }
+        _ => return .None
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let prefix: str = resource_prefix(database)
+    for i in 0..names.len() {
+        if !names[i].starts_with(prefix) { continue }
+        let path: str = names[i][prefix.len()..].clone()
+        // Every spelling of a numeric id compares equal under resource-path
+        // order, so let the scan evaluate those filters.
+        if path.contains("__id") { return .None }
+        if key_in_scope(query, path) { keys.push(path) }
+    }
+    keys.sort_by { a, b => compare_document_paths(a, b) }
+    // Deduplicate.
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..keys.len() {
+        if i == 0 || keys[i - 1] != keys[i] { out.push(keys[i].clone()) }
+    }
+    .Some(out)
+}
+
+/// Whether a document path lies inside the query's scope.
+pub fn key_in_scope(query: Query, path: str) -> bool {
+    match query.scope {
+        .Collection(collection) => {
+            let parts: Vec<str> = path.split("/")
+            if parts.len() < 2 { return false }
+            let parent: str = ""
+            for i in 0..parts.len() - 1 {
+                if i > 0 { parent.push("/") }
+                parent.push(parts[i])
+            }
+            parent == collection
+        }
+        .CollectionGroup(id) => {
+            if collection_id_of(path) != id { return false }
+            match query.ancestor {
+                .None => true
+                .Some(ancestor) => descendant_of(path, ancestor, true)
+            }
+        }
+        .AllDescendants => match query.ancestor {
+            .None => true
+            .Some(ancestor) => descendant_of(path, ancestor, false)
+        }
+    }
+}
+
+/// Whether `path` lies strictly below `ancestor`; `need_document` requires at
+/// least two segments below it (a document, not a collection).
+priv fn descendant_of(path: str, ancestor: str, need_document: bool) -> bool {
+    if !path.starts_with(ancestor) { return false }
+    if path.len() <= ancestor.len() || path.byte(ancestor.len()) != 47 { return false }
+    if !need_document { return true }
+    let suffix: str = path[ancestor.len() + 1..]
+    for i in 0..suffix.len() {
+        if suffix.byte(i) == 47 { return true }
+    }
+    false
+}
+
+/// A candidate source: paths and whether they already arrive in query order.
+pub struct CandidateSource {
+    pub paths: Vec<str>
+    pub ordered: bool
+}
+
+/// Whether the normalized orders are just the document name ascending.
+priv fn is_name_ordered(orders: Vec<Order>) -> bool {
+    orders.len() == 1 && field_path_eq(orders[0].path, .DocumentId) && orders[0].direction == .Ascending
+}
+
+/// The field whose ordered index can answer the query's order, if any.
+priv fn ordered_walk_field(store: Store, query: Query, orders: Vec<Order>, collection: str) -> Option<str> {
+    if orders.len() != 2 || field_path_eq(orders[0].path, .DocumentId) || !field_path_eq(orders[1].path, .DocumentId) || orders[0].direction != orders[1].direction {
+        return .None
+    }
+    if query.limit is .Some(.Last(_)) { return .None }
+    let .Field(segments) = orders[0].path else { return .None }
+    if segments.len() != 1 { return .None }
+    let .Some(ix) = store.index_view(collection, segments[0]) else { return .None }
+    // Map values are not indexed, so the walk would miss them.
+    if ix.has_maps() { return .None }
+    .Some(segments[0].clone())
+}
+
+/// The candidate paths for a query, before filtering, and whether they are ordered.
+priv fn candidate_source(store: Store, snapshot: Snapshot, query: Query, orders: Vec<Order>) -> CandidateSource {
+    // Named candidates win.
+    if named_candidates(query, store.database) is .Some(paths) {
+        return CandidateSource { paths, ordered: is_name_ordered(orders) }
+    }
+    // The path lists and indexes describe only the latest revision, so an
+    // older snapshot scans every known path in scope and sorts afterwards.
+    if snapshot.revision < store.revision {
+        let known: Vec<str> = store.known_paths()
+        let paths: Vec<str> = Vec.new<str>()
+        for i in 0..known.len() {
+            if key_in_scope(query, known[i]) { paths.push(known[i].clone()) }
+        }
+        return CandidateSource { paths, ordered: false }
+    }
+    match query.scope {
+        .Collection(collection) => {
+            let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+            if query.filter is .Some(f) { collect_equality_lookups(f, mut lookups) }
+            if lookups.len() > 0 {
+                if equality_candidates(store, collection, lookups) is .Some(eq) {
+                    return CandidateSource { paths: eq, ordered: is_name_ordered(orders) }
+                }
+            }
+            CandidateSource { paths: store.collection_paths(collection), ordered: is_name_ordered(orders) }
+        }
+        .CollectionGroup(id) => {
+            let all: Vec<str> = store.collection_group_paths(id)
+            if query.ancestor is .Some(_) {
+                let paths: Vec<str> = Vec.new<str>()
+                for i in 0..all.len() { if key_in_scope(query, all[i]) { paths.push(all[i].clone()) } }
+                return CandidateSource { paths, ordered: is_name_ordered(orders) }
+            }
+            CandidateSource { paths: all, ordered: is_name_ordered(orders) }
+        }
+        .AllDescendants => {
+            let all: Vec<str> = store.all_paths()
+            if query.ancestor is .Some(_) {
+                let paths: Vec<str> = Vec.new<str>()
+                for i in 0..all.len() { if key_in_scope(query, all[i]) { paths.push(all[i].clone()) } }
+                return CandidateSource { paths, ordered: is_name_ordered(orders) }
+            }
+            CandidateSource { paths: all, ordered: is_name_ordered(orders) }
+        }
+    }
+}
+
+/// The intersection of the equality lookup buckets, or None when a lookup field
+/// has no index in the collection.
+priv fn equality_candidates(store: Store, collection: str, lookups: Vec<EqualityLookup>) -> Option<Vec<str>> {
+    let result: Option<Vec<str>> = .None
+    for i in 0..lookups.len() {
+        // Map values are not indexed; a scan must evaluate them.
+        for j in 0..lookups[i].values.len() {
+            if !indexable(lookups[i].values[j]) { return .None }
+        }
+        let ix: Option<view FieldIndex> = store.index_view(collection, lookups[i].field)
+        let .Some(index) = ix else { return .None }
+        let uniq: Vec<str> = if lookups[i].values.len() == 1 {
+            // One bucket is already sorted and unique.
+            index.lookup_equal(lookups[i].values[0])
+        } else {
+            let paths: Vec<str> = Vec.new<str>()
+            for j in 0..lookups[i].values.len() {
+                if j > 0 && value_seen(lookups[i].values, j) { continue }
+                if index.lookup_equal_view(lookups[i].values[j]) is .Some(bucket) {
+                    for k in 0..bucket.len() { paths.push(bucket[k].clone()) }
+                }
+            }
+            paths.sort_by { a, b => compare_document_paths(a, b) }
+            let dedup: Vec<str> = Vec.new<str>()
+            for k in 0..paths.len() {
+                if k == 0 || paths[k - 1] != paths[k] { dedup.push(paths[k].clone()) }
+            }
+            dedup
+        }
+        match result {
+            .None => result = .Some(uniq)
+            .Some(prev) => result = .Some(intersect_paths(prev, uniq))
+        }
+    }
+    result
+}
+
+/// Intersects two sorted path lists.
+priv fn intersect_paths(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let o: Ordering = compare_document_paths(a[i], b[j])
+        if o == .Equal { out.push(a[i].clone()); i += 1; j += 1 }
+        else if o == .Less { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// Safe value bounds for an ordered index walk from top-level range/equality filters.
+priv fn order_bounds(query: Query, field_name: str, descending: bool) -> (Option<ValueBound>, Option<ValueBound>) {
+    let lower: Option<ValueBound> = .None
+    let upper: Option<ValueBound> = .None
+    if query.start is .Some(c) {
+        if c.values.len() > 0 {
+            // A composite cursor (field plus document name) keeps ties on the field.
+            let inclusive: bool = if c.values.len() == 1 { c.inclusive } else { true }
+            if !descending { lower = tighten_lower(lower, c.values[0].clone(), inclusive) }
+            else { upper = tighten_upper(upper, c.values[0].clone(), inclusive) }
+        }
+    }
+    if query.end is .Some(c) {
+        if c.values.len() > 0 {
+            let inclusive: bool = if c.values.len() == 1 { c.inclusive } else { true }
+            if !descending { upper = tighten_upper(upper, c.values[0].clone(), inclusive) }
+            else { lower = tighten_lower(lower, c.values[0].clone(), inclusive) }
+        }
+    }
+    let .Some(filter) = query.filter else { return (lower, upper) }
+    let conjuncts: Vec<Filter> = Vec.new<Filter>()
+    flatten_and(filter, mut conjuncts)
+    for i in 0..conjuncts.len() {
+        let .Field(f) = conjuncts[i] else { continue }
+        let .Field(segments) = f.path else { continue }
+        if segments.len() != 1 || segments[0] != field_name { continue }
+        match f.operator {
+            .GreaterThanOrEqual => lower = tighten_lower(lower, f.value.clone(), true)
+            .GreaterThan => lower = tighten_lower(lower, f.value.clone(), false)
+            .LessThanOrEqual => upper = tighten_upper(upper, f.value.clone(), true)
+            .LessThan => upper = tighten_upper(upper, f.value.clone(), false)
+            .Equal => {
+                lower = tighten_lower(lower, f.value.clone(), true)
+                upper = tighten_upper(upper, f.value.clone(), true)
+            }
+            .In => match f.value {
+                .Array(values) => {
+                    let lo: Option<Value> = .None
+                    let hi: Option<Value> = .None
+                    for j in 0..values.len() {
+                        if is_membership_sentinel(values[j]) { continue }
+                        match lo {
+                            .None => lo = .Some(values[j].clone())
+                            .Some(cur) => { if compare_values(values[j], cur) == .Less { lo = .Some(values[j].clone()) } }
+                        }
+                        match hi {
+                            .None => hi = .Some(values[j].clone())
+                            .Some(cur) => { if compare_values(values[j], cur) == .Greater { hi = .Some(values[j].clone()) } }
+                        }
+                    }
+                    if lo is .Some(lv) { lower = tighten_lower(lower, lv, true) }
+                    if hi is .Some(hv) { upper = tighten_upper(upper, hv, true) }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    (lower, upper)
+}
+
+priv fn tighten_lower(current: Option<ValueBound>, move value: Value, inclusive: bool) -> Option<ValueBound> {
+    match current {
+        .None => .Some(ValueBound { value, inclusive })
+        .Some(cur) => {
+            let o: Ordering = compare_values(value, cur.value)
+            if o == .Greater || (o == .Equal && !inclusive) { .Some(ValueBound { value, inclusive }) } else { .Some(ValueBound { value: cur.value.clone(), inclusive: cur.inclusive }) }
+        }
+    }
+}
+
+priv fn tighten_upper(current: Option<ValueBound>, move value: Value, inclusive: bool) -> Option<ValueBound> {
+    match current {
+        .None => .Some(ValueBound { value, inclusive })
+        .Some(cur) => {
+            let o: Ordering = compare_values(value, cur.value)
+            if o == .Less || (o == .Equal && !inclusive) { .Some(ValueBound { value, inclusive }) } else { .Some(ValueBound { value: cur.value.clone(), inclusive: cur.inclusive }) }
+        }
+    }
+}
+
+/// Collects the matching candidates in query order, and whether they are already ordered.
+priv fn collect_candidates(store: Store, snapshot: Snapshot, query: Query, orders: Vec<Order>) -> (Vec<Candidate>, bool) {
+    // Named candidates win over every other source.
+    let named: Option<Vec<str>> = named_candidates(query, store.database)
+    if named is .Some(paths) {
+        let source: CandidateSource = CandidateSource { paths, ordered: is_name_ordered(orders) }
+        let candidates: Vec<Candidate> = collect_from_source(store, snapshot, query, orders, source, filter_is_only_name(query))
+        return (candidates, source.ordered)
+    }
+    // Older snapshots cannot use the latest-only indexes or ordered walks.
+    if snapshot.revision < store.revision {
+        let source: CandidateSource = candidate_source(store, snapshot, query, orders)
+        let candidates: Vec<Candidate> = collect_from_source(store, snapshot, query, orders, source, false)
+        return (candidates, false)
+    }
+    // The ordered index walk is lazy: it keeps walking until enough candidates
+    // pass the full filter, as the reference index-order iterator does.
+    if query.scope is .Collection(collection) {
+        if ordered_walk_field(store, query, orders, collection) is .Some(fname) {
+                let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+                if query.filter is .Some(f) { collect_equality_lookups(f, mut lookups) }
+                let use_walk: bool = true
+                if lookups.len() > 0 {
+                    if count_equality(store, collection, lookups) is .Some(candidates) {
+                        // the reference walk_costs_less: page * documents < 16 * candidates^2.
+                        let total_docs: u64 = store.document_total()
+                        let page: u64 = match query.limit {
+                            .Some(.First(n)) => {
+                                let p: u64 = query.offset + n
+                                if p < candidates { p } else { candidates }
+                            }
+                            .Some(.Last(_)) | .None => candidates
+                        }
+                        use_walk = page * total_docs < 16 * candidates * candidates
+                    }
+                }
+                if use_walk {
+                    let .Some(index) = store.index_view(collection, fname) else {
+                        let source: CandidateSource = candidate_source(store, snapshot, query, orders)
+                        let candidates: Vec<Candidate> = collect_from_source(store, snapshot, query, orders, source, false)
+                        return (candidates, source.ordered)
+                    }
+                    let descending: bool = orders[0].direction == .Descending
+                    let bounds: (Option<ValueBound>, Option<ValueBound>) = order_bounds(query, fname, descending)
+                    let want: u64 = match query.limit {
+                        .Some(.First(n)) => query.offset + n
+                        .Some(.Last(_)) | .None => 0
+                    }
+                    let out: Vec<Candidate> = Vec.new<Candidate>()
+                    index.walk_where(bounds.0, bounds.1, descending, want, { path =>
+                        let .Some(doc) = store.get_view_at(snapshot.revision, path) else { return false }
+                        if !candidate_matches(query, orders, store.database, path, doc) { return false }
+                        out.push(Candidate { path: path.clone(), keys: Vec.new<OrderKeyPart>() })
+                        true
+                    })
+                    return (out, true)
+                }
+            }
+        }
+    // Name-ordered scans iterate the stored path list without copying it and
+    // stop once the page is full.
+    if is_name_ordered(orders) {
+        let want: u64 = match query.limit {
+            .Some(.First(n)) => query.offset + n,
+            .Some(.Last(_)) | .None => 0
+        }
+        if query.scope is .Collection(collection) {
+            let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+            if query.filter is .Some(f) { collect_equality_lookups(f, mut lookups) }
+            if lookups.len() == 0 {
+                let out: Vec<Candidate> = Vec.new<Candidate>()
+                if store.collection_paths_view(collection) is .Some(paths) {
+                    for i in 0..paths.len() {
+                        let .Some(doc) = store.get_view_at(snapshot.revision, paths[i]) else { continue }
+                        if !candidate_matches(query, orders, store.database, paths[i], doc) { continue }
+                        out.push(Candidate { path: paths[i].clone(), keys: Vec.new<OrderKeyPart>() })
+                        if want > 0 && out.len() >= want { break }
+                    }
+                }
+                return (out, true)
+            }
+            // One equality bucket in name order: iterate the bucket without copying it.
+            if lookups.len() == 1 && lookups[0].values.len() == 1 && indexable(lookups[0].values[0]) {
+                if store.index_view(collection, lookups[0].field) is .Some(index) {
+                    if index.lookup_equal_view(lookups[0].values[0]) is .Some(bucket) {
+                        let out: Vec<Candidate> = Vec.new<Candidate>()
+                        for i in 0..bucket.len() {
+                            let .Some(doc) = store.get_view_at(snapshot.revision, bucket[i]) else { continue }
+                            if !candidate_matches(query, orders, store.database, bucket[i], doc) { continue }
+                            out.push(Candidate { path: bucket[i].clone(), keys: Vec.new<OrderKeyPart>() })
+                            if want > 0 && out.len() >= want { break }
+                        }
+                        return (out, true)
+                    }
+                }
+            }
+        }
+        if query.scope is .CollectionGroup(id) {
+            let out: Vec<Candidate> = Vec.new<Candidate>()
+            if store.collection_group_paths_view(id) is .Some(paths) {
+                for i in 0..paths.len() {
+                    if !key_in_scope(query, paths[i]) { continue }
+                    let .Some(doc) = store.get_view_at(snapshot.revision, paths[i]) else { continue }
+                    if !candidate_matches(query, orders, store.database, paths[i], doc) { continue }
+                    out.push(Candidate { path: paths[i].clone(), keys: Vec.new<OrderKeyPart>() })
+                    if want > 0 && out.len() >= want { break }
+                }
+            }
+            return (out, true)
+        }
+    }
+    let source: CandidateSource = candidate_source(store, snapshot, query, orders)
+    let candidates: Vec<Candidate> = collect_from_source(store, snapshot, query, orders, source, false)
+    (candidates, source.ordered)
+}
+
+/// Sorts candidates by the normalized orders.
+priv fn sort_candidates(mut candidates: Vec<Candidate>, orders: Vec<Order>) {
+    candidates.sort_by { a, b => compare_candidates(a, b, orders) }
+}
+
+/// Applies offset and limit to sorted candidates.
+priv fn slice_candidates(candidates: Vec<Candidate>, query: Query) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.new<Candidate>()
+    let n: u64 = candidates.len()
+    match query.limit {
+        .Some(.Last(k)) => {
+            let after: u64 = if n > query.offset { n - query.offset } else { 0 }
+            let start: u64 = query.offset + if after > k { after - k } else { 0 }
+            for i in start..n { out.push(candidates[i].clone()) }
+        }
+        .Some(.First(k)) => {
+            let end: u64 = if query.offset + k < n { query.offset + k } else { n }
+            let i: u64 = query.offset
+            while i < end { out.push(candidates[i].clone()); i += 1 }
+        }
+        .None => {
+            let i: u64 = query.offset
+            while i < n { out.push(candidates[i].clone()); i += 1 }
+        }
+    }
+    out
+}
+
+/// Executes a query and returns the matching document paths in order.
+pub fn execute_paths(store: Store, snapshot: Snapshot, query: Query) -> Vec<str> fails { QueryError } {
+    let orders: Vec<Order> = normalized_orders(query)?
+    validate_cursor(query.start, orders)?
+    validate_cursor(query.end, orders)?
+    if query.nearest is .Some(nearest) {
+        let docs: Vec<QueryDocument> = execute_nearest(store, snapshot, query, nearest)?
+        let out: Vec<str> = Vec.new<str>()
+        for i in 0..docs.len() { out.push(docs[i].path.clone()) }
+        return out
+    }
+    let (candidates, ordered) = collect_candidates(store, snapshot, query, orders)
+    let sorted: Vec<Candidate> = if ordered {
+        candidates
+    } else {
+        sort_candidates(mut candidates, orders)
+        candidates
+    }
+    let sliced: Vec<Candidate> = slice_candidates(sorted, query)
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..sliced.len() { out.push(sliced[i].path.clone()) }
+    out
+}
+
+/// Collects candidates from an already chosen source.
+priv fn collect_from_source(store: Store, snapshot: Snapshot, query: Query, orders: Vec<Order>, source: CandidateSource, skip_filter: bool) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.new<Candidate>()
+    let want: u64 = if source.ordered {
+        match query.limit {
+            .Some(.First(n)) => query.offset + n,
+            .Some(.Last(_)) | .None => 0
+        }
+    } else {
+        0
+    }
+    for i in 0..source.paths.len() {
+        let .Some(doc) = store.get_view_at(snapshot.revision, source.paths[i]) else { continue }
+        if !candidate_matches_with(query, orders, store.database, source.paths[i], doc, !skip_filter) { continue }
+        let keys: Vec<OrderKeyPart> = if source.ordered {
+            Vec.new<OrderKeyPart>()
+        } else {
+            let .Some(k) = order_keys(store.database, source.paths[i], doc, orders) else { continue }
+            k
+        }
+        out.push(Candidate { path: source.paths[i].clone(), keys })
+        if want > 0 && out.len() >= want { break }
+    }
+    out
+}
+
+/// Executes a query and returns full documents (with projection when selected).
+pub fn execute(store: Store, snapshot: Snapshot, query: Query) -> Vec<QueryDocument> fails { QueryError } {
+    let orders: Vec<Order> = normalized_orders(query)?
+    validate_cursor(query.start, orders)?
+    validate_cursor(query.end, orders)?
+    if query.nearest is .Some(nearest) {
+        return execute_nearest(store, snapshot, query, nearest)?
+    }
+    let (candidates, ordered) = collect_candidates(store, snapshot, query, orders)
+    if !ordered {
+        sort_candidates(mut candidates, orders)
+    }
+    let sliced: Vec<Candidate> = slice_candidates(candidates, query)
+    let out: Vec<QueryDocument> = Vec.new<QueryDocument>()
+    for i in 0..sliced.len() {
+        let c: Candidate = sliced[i].clone()
+        let .Some(doc) = snapshot.get(store, c.path) else { continue }
+        let projected: Option<Map<str, Value>> = match query.projection {
+            .Some(fields) => .Some(project_fields(doc, fields))
+            .None => .None
+        }
+        out.push(QueryDocument { path: c.path.clone(), document: doc, projected })
+    }
+    out
+}
+
+/// Projects a document's fields.
+pub fn project_fields(doc: Document, fields: Vec<FieldPath>) -> Map<str, Value> {
+    let out: Map<str, Value> = Map.new<str, Value>()
+    for i in 0..fields.len() {
+        match fields[i] {
+            .DocumentId => {}
+            .Field(segments) => {
+                if segments.len() == 1 {
+                    if doc.fields.lookup(segments[0]) is .Some(v) { out.insert(segments[0].clone(), v) }
+                } else {
+                    let .Some(v) = nested_value(doc.fields, segments) else { continue }
+                    let top: str = segments[0]
+                    let base: Map<str, Value> = match out.get_view(top) {
+                        .Some(.Map(m)) => m.view().to_owned()
+                        _ => Map.new<str, Value>()
+                    }
+                    insert_nested(mut base, segments, 1, v)
+                    out.insert(top.clone(), .Map(Box.new(base)))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn insert_nested(mut base: Map<str, Value>, segments: Vec<str>, at: u64, move value: Value) {
+    if at + 1 == segments.len() {
+        base.insert(segments[at].clone(), value)
+        return
+    }
+    let child: Map<str, Value> = match base.get_view(segments[at]) {
+        .Some(.Map(m)) => m.view().to_owned()
+        _ => Map.new<str, Value>()
+    }
+    insert_nested(mut child, segments, at + 1, value)
+    base.insert(segments[at].clone(), .Map(Box.new(child)))
+}
+
+/// Whether a sorted path list contains `path`.
+priv fn sorted_path_contains(paths: Vec<str>, path: str) -> bool {
+    let at: u64 = lower_path(paths, path)
+    at < paths.len() && paths[at] == path
+}
+
+/// Whether every conjunct of `filter` is a top-level equality or `in` lookup.
+priv fn equality_only_filter(filter: Filter) -> bool {
+    match filter {
+        .And(filters) => {
+            for i in 0..filters.len() {
+                if !equality_only_filter(filters[i]) { return false }
+            }
+            true
+        }
+        .Field(f) => {
+            let .Field(segments) = f.path else { return false }
+            if segments.len() != 1 { return false }
+            f.operator == .Equal || (f.operator == .In && f.value is .Array(_))
+        }
+        .Or(_) => false
+    }
+}
+
+/// Whether `values[j]` equals an earlier value in the list.
+priv fn value_seen(values: Vec<Value>, j: u64) -> bool {
+    for k in 0..j {
+        if compare_values(values[k], values[j]) == .Equal { break true }
+    } else { false }
+}
+
+/// Counts documents matching a conjunction of equality lookups from the
+/// indexes, without copying any bucket.
+priv fn count_equality(store: Store, collection: str, lookups: Vec<EqualityLookup>) -> Option<u64> {
+    if lookups.len() == 0 { return .None }
+    let best: u64 = 0
+    let best_len: u64 = 0
+    let first: bool = true
+    for i in 0..lookups.len() {
+        for j in 0..lookups[i].values.len() {
+            if !indexable(lookups[i].values[j]) { return .None }
+        }
+        let .Some(ix) = store.index_view(collection, lookups[i].field) else { return .None }
+        let n: u64 = 0
+        for j in 0..lookups[i].values.len() {
+            if j > 0 && value_seen(lookups[i].values, j) { continue }
+            if ix.lookup_equal_view(lookups[i].values[j]) is .Some(bucket) { n += bucket.len() }
+        }
+        if first || n < best_len {
+            best = i
+            best_len = n
+            first = false
+        }
+    }
+    if best_len == 0 { return .Some(0) }
+    if lookups.len() == 1 { return .Some(best_len) }
+    let .Some(ix) = store.index_view(collection, lookups[best].field) else { return .None }
+    let count: u64 = 0
+    for j in 0..lookups[best].values.len() {
+        if j > 0 && value_seen(lookups[best].values, j) { continue }
+        let .Some(bucket) = ix.lookup_equal_view(lookups[best].values[j]) else { continue }
+        for i in 0..bucket.len() {
+            let path: str = bucket[i]
+            let ok: bool = for m in 0..lookups.len() {
+                if m == best { continue }
+                let .Some(other) = store.index_view(collection, lookups[m].field) else { return .None }
+                let found: bool = for v in 0..lookups[m].values.len() {
+                    if other.lookup_equal_view(lookups[m].values[v]) is .Some(ob) {
+                        if sorted_path_contains(ob, path) { break true }
+                    }
+                } else { false }
+                if !found { break false }
+            } else { true }
+            if ok { count += 1 }
+        }
+    }
+    .Some(count)
+}
+
+/// Counts a query's results.
+pub fn count(store: Store, snapshot: Snapshot, query: Query) -> u64 fails { QueryError } {
+    validate_query_paths(query)?
+    // Fast path: an unfiltered, unordered, uncursored count at the latest revision.
+    if query.filter is .None && query.start is .None && query.end is .None && query.orders.len() == 0 && query.nearest is .None && snapshot.revision >= store.revision {
+        if query.scope is .Collection(collection) {
+            let n: u64 = store.collection_len(collection)
+            return apply_count_window(n, query)
+        }
+    }
+    // Fast path: equality-only filters at the latest revision count from the indexes.
+    if query.start is .None && query.end is .None && query.orders.len() == 0 && query.nearest is .None && snapshot.revision >= store.revision {
+        if query.scope is .Collection(collection) {
+            if query.filter is .Some(f) {
+                if equality_only_filter(f) {
+                    let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+                    collect_equality_lookups(f, mut lookups)
+                    if lookups.len() > 0 {
+                        if count_equality(store, collection, lookups) is .Some(n) {
+                            return apply_count_window(n, query)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let orders: Vec<Order> = normalized_orders(query)?
+    validate_cursor(query.start, orders)?
+    validate_cursor(query.end, orders)?
+    if query.nearest is .Some(nearest) {
+        let docs: Vec<QueryDocument> = execute_nearest(store, snapshot, query, nearest)?
+        return docs.len()
+    }
+    let source: CandidateSource = candidate_source(store, snapshot, query, orders)
+    let candidates: Vec<Candidate> = collect_from_source(store, snapshot, query, orders, source, false)
+    apply_count_window(candidates.len(), query)
+}
+
+priv fn apply_count_window(n: u64, query: Query) -> u64 {
+    match query.limit {
+        .Some(.First(k)) => {
+            let remaining: u64 = if n > query.offset { n - query.offset } else { 0 }
+            if remaining < k { remaining } else { k }
+        }
+        .Some(.Last(k)) => {
+            let remaining: u64 = if n > query.offset { n - query.offset } else { 0 }
+            if remaining < k { remaining } else { k }
+        }
+        .None => if n > query.offset { n - query.offset } else { 0 }
+    }
+}
+
+/// Distance calculation used by a nearest-neighbor vector query.
+@derive(Copy, Eq)
+pub enum DistanceMeasure {
+    Euclidean
+    Cosine
+    DotProduct
+}
+
+/// Vector nearest-neighbor stage applied after scope and filters.
+pub struct Nearest {
+    pub vector_field: FieldPath
+    pub query_vector: Vec<f64>
+    pub distance_measure: DistanceMeasure
+    pub limit: u64
+    pub distance_result_field: Option<FieldPath>
+    pub distance_threshold: Option<f64>
+}
+
+/// Adds a vector nearest-neighbor stage to the query.
+pub fn Query.find_nearest(mut q: Query, move vector_field: FieldPath, move query_vector: Vec<f64>, distance_measure: DistanceMeasure, limit: u64, move distance_result_field: Option<FieldPath>, distance_threshold: Option<f64>) -> () fails { QueryError } {
+    let bad_field: bool = field_path_eq(vector_field, .DocumentId)
+    let bad_result: bool = match distance_result_field {
+        .Some(f) => field_path_eq(f, .DocumentId)
+        .None => false
+    }
+    if bad_field || bad_result { fail QueryError.InvalidVectorField }
+    if query_vector.len() == 0 || query_vector.len() > 2048 { fail QueryError.InvalidQueryVectorDimension }
+    if limit == 0 || limit > 1000 { fail QueryError.InvalidVectorLimit }
+    q.nearest = .Some(Nearest {
+        vector_field
+        query_vector
+        distance_measure
+        limit
+        distance_result_field
+        distance_threshold
+    })
+}
+
+priv struct NearestCandidate {
+    priv path: str
+    priv distance: f64
+}
+
+/// The paths in the query's scope at the snapshot's revision.
+priv fn scoped_paths(store: Store, snapshot: Snapshot, query: Query) -> Vec<str> {
+    if snapshot.revision < store.revision {
+        let known: Vec<str> = store.known_paths()
+        let out: Vec<str> = Vec.new<str>()
+        for i in 0..known.len() {
+            if key_in_scope(query, known[i]) { out.push(known[i].clone()) }
+        }
+        return out
+    }
+    match query.scope {
+        .Collection(collection) => store.collection_paths(collection)
+        .CollectionGroup(id) => {
+            let all: Vec<str> = store.collection_group_paths(id)
+            if query.ancestor is .Some(_) {
+                let out: Vec<str> = Vec.new<str>()
+                for i in 0..all.len() { if key_in_scope(query, all[i]) { out.push(all[i].clone()) } }
+                return out
+            }
+            all
+        }
+        .AllDescendants => {
+            let all: Vec<str> = store.all_paths()
+            if query.ancestor is .Some(_) {
+                let out: Vec<str> = Vec.new<str>()
+                for i in 0..all.len() { if key_in_scope(query, all[i]) { out.push(all[i].clone()) } }
+                return out
+            }
+            all
+        }
+    }
+}
+
+priv fn vector_distance(doc: Document, nearest: Nearest) -> Option<f64> {
+    let .Field(segments) = nearest.vector_field else { return .None }
+    let .Some(value) = nested_value(doc.fields, segments) else { return .None }
+    let .Vector(vector) = value else { return .None }
+    if vector.len() != nearest.query_vector.len() { return .None }
+    let distance: f64 = match nearest.distance_measure {
+        .Euclidean => {
+            let norm: f64 = 0.0
+            for i in 0..vector.len() {
+                norm = norm.hypot(vector[i] - nearest.query_vector[i])
+            }
+            norm
+        }
+        .DotProduct => {
+            let sum: f64 = 0.0
+            for i in 0..vector.len() { sum += vector[i] * nearest.query_vector[i] }
+            sum
+        }
+        .Cosine => {
+            let dot: f64 = 0.0
+            let left_norm: f64 = 0.0
+            let right_norm: f64 = 0.0
+            for i in 0..vector.len() {
+                dot += vector[i] * nearest.query_vector[i]
+                left_norm += vector[i] * vector[i]
+                right_norm += nearest.query_vector[i] * nearest.query_vector[i]
+            }
+            let denominator: f64 = (left_norm * right_norm).sqrt()
+            if denominator == 0.0 { return .None }
+            1.0 - dot / denominator
+        }
+    }
+    if distance.is_finite() { .Some(distance) } else { .None }
+}
+
+priv fn threshold_matches(distance: f64, nearest: Nearest) -> bool {
+    match nearest.distance_threshold {
+        .Some(threshold) => {
+            if nearest.distance_measure == .DotProduct { distance >= threshold } else { distance <= threshold }
+        }
+        .None => true
+    }
+}
+
+priv fn compare_nearest_candidates(a: NearestCandidate, b: NearestCandidate, nearest: Nearest) -> Ordering {
+    let o: Ordering = compare_doubles(a.distance, b.distance)
+    let d: Ordering = if nearest.distance_measure == .DotProduct { o.reverse() } else { o }
+    if d != .Equal { return d }
+    compare_resource_paths(a.path, b.path)
+}
+
+priv fn projected_nearest_fields(doc: Document, projection: Option<Vec<FieldPath>>, result_field: Option<FieldPath>, distance: f64) -> Option<Map<str, Value>> {
+    if projection is .None && result_field is .None { return .None }
+    let result: Map<str, Value> = match projection {
+        .Some(fields) => project_fields(doc, fields)
+        .None => doc.fields.clone()
+    }
+    if result_field is .Some(f) {
+        match f {
+            .Field(segments) => insert_nested(mut result, segments, 0, .Double(distance))
+            .DocumentId => {}
+        }
+    }
+    .Some(result)
+}
+
+priv fn execute_nearest(store: Store, snapshot: Snapshot, query: Query, nearest: Nearest) -> Vec<QueryDocument> fails { QueryError } {
+    if query.start is .Some(_) || query.end is .Some(_) { fail QueryError.UnsupportedVectorShape }
+    if query.limit is .Some(.Last(_)) { fail QueryError.UnsupportedVectorShape }
+    let limit: u64 = match query.limit {
+        .Some(.First(n)) => if n < nearest.limit { n } else { nearest.limit }
+        .Some(.Last(_)) | .None => nearest.limit
+    }
+    let bound: u64 = query.offset + limit
+    let paths: Vec<str> = scoped_paths(store, snapshot, query)
+    let capacity: u64 = if bound < 1000 { bound } else { 1000 }
+    let candidates: Vec<NearestCandidate> = Vec.with_capacity<NearestCandidate>(capacity)
+    for i in 0..paths.len() {
+        let path: str = paths[i]
+        let .Some(doc) = store.get_view_at(snapshot.revision, path) else { continue }
+        if query.filter is .Some(f) {
+            if !filter_matches(f, store.database, path, doc) { continue }
+        }
+        let .Some(distance) = vector_distance(doc, nearest) else { continue }
+        if !threshold_matches(distance, nearest) { continue }
+        candidates.insert_top_k(NearestCandidate { path: path.clone(), distance }, bound, { a, b => compare_nearest_candidates(a, b, nearest) == .Less })
+    }
+    let out: Vec<QueryDocument> = Vec.new<QueryDocument>()
+    let start: u64 = if query.offset < candidates.len() { query.offset } else { candidates.len() }
+    let end: u64 = if start + limit < candidates.len() { start + limit } else { candidates.len() }
+    for i in start..end {
+        let c: NearestCandidate = candidates[i].clone()
+        let .Some(doc) = snapshot.get(store, c.path) else { continue }
+        let projected: Option<Map<str, Value>> = projected_nearest_fields(doc, query.projection, nearest.distance_result_field, c.distance)
+        out.push(QueryDocument { path: c.path.clone(), document: doc, projected })
+    }
+    out
+}
+
+/// Aggregation requested after query filtering, ordering, cursors, offset and limits.
+pub enum Aggregation {
+    Count { alias: str }
+    Sum { alias: str, field: FieldPath }
+    Average { alias: str, field: FieldPath }
+}
+
+/// Computes aggregation aliases using the query result set.
+pub fn aggregate(documents: Vec<QueryDocument>, aggregations: Vec<Aggregation>) -> Map<str, Value> {
+    let result: Map<str, Value> = Map.new<str, Value>()
+    for i in 0..aggregations.len() {
+        match aggregations[i] {
+            .Count { alias } => result.insert(alias.clone(), .Integer(documents.len().to_i64()))
+            .Sum { alias, field } => result.insert(alias.clone(), sum_documents(documents, field))
+            .Average { alias, field } => result.insert(alias.clone(), average_documents(documents, field))
+        }
+    }
+    result
+}
+
+priv fn sum_documents(documents: Vec<QueryDocument>, field: FieldPath) -> Value {
+    let integer_sum: i64 = 0
+    let double_sum: f64 = 0.0
+    let has_double: bool = false
+    for i in 0..documents.len() {
+        match projected_value(documents[i], field) {
+            .Some(.Integer(value)) => {
+                if !has_double {
+                    let next: Option<i64> = try { .Some(integer_sum.checked_add(value)?) } catch { std.Overflow { .. } => .None }
+                    if next is .Some(n) { integer_sum = n } else {
+                        has_double = true
+                        double_sum = integer_sum.to_f64() + value.to_f64()
+                    }
+                } else {
+                    double_sum += value.to_f64()
+                }
+            }
+            .Some(.Double(value)) => {
+                if !has_double {
+                    has_double = true
+                    double_sum = integer_sum.to_f64()
+                }
+                double_sum += value
+            }
+            _ => {}
+        }
+    }
+    if has_double { .Double(double_sum) } else { .Integer(integer_sum) }
+}
+
+priv fn average_documents(documents: Vec<QueryDocument>, field: FieldPath) -> Value {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    for i in 0..documents.len() {
+        match projected_value(documents[i], field) {
+            .Some(.Integer(value)) => { sum += value.to_f64(); count += 1 }
+            .Some(.Double(value)) => { sum += value; count += 1 }
+            _ => {}
+        }
+    }
+    if count == 0 { .Null } else { .Double(sum / count.to_f64()) }
+}
+
+priv fn projected_value(document: QueryDocument, field: FieldPath) -> Option<Value> {
+    match field {
+        .DocumentId => .None
+        .Field(segments) => nested_value(document.document.fields, segments)
+    }
+}
+
+/// A split point for a partitioned collection-group query.
+pub struct PartitionCursor {
+    pub values: Vec<Value>
+    pub before: bool
+}
+
+/// Produces deterministic split points for a supported collection-group query.
+pub fn partition(store: Store, snapshot: Snapshot, query: Query, maximum_points: u64) -> Vec<PartitionCursor> fails { QueryError } {
+    if maximum_points == 0 { fail QueryError.InvalidPartitionCount }
+    if !supported_partition_query(query) { fail QueryError.UnsupportedPartitionQuery }
+    let documents: Vec<QueryDocument> = execute(store, snapshot, query)?
+    let max_points: u64 = if documents.len() > 0 { documents.len() - 1 } else { 0 }
+    let point_count: u64 = if maximum_points < max_points { maximum_points } else { max_points }
+    if point_count == 0 { return Vec.new<PartitionCursor>() }
+    let segment_count: u64 = point_count + 1
+    let segment_size: u64 = documents.len() / segment_count
+    let remainder: u64 = documents.len() % segment_count
+    let out: Vec<PartitionCursor> = Vec.new<PartitionCursor>()
+    for point in 1..point_count + 1 {
+        let extra: u64 = if remainder < point { remainder } else { point }
+        let index: u64 = segment_size * point + extra
+        let values: Vec<Value> = [.Reference(resource_name(store.database, documents[index].path))]
+        out.push(PartitionCursor { values, before: false })
+    }
+    out
+}
+
+priv fn supported_partition_query(query: Query) -> bool {
+    let scope_ok: bool = match query.scope {
+        .CollectionGroup(_) => true
+        _ => false
+    }
+    if !scope_ok || query.ancestor is .Some(_) || query.filter is .Some(_) { return false }
+    if query.orders.len() != 1 { return false }
+    if !field_path_eq(query.orders[0].path, .DocumentId) || query.orders[0].direction != .Ascending { return false }
+    if query.start is .Some(_) || query.end is .Some(_) { return false }
+    if query.offset != 0 || query.limit is .Some(_) || query.projection is .Some(_) || query.nearest is .Some(_) { return false }
+    true
+}
+
+/// How a query's results are produced.
+@derive(Copy, Eq)
+pub enum QueryStrategy {
+    Streaming
+    IndexOrder
+    OrderedDisk
+    Buffered
+}
+
+/// Whether a query spans one collection or a collection group.
+@derive(Copy, Eq)
+pub enum IndexScope {
+    Collection
+    CollectionGroup
+}
+
+/// How a query's candidates are found.
+pub enum QueryCandidates {
+    DocumentNames { names: u64 }
+    EqualityIndex { fields: Vec<str> }
+    OrderIndex { field: str, lookups: Vec<str> }
+    CollectionScan
+    CollectionGroupScan { ancestor: Option<str> }
+    DescendantKeys { ancestor: Option<str> }
+}
+
+/// How a query would be answered, without answering it.
+pub struct QueryPlan {
+    pub target: str
+    pub scope: IndexScope
+    pub candidates: QueryCandidates
+    pub strategy: QueryStrategy
+    pub orders: Vec<Order>
+}
+
+/// Describes how `query` would run against `snapshot`.
+pub fn plan(store: Store, snapshot: Snapshot, query: Query) -> QueryPlan fails { QueryError } {
+    let orders: Vec<Order> = normalized_orders(query)?
+    validate_cursor(query.start, orders)?
+    validate_cursor(query.end, orders)?
+    let (target, scope): (str, IndexScope) = match query.scope {
+        .Collection(path) => (path.clone(), .Collection)
+        .CollectionGroup(id) => (id.clone(), .CollectionGroup)
+        .AllDescendants => {
+            let ancestor: str = match query.ancestor {
+                .Some(a) => a.clone()
+                .None => ""
+            }
+            (ancestor, .CollectionGroup)
+        }
+    }
+    let index_field: Option<str> = if snapshot.revision >= store.revision {
+        match query.scope {
+            .Collection(collection) => ordered_walk_field(store, query, orders, collection)
+            _ => .None
+        }
+    } else { .None }
+    let last_limit: bool = match query.limit {
+        .Some(.Last(_)) => true
+        _ => false
+    }
+    let strategy: QueryStrategy = if query.nearest is .None && !last_limit && is_name_ordered(orders) {
+        .Streaming
+    } else if index_field is .Some(_) {
+        .IndexOrder
+    } else {
+        .Buffered
+    }
+    let candidates: QueryCandidates = match index_field {
+        .Some(field) => {
+            let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+            if query.filter is .Some(f) { collect_equality_lookups(f, mut lookups) }
+            let fields: Vec<str> = Vec.new<str>()
+            for i in 0..lookups.len() { fields.push(lookups[i].field.clone()) }
+            .OrderIndex { field, lookups: fields }
+        }
+        .None => plan_candidates(store, snapshot, query)
+    }
+    QueryPlan { target, scope, candidates, strategy, orders }
+}
+
+priv fn plan_candidates(store: Store, snapshot: Snapshot, query: Query) -> QueryCandidates {
+    if named_candidates(query, store.database) is .Some(paths) {
+        return .DocumentNames { names: paths.len() }
+    }
+    match query.scope {
+        .Collection(collection) => {
+            let lookups: Vec<EqualityLookup> = Vec.new<EqualityLookup>()
+            if query.filter is .Some(f) { collect_equality_lookups(f, mut lookups) }
+            if lookups.len() > 0 && snapshot.revision >= store.revision {
+                if equality_candidates(store, collection, lookups) is .Some(_) {
+                    let fields: Vec<str> = Vec.new<str>()
+                    for i in 0..lookups.len() { fields.push(lookups[i].field.clone()) }
+                    return .EqualityIndex { fields }
+                }
+            }
+            .CollectionScan
+        }
+        .CollectionGroup(_) => .CollectionGroupScan { ancestor: query.ancestor.clone() }
+        .AllDescendants => .DescendantKeys { ancestor: query.ancestor.clone() }
+    }
+}
+
+/// A query's sort order and shape as a listener needs them to maintain a view incrementally.
+pub struct IncrementalQuery {
+    priv query: Query
+    priv orders: Vec<Order>
+}
+
+/// Prepares `query` for incremental maintenance; `.None` when the query's shape
+/// needs full re-evaluation on every change.
+pub fn IncrementalQuery.new(query: Query) -> Option<IncrementalQuery> fails { QueryError } {
+    if query.offset > 0 || query.nearest is .Some(_) { return .None }
+    if query.limit is .Some(.Last(_)) { return .None }
+    let orders: Vec<Order> = normalized_orders(query)?
+    .Some(IncrementalQuery { query: query.clone(), orders })
+}
+
+/// The `limit` window size, if the query has one.
+pub fn IncrementalQuery.window(q: IncrementalQuery) -> Option<u64> {
+    match q.query.limit {
+        .Some(.First(limit)) => .Some(limit)
+        .Some(.Last(_)) | .None => .None
+    }
+}
+
+/// Whether the query's scope contains `path` at all.
+pub fn IncrementalQuery.in_scope(q: IncrementalQuery, path: str) -> bool {
+    key_in_scope(q.query, path)
+}
+
+/// Whether a stored document is a result of the query, ignoring the limit window.
+pub fn IncrementalQuery.matches(q: IncrementalQuery, store: Store, path: str, doc: Document) -> bool {
+    key_in_scope(q.query, path) && candidate_matches(q.query, q.orders, store.database, path, doc)
+}
+
+/// The document's sort key; only meaningful for a matching document.
+pub fn IncrementalQuery.order_key(q: IncrementalQuery, store: Store, path: str, doc: Document) -> Vec<OrderKeyPart> {
+    match order_keys(store.database, path, doc, q.orders) {
+        .Some(keys) => keys
+        .None => Vec.new<OrderKeyPart>()
+    }
+}
+
+/// Compares two results by the query's order, ties broken by key.
+pub fn IncrementalQuery.compare(q: IncrementalQuery, a_path: str, a_keys: Vec<OrderKeyPart>, b_path: str, b_keys: Vec<OrderKeyPart>) -> Ordering {
+    compare_candidates(Candidate { path: a_path.clone(), keys: a_keys.clone() }, Candidate { path: b_path.clone(), keys: b_keys.clone() }, q.orders)
+}
+
+/// The fields visible through the query's projection, or `.None` when the whole document is visible.
+pub fn IncrementalQuery.project(q: IncrementalQuery, doc: Document) -> Option<Map<str, Value>> {
+    match q.query.projection {
+        .Some(fields) => .Some(project_fields(doc, fields))
+        .None => .None
+    }
+}

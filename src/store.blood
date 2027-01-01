@@ -1,0 +1,1298 @@
+/// Firestore document storage with MVCC snapshots, an ordered field index and a
+/// bounded change log.
+namespace fireblood;
+
+/// An immutable stored document.
+pub struct Document {
+    pub fields: Map<str, Value>
+    pub create_time: Timestamp
+    pub update_time: Timestamp
+}
+
+/// A validated document key (one database per store).
+pub struct DocumentKey {
+    pub path: str
+}
+
+/// A conditional write guard.
+@derive(Copy)
+pub enum Precondition {
+    None
+    Exists(bool)
+    UpdateTime(Timestamp)
+}
+
+/// One atomic mutation in a commit.
+pub enum Write {
+    Create { key: DocumentKey, fields: Map<str, Value> }
+    Set { key: DocumentKey, fields: Map<str, Value>, transforms: Vec<FieldTransform>, precondition: Precondition }
+    Patch { key: DocumentKey, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, precondition: Precondition }
+    Delete { key: DocumentKey, precondition: Precondition }
+    Verify { key: DocumentKey, precondition: Precondition }
+}
+
+/// Why a commit was refused.
+pub enum CommitError {
+    AlreadyExists { path: str }
+    ExistencePrecondition { path: str, expected: bool }
+    UpdateTimePrecondition { path: str, expected: Timestamp, actual: Option<Timestamp> }
+    InvalidNumericTransformOperand { path: str, field: Vec<str> }
+    InvalidPath { path: str }
+    RevisionExhausted
+    PersistenceUnavailable { message: str }
+}
+
+/// One superseded document state and the revision at which it was current.
+pub struct Version {
+    priv revision: u64
+    priv state: Option<Document>
+}
+
+/// A document's current state and its superseded versions.
+pub struct DocEntry {
+    priv current: Option<Document>
+    priv history: Vec<Version>
+    /// The revision at which `current` became the document's state.
+    priv current_revision: u64
+}
+
+/// One distinct value of a field and the documents holding it, in resource-path order.
+pub struct IndexEntry {
+    pub value: Value
+    pub paths: Vec<str>
+}
+
+/// An order-preserving index over one top-level field of one collection.
+/// Distinct values live in sorted blocks of at most `BLOCK_MAX` entries.
+pub struct FieldIndex {
+    priv blocks: Vec<Vec<IndexEntry>>
+    priv count: u64
+    priv has_maps: bool
+}
+
+/// A value bound for an ordered index walk.
+pub struct ValueBound {
+    pub value: Value
+    pub inclusive: bool
+}
+
+/// One committed document change.
+pub struct Change {
+    pub revision: u64
+    pub path: str
+    pub deleted: bool
+}
+
+/// The outcome of a commit.
+@derive(Copy)
+pub struct CommitResult {
+    pub revision: u64
+    pub changed: u64
+}
+
+/// A read view pinned to one revision.
+@derive(Copy, Eq)
+pub struct Snapshot {
+    pub revision: u64
+}
+
+/// The document store.
+pub struct Store {
+    pub database: str
+    pub revision: u64
+    priv docs: Map<str, DocEntry>
+    priv collections: Map<str, Vec<str>>
+    priv collection_groups: Map<str, Vec<str>>
+    priv indexes: Map<str, Map<str, FieldIndex>>
+    priv change_log: Vec<Change>
+    priv max_change_log: u64
+    priv change_floor: u64
+}
+
+priv const BLOCK_MAX: u64 = 256
+
+/// The collection path of a document path (`a/b/c/d` -> `a/b`).
+pub fn collection_of(path: str) -> str {
+    let at: u64 = try { path.rfind("/")? } catch { std.NotFound { .. } => return "" }
+    path[..at].clone()
+}
+
+/// The collection id of a document path (`a/b/c/d` -> `c`).
+pub fn collection_id_of(path: str) -> str {
+    let last: u64 = try { path.rfind("/")? } catch { std.NotFound { .. } => return "" }
+    let head: str = path[..last]
+    let prev: u64 = try { head.rfind("/")? } catch { std.NotFound { .. } => return head.clone() }
+    path[prev + 1..last].clone()
+}
+
+/// The document id of a document path (`a/b/c/d` -> `d`).
+pub fn document_id_of(path: str) -> str {
+    let at: u64 = try { path.rfind("/")? } catch { std.NotFound { .. } => return path.clone() }
+    path[at + 1..].clone()
+}
+
+/// The resource-name prefix of one database. `database` is `project/database`,
+/// e.g. `demo-project/(default)`.
+pub fn resource_prefix(database: str) -> str {
+    let parts: Vec<str> = database.split("/")
+    let s = "projects/"
+    if parts.len() >= 2 {
+        s.push(parts[0])
+        s.push("/databases/")
+        s.push(parts[1])
+    } else {
+        s.push(database)
+    }
+    s.push("/documents/")
+    s
+}
+
+/// The full resource name of a document path.
+pub fn resource_name(database: str, path: str) -> str {
+    let s: str = resource_prefix(database)
+    s.push(path)
+    s
+}
+
+/// The document path inside a full resource name, if it belongs to `database`.
+pub fn path_from_resource_name(database: str, name: str) -> Option<str> {
+    let prefix: str = resource_prefix(database)
+    if !name.starts_with(prefix) { return .None }
+    .Some(name[prefix.len()..].clone())
+}
+
+/// Finds the first index in a sorted path list whose path is not less than `path`.
+pub fn lower_path(paths: Vec<str>, path: str) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = paths.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if compare_document_paths(paths[mid], path) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Inserts `path` into a sorted path list, keeping resource-path order.
+/// Distinct paths that compare equal (such as `__id5__` and `__id05__`) are
+/// kept apart.
+pub fn insert_sorted_path(mut paths: Vec<str>, path: str) {
+    let n: u64 = paths.len()
+    if n == 0 || compare_document_paths(paths[n - 1], path) == .Less {
+        paths.push(path.clone())
+        return
+    }
+    let at: u64 = lower_path(paths, path)
+    if at < n && paths[at] == path { return }
+    paths.insert(at, path.clone()) ?? ()
+}
+
+/// Removes `path` from a sorted path list; answers whether it was present.
+pub fn remove_sorted_path(mut paths: Vec<str>, path: str) -> bool {
+    let n: u64 = paths.len()
+    if n > 0 && paths[n - 1] == path {
+        let _ = paths.try_remove(n - 1)
+        return true
+    }
+    let at: u64 = lower_path(paths, path)
+    if at >= n || paths[at] != path { return false }
+    let _ = paths.try_remove(at)
+    true
+}
+
+/// Whether `path` is a valid document path: an even number of non-empty
+/// segments, none a reserved `__name__` id.
+pub fn valid_document_path(path: str) -> bool {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() < 2 || parts.len() % 2 != 0 { return false }
+    for i in 0..parts.len() {
+        let seg: str = parts[i]
+        if seg.len() == 0 { return false }
+        if seg.len() >= 4 && seg.starts_with("__") && seg.ends_with("__") && numeric_resource_id(seg) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the block whose last value is not less than `value` (or the last block).
+priv fn find_block(ix: FieldIndex, value: Value) -> u64 {
+    let n: u64 = ix.blocks.len()
+    if n == 0 { return 0 }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let block: Vec<IndexEntry> = ix.blocks[mid]
+        let last: Value = block[block.len() - 1].value
+        if compare_values(last, value) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n { n - 1 } else { lo }
+}
+
+/// Finds the first entry in a block whose value is not less than `value`.
+priv fn lower_entry(block: Vec<IndexEntry>, value: Value) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = block.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if compare_values(block[mid].value, value) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Finds the first entry in a block whose value is greater than `value`.
+priv fn upper_entry(block: Vec<IndexEntry>, value: Value) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = block.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if compare_values(block[mid].value, value) != .Greater { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Creates an empty field index.
+pub fn FieldIndex.new() -> FieldIndex {
+    FieldIndex { blocks: Vec.new<Vec<IndexEntry>>(), count: 0, has_maps: false }
+}
+
+/// Whether a map value was ever seen for this field. Map values are not
+/// indexed, so index-only plans must fall back to a scan when this is set.
+pub fn FieldIndex.has_maps(ix: FieldIndex) -> bool { ix.has_maps }
+
+/// Number of distinct values in the index.
+pub fn FieldIndex.len(ix: FieldIndex) -> u64 { ix.count }
+
+priv fn FieldIndex.mark_maps(mut ix: FieldIndex) { ix.has_maps = true }
+
+/// Adds `path` under `value`, keeping values sorted and each value's paths sorted.
+pub fn FieldIndex.add(mut ix: FieldIndex, path: str, move value: Value) {
+    if ix.blocks.len() == 0 {
+        let block: Vec<IndexEntry> = Vec.new<IndexEntry>()
+        let paths: Vec<str> = Vec.with_capacity<str>(2)
+        paths.push(path.clone())
+        block.push(IndexEntry { value, paths })
+        ix.blocks.push(block)
+        ix.count += 1
+        return
+    }
+    let bi: u64 = find_block(ix, value)
+    let at: u64 = lower_entry(ix.blocks[bi], value)
+    if at < ix.blocks[bi].len() && compare_values(ix.blocks[bi][at].value, value) == .Equal {
+        insert_sorted_path(mut ix.blocks[bi][at].paths, path)
+        return
+    }
+    let paths: Vec<str> = Vec.with_capacity<str>(2)
+    paths.push(path.clone())
+    ix.blocks[bi].insert(at, IndexEntry { value, paths }) ?? ()
+    ix.count += 1
+    if ix.blocks[bi].len() > BLOCK_MAX {
+        let half: u64 = ix.blocks[bi].len() / 2
+        let right: Vec<IndexEntry> = Vec.new<IndexEntry>()
+        let n: u64 = ix.blocks[bi].len()
+        let i: u64 = half
+        while i < n {
+            let e: IndexEntry = ix.blocks[bi].pop() catch { std.NotFound { .. } => break }
+            right.push(e)
+            i += 1
+        }
+        right.reverse()
+        ix.blocks.insert(bi + 1, right) ?? ()
+    }
+}
+
+/// Removes `path` from under `value`; answers whether it was present.
+pub fn FieldIndex.remove(mut ix: FieldIndex, path: str, value: Value) -> bool {
+    if ix.blocks.len() == 0 { return false }
+    let bi: u64 = find_block(ix, value)
+    let at: u64 = lower_entry(ix.blocks[bi], value)
+    if at >= ix.blocks[bi].len() || compare_values(ix.blocks[bi][at].value, value) != .Equal {
+        return false
+    }
+    if !remove_sorted_path(mut ix.blocks[bi][at].paths, path) { return false }
+    if ix.blocks[bi][at].paths.len() == 0 {
+        let _ = ix.blocks[bi].try_remove(at)
+        ix.count -= 1
+        if ix.blocks[bi].len() == 0 { let _ = ix.blocks.try_remove(bi) }
+    }
+    true
+}
+
+/// The sorted document paths holding exactly `value`.
+pub fn FieldIndex.lookup_equal(ix: FieldIndex, value: Value) -> Vec<str> {
+    if ix.blocks.len() == 0 { return Vec.new<str>() }
+    let bi: u64 = find_block(ix, value)
+    let at: u64 = lower_entry(ix.blocks[bi], value)
+    if at < ix.blocks[bi].len() && compare_values(ix.blocks[bi][at].value, value) == .Equal {
+        return ix.blocks[bi][at].paths.clone()
+    }
+    Vec.new<str>()
+}
+
+/// The sorted document paths holding exactly `value`, borrowed from the index.
+pub fn FieldIndex.lookup_equal_view(ix: FieldIndex, value: Value) -> Option<view Vec<str>> from { ix } {
+    if ix.blocks.len() == 0 { return .None }
+    let bi: u64 = find_block(ix, value)
+    let at: u64 = lower_entry(ix.blocks[bi], value)
+    if at < ix.blocks[bi].len() && compare_values(ix.blocks[bi][at].value, value) == .Equal {
+        return .Some(ix.blocks[bi][at].paths)
+    }
+    .None
+}
+
+/// First (block, entry) position whose value satisfies the lower bound.
+priv fn lower_pos(ix: FieldIndex, bound: ValueBound) -> (u64, u64) {
+    let n: u64 = ix.blocks.len()
+    if n == 0 { return (0, 0) }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let block: Vec<IndexEntry> = ix.blocks[mid]
+        let last: Value = block[block.len() - 1].value
+        let o: Ordering = compare_values(last, bound.value)
+        let ok: bool = if bound.inclusive { o != .Less } else { o == .Greater }
+        if ok { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == n { return (n, 0) }
+    let block: Vec<IndexEntry> = ix.blocks[lo]
+    let e: u64 = if bound.inclusive { lower_entry(block, bound.value) } else { upper_entry(block, bound.value) }
+    (lo, e)
+}
+
+/// Last (block, entry) position whose value satisfies the upper bound, if any.
+priv fn upper_pos(ix: FieldIndex, bound: ValueBound) -> Option<(u64, u64)> {
+    let n: u64 = ix.blocks.len()
+    if n == 0 { return .None }
+    // First block whose first value is beyond the bound.
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let block: Vec<IndexEntry> = ix.blocks[mid]
+        let first: Value = block[0].value
+        let o: Ordering = compare_values(first, bound.value)
+        let beyond: bool = if bound.inclusive { o == .Greater } else { o != .Less }
+        if beyond { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { return .None }
+    let bi: u64 = lo - 1
+    let block: Vec<IndexEntry> = ix.blocks[bi]
+    let e: u64 = if bound.inclusive { upper_entry(block, bound.value) } else { lower_entry(block, bound.value) }
+    if e == 0 { return .None }
+    .Some((bi, e - 1))
+}
+
+/// Walks the index in value order (or reverse), collecting up to `want` paths
+/// (`want == 0` collects all) inside the optional bounds.
+pub fn FieldIndex.walk(ix: FieldIndex, lower: Option<ValueBound>, upper: Option<ValueBound>, descending: bool, want: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if ix.blocks.len() == 0 { return out }
+    if !descending {
+        let start: (u64, u64) = match lower {
+            .Some(b) => lower_pos(ix, b)
+            .None => (0, 0)
+        }
+        let bi: u64 = start.0
+        let ei: u64 = start.1
+        while bi < ix.blocks.len() {
+            let block: Vec<IndexEntry> = ix.blocks[bi]
+            while ei < block.len() {
+                let entry: IndexEntry = block[ei]
+                if upper is .Some(ub) {
+                    let o: Ordering = compare_values(entry.value, ub.value)
+                    if o == .Greater || (o == .Equal && !ub.inclusive) { return out }
+                }
+                for p in 0..entry.paths.len() {
+                    out.push(entry.paths[p].clone())
+                    if want > 0 && out.len() >= want { return out }
+                }
+                ei += 1
+            }
+            bi += 1
+            ei = 0
+        }
+    } else {
+        let start: Option<(u64, u64)> = match upper {
+            .Some(b) => upper_pos(ix, b)
+            .None => {
+                let last_bi: u64 = ix.blocks.len() - 1
+                let last_block: Vec<IndexEntry> = ix.blocks[last_bi]
+                .Some((last_bi, last_block.len() - 1))
+            }
+        }
+        let .Some(pos) = start else { return out }
+        let bi: u64 = pos.0
+        let ei: u64 = pos.1
+        loop {
+            let block: Vec<IndexEntry> = ix.blocks[bi]
+            let entry: IndexEntry = block[ei]
+            if lower is .Some(lb) {
+                let o: Ordering = compare_values(entry.value, lb.value)
+                if o == .Less || (o == .Equal && !lb.inclusive) { return out }
+            }
+            let p: u64 = entry.paths.len()
+            while p > 0 {
+                p -= 1
+                out.push(entry.paths[p].clone())
+                if want > 0 && out.len() >= want { return out }
+            }
+            if ei == 0 {
+                if bi == 0 { return out }
+                bi -= 1
+                let prev: Vec<IndexEntry> = ix.blocks[bi]
+                ei = prev.len() - 1
+            } else {
+                ei -= 1
+            }
+        }
+    }
+    out
+}
+
+/// Walks the index like `walk`, keeping only paths for which `keep` is true;
+/// `want` counts kept paths (`want == 0` collects all).
+pub fn FieldIndex.walk_where(ix: FieldIndex, lower: Option<ValueBound>, upper: Option<ValueBound>, descending: bool, want: u64, keep: |str| -> bool) -> () {
+    if ix.blocks.len() == 0 { return }
+    let kept: u64 = 0
+    if !descending {
+        let start: (u64, u64) = match lower {
+            .Some(b) => lower_pos(ix, b)
+            .None => (0, 0)
+        }
+        let bi: u64 = start.0
+        let ei: u64 = start.1
+        while bi < ix.blocks.len() {
+            let block: Vec<IndexEntry> = ix.blocks[bi]
+            while ei < block.len() {
+                let entry: IndexEntry = block[ei]
+                if upper is .Some(ub) {
+                    let o: Ordering = compare_values(entry.value, ub.value)
+                    if o == .Greater || (o == .Equal && !ub.inclusive) { return }
+                }
+                for p in 0..entry.paths.len() {
+                    if keep(entry.paths[p]) {
+                        kept += 1
+                        if want > 0 && kept >= want { return }
+                    }
+                }
+                ei += 1
+            }
+            bi += 1
+            ei = 0
+        }
+    } else {
+        let start: Option<(u64, u64)> = match upper {
+            .Some(b) => upper_pos(ix, b)
+            .None => {
+                let last_bi: u64 = ix.blocks.len() - 1
+                let last_block: Vec<IndexEntry> = ix.blocks[last_bi]
+                .Some((last_bi, last_block.len() - 1))
+            }
+        }
+        let .Some(pos) = start else { return }
+        let bi: u64 = pos.0
+        let ei: u64 = pos.1
+        loop {
+            let block: Vec<IndexEntry> = ix.blocks[bi]
+            let entry: IndexEntry = block[ei]
+            if lower is .Some(lb) {
+                let o: Ordering = compare_values(entry.value, lb.value)
+                if o == .Less || (o == .Equal && !lb.inclusive) { return }
+            }
+            let p: u64 = entry.paths.len()
+            while p > 0 {
+                p -= 1
+                if keep(entry.paths[p]) {
+                    kept += 1
+                    if want > 0 && kept >= want { return }
+                }
+            }
+            if ei == 0 {
+                if bi == 0 { return }
+                bi -= 1
+                let prev: Vec<IndexEntry> = ix.blocks[bi]
+                ei = prev.len() - 1
+            } else {
+                ei -= 1
+            }
+        }
+    }
+}
+
+/// Creates an empty store for one database.
+pub fn Store.new(database: str) -> Store {
+    Store {
+        database: database.clone()
+        revision: 0
+        docs: Map.new<str, DocEntry>()
+        collections: Map.new<str, Vec<str>>()
+        collection_groups: Map.new<str, Vec<str>>()
+        indexes: Map.new<str, Map<str, FieldIndex>>()
+        change_log: Vec.new<Change>()
+        max_change_log: 100000
+        change_floor: 0
+    }
+}
+
+/// Pins a snapshot at the store's current revision.
+pub fn Store.snapshot(s: Store) -> Snapshot {
+    Snapshot { revision: s.revision }
+}
+
+/// Whether a document currently exists.
+pub fn Store.exists(s: Store, path: str) -> bool {
+    let e: Option<view DocEntry> = s.docs.get_view(path)
+    if e is .Some(entry) {
+        return entry.current is .Some(_)
+    }
+    false
+}
+
+/// The current document at `path`, if it exists.
+pub fn Store.current_doc(s: Store, path: str) -> Option<Document> {
+    let e: Option<view DocEntry> = s.docs.get_view(path)
+    if e is .Some(entry) {
+        if entry.current is .Some(doc) { return .Some(doc.clone()) }
+    }
+    .None
+}
+
+/// The document at `path` as of `revision`.
+///
+/// History holds transitions `(revision, state)` in increasing revision order:
+/// each state became current at its revision and stayed current until the next
+/// transition. The current document is the latest transition; a deletion is a
+/// transition to `.None`.
+pub fn Store.get_at(s: Store, revision: u64, path: str) -> Option<Document> {
+    let e: Option<view DocEntry> = s.docs.get_view(path)
+    let .Some(entry) = e else { return .None }
+    if revision >= s.revision {
+        if entry.current is .Some(doc) { return .Some(doc.clone()) }
+        return .None
+    }
+    if entry.current_revision <= revision {
+        if entry.current is .Some(doc) { return .Some(doc.clone()) }
+        return .None
+    }
+    let h: Vec<Version> = entry.history
+    let i: u64 = h.len()
+    while i > 0 {
+        i -= 1
+        if h[i].revision <= revision {
+            if h[i].state is .Some(doc) { return .Some(doc.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// The document at `path` in `snapshot`.
+pub fn Snapshot.get(s: Snapshot, store: Store, path: str) -> Option<Document> {
+    store.get_at(s.revision, path)
+}
+
+/// The current document of an entry, borrowed.
+pub fn DocEntry.current_view(e: DocEntry) -> Option<view Document> {
+    match e.current {
+        .Some(doc) => .Some(doc)
+        .None => .None
+    }
+}
+
+/// The stored state of a version, borrowed.
+pub fn Version.state_view(v: Version) -> Option<view Document> {
+    match v.state {
+        .Some(doc) => .Some(doc)
+        .None => .None
+    }
+}
+
+/// The document at `path` as of `revision`, borrowed from the store.
+pub fn Store.get_view_at(s: Store, revision: u64, path: str) -> Option<view Document> from { s } {
+    match s.docs.get_view(path) {
+        .Some(entry) => {
+            if revision >= s.revision { return DocEntry.current_view(entry) }
+            if entry.current_revision <= revision { return DocEntry.current_view(entry) }
+            let h: Vec<Version> = entry.history
+            let i: u64 = h.len()
+            while i > 0 {
+                i -= 1
+                if h[i].revision <= revision { return Version.state_view(h[i]) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// The document at `path` in `snapshot`, borrowed from the store.
+pub fn Snapshot.get_view(s: Snapshot, store: Store, path: str) -> Option<view Document> from { store } {
+    store.get_view_at(s.revision, path)
+}
+
+/// The sorted document paths of one collection.
+pub fn Store.collection_paths(s: Store, collection: str) -> Vec<str> {
+    s.collections.lookup(collection) ?? Vec.new<str>()
+}
+
+/// The number of documents in one collection, without copying its path list.
+pub fn Store.collection_len(s: Store, collection: str) -> u64 {
+    match s.collections.get_view(collection) {
+        .Some(paths) => paths.len()
+        .None => 0
+    }
+}
+
+/// The sorted document paths of one collection, borrowed from the store.
+pub fn Store.collection_paths_view(s: Store, collection: str) -> Option<view Vec<str>> from { s } {
+    s.collections.get_view(collection)
+}
+
+/// The sorted document paths of one collection group.
+pub fn Store.collection_group_paths(s: Store, collection_id: str) -> Vec<str> {
+    s.collection_groups.lookup(collection_id) ?? Vec.new<str>()
+}
+
+/// The sorted document paths of one collection group, borrowed from the store.
+pub fn Store.collection_group_paths_view(s: Store, collection_id: str) -> Option<view Vec<str>> from { s } {
+    s.collection_groups.get_view(collection_id)
+}
+
+/// The ordered index of one top-level field of one collection.
+pub fn Store.index_view(s: Store, collection: str, field: str) -> Option<view FieldIndex> {
+    let c: Option<view Map<str, FieldIndex>> = s.indexes.get_view(collection)
+    if c is .Some(fields) {
+        return fields.get_view(field)
+    }
+    .None
+}
+
+/// Every current document path, in resource-path order.
+pub fn Store.all_paths(s: Store) -> Vec<str> {
+    let all: Vec<str> = Vec.new<str>()
+    s.docs.for_each { path, entry => {
+        if entry.current is .Some(_) { all.push(path.clone()) }
+    } }
+    all.sort_by { a, b => compare_document_paths(a, b) }
+    all
+}
+
+/// Every path ever stored, including deleted documents, in no particular order.
+pub fn Store.known_paths(s: Store) -> Vec<str> {
+    let all: Vec<str> = Vec.new<str>()
+    s.docs.for_each { path, _e => { all.push(path.clone()) } }
+    all
+}
+
+/// The number of live documents in the store.
+pub fn Store.document_total(s: Store) -> u64 {
+    let n: u64 = 0
+    s.collection_groups.for_each { _k, paths => { n += paths.len() } }
+    n
+}
+
+/// The retained change log.
+pub fn Store.changes(s: Store) -> Vec<Change> {
+    s.change_log.clone()
+}
+
+/// Changes recorded after `revision`, oldest first.
+pub fn Store.changes_since(s: Store, revision: u64) -> Vec<Change> {
+    let out: Vec<Change> = Vec.new<Change>()
+    for i in 0..s.change_log.len() {
+        if s.change_log[i].revision > revision { out.push(s.change_log[i].clone()) }
+    }
+    out
+}
+
+/// The number of superseded versions kept for `path`.
+pub fn Store.history_len(s: Store, path: str) -> u64 {
+    match s.docs.get_view(path) {
+        .Some(entry) => entry.history.len(),
+        .None => 0
+    }
+}
+
+/// Drops history versions superseded at or before `horizon`, keeping the state
+/// that was current at `horizon`. Deleted documents with no remaining history
+/// are forgotten. Returns the number of versions removed. Snapshots older than
+/// `horizon` are no longer readable for the affected documents.
+pub fn Store.gc(mut s: Store, horizon: u64) -> u64 {
+    let removed: u64 = 0
+    let paths: Vec<str> = Vec.new<str>()
+    s.docs.for_each { path, _ => paths.push(path.clone()) }
+    for i in 0..paths.len() {
+        let path: str = paths[i]
+        let before: u64 = match s.docs.get_view(path) {
+            .Some(entry) => entry.history.len(),
+            .None => 0
+        }
+        let _ = s.docs.modify(path, { mut entry =>
+            let kept: Vec<Version> = Vec.new<Version>()
+            let h: u64 = entry.history.len()
+            for j in 0..h {
+                // The version at j was superseded by the next transition.
+                let next_rev: u64 = if j + 1 < h { entry.history[j + 1].revision } else { entry.current_revision }
+                if next_rev > horizon { kept.push(entry.history[j].clone()) }
+            }
+            entry.history = kept
+        })
+        let after: u64 = match s.docs.get_view(path) {
+            .Some(entry) => entry.history.len(),
+            .None => 0
+        }
+        removed += before - after
+        let drop: bool = match s.docs.get_view(path) {
+            .Some(entry) => entry.current is .None && entry.history.len() == 0,
+            .None => false
+        }
+        if drop { let _ = s.docs.remove(path) }
+    }
+    removed
+}
+
+/// Map values are not indexed as a whole: their leaves are queried by path,
+/// and comparing whole maps allocates sorted key lists.
+priv fn indexable(v: Value) -> bool {
+    match v {
+        .Map(_) => false
+        _ => true
+    }
+}
+
+priv fn index_add(mut s: Store, collection: str, field: str, path: str, value: Value) {
+    if !s.indexes.contains(collection) {
+        s.indexes.insert(collection.clone(), Map.new<str, FieldIndex>())
+    }
+    if !indexable(value) {
+        let _ = s.indexes.modify(collection, { mut fields =>
+            if !fields.contains(field) {
+                fields.insert(field.clone(), FieldIndex.new())
+            }
+            let _ = fields.modify(field, { mut ix => ix.mark_maps() })
+        })
+        return
+    }
+    let _ = s.indexes.modify(collection, { mut fields =>
+        if !fields.contains(field) {
+            fields.insert(field.clone(), FieldIndex.new())
+        }
+        let _ = fields.modify(field, { mut ix => ix.add(path, value.clone()) })
+    })
+}
+
+priv fn index_remove(mut s: Store, collection: str, field: str, path: str, value: Value) {
+    if !indexable(value) { return }
+    let _ = s.indexes.modify(collection, { mut fields =>
+        let _ = fields.modify(field, { mut ix => { let _ = ix.remove(path, value) } })
+    })
+}
+
+priv fn check_precondition(exists: bool, update_time: Option<Timestamp>, path: str, pre: Precondition) -> () fails { CommitError } {
+    match pre {
+        .None => {}
+        .Exists(want) => {
+            if exists != want { fail CommitError.ExistencePrecondition { path: path.clone(), expected: want } }
+        }
+        .UpdateTime(t) => {
+            match update_time {
+                .Some(actual) => {
+                    if actual != t { fail CommitError.UpdateTimePrecondition { path: path.clone(), expected: t, actual: .Some(actual) } }
+                }
+                .None => { fail CommitError.UpdateTimePrecondition { path: path.clone(), expected: t, actual: .None } }
+            }
+        }
+    }
+}
+
+/// The state a path will have after the writes validated so far in a batch.
+priv fn pending_state(s: Store, pending: Map<str, Option<Timestamp>>, path: str) -> Option<Timestamp> {
+    match pending.lookup(path) {
+        .Some(stamp) => stamp
+        .None => match s.current_doc(path) {
+            .Some(doc) => .Some(doc.update_time)
+            .None => .None
+        }
+    }
+}
+
+priv fn apply_set(mut s: Store, path: str, move fields: Map<str, Value>, transforms: Vec<FieldTransform>, rev: u64, noop_check: bool) -> bool fails { CommitError } {
+    let collection: str = collection_of(path)
+    let commit_time: Timestamp = Timestamp { seconds: rev.to_i64(), nanos: 0 }
+    let next_fields: Map<str, Value> = fields
+    let has_transforms: bool = transforms.len() > 0
+    apply_transforms(mut next_fields, transforms, commit_time, path)?
+    if noop_check && !has_transforms {
+        if s.docs.get_view(path) is .Some(entry) {
+            if entry.current is .Some(prev) {
+                if maps_identical(prev.fields, next_fields) { return false }
+            }
+        }
+    }
+    let old_entry: Option<DocEntry> = s.docs.remove(path)
+    let (old, old_history, old_current_rev): (Option<Document>, Vec<Version>, u64) = match old_entry {
+        .Some(entry) => (entry.current, entry.history, entry.current_revision),
+        .None => (.None, Vec.new<Version>(), 0)
+    }
+    let create_time: Timestamp = match old {
+        .Some(doc) => {
+            // Only fields whose value changed leave the index.
+            doc.fields.for_each { k, v =>
+                let changed: bool = match next_fields.get_view(k) {
+                    .Some(nv) => compare_values(nv, v) != .Equal
+                    .None => true
+                }
+                if changed { index_remove(mut s, collection, k, path, v) }
+            }
+            doc.create_time
+        }
+        .None => {
+            // New document: register it in its collection and collection group.
+            if !s.collections.contains(collection) {
+                s.collections.insert(collection.clone(), Vec.new<str>())
+            }
+            let _ = s.collections.modify(collection, { mut paths => insert_sorted_path(mut paths, path) })
+            let cid: str = collection_id_of(path)
+            if !s.collection_groups.contains(cid) {
+                s.collection_groups.insert(cid.clone(), Vec.new<str>())
+            }
+            let _ = s.collection_groups.modify(cid, { mut paths => insert_sorted_path(mut paths, path) })
+            commit_time
+        }
+    }
+    next_fields.for_each { k, v =>
+        let changed: bool = match old {
+            .Some(doc) => match doc.fields.get_view(k) {
+                .Some(ov) => compare_values(ov, v) != .Equal
+                .None => true
+            }
+            .None => true
+        }
+        if changed { index_add(mut s, collection, k, path, v) }
+    }
+    let doc: Document = Document {
+        fields: next_fields
+        create_time
+        update_time: commit_time
+    }
+    let history: Vec<Version> = old_history
+    match move old {
+        .Some(prev) => history.push(Version { revision: old_current_rev, state: .Some(prev) }),
+        .None => {}
+    }
+    s.docs.insert(path.clone(), DocEntry { current: .Some(doc), history, current_revision: rev })
+    s.change_log.push(Change { revision: rev, path: path.clone(), deleted: false })
+    trim_change_log(mut s)
+    true
+}
+
+priv fn trim_change_log(mut s: Store) {
+    if s.change_log.len() > s.max_change_log {
+        let keep: u64 = s.max_change_log / 2
+        if keep > 0 {
+            let dropped: Change = s.change_log[keep - 1].clone()
+            if dropped.revision > s.change_floor { s.change_floor = dropped.revision }
+        }
+        let tail: Vec<Change> = s.change_log[keep..].to_vec()
+        s.change_log = tail
+    }
+}
+
+priv fn apply_patch(mut s: Store, path: str, fields: Map<str, Value>, update_mask: Vec<Vec<str>>, transforms: Vec<FieldTransform>, rev: u64) -> () fails { CommitError } {
+    let next_fields: Map<str, Value> = match s.current_doc(path) {
+        .Some(doc) => doc.fields
+        .None => Map.new<str, Value>()
+    }
+    for i in 0..update_mask.len() {
+        let segments: Vec<str> = update_mask[i].clone()
+        match nested_value(fields, segments) {
+            .Some(v) => set_nested_value(mut next_fields, segments, 0, v)
+            .None => delete_nested_value(mut next_fields, segments, 0)
+        }
+    }
+    let _ = apply_set(mut s, path, next_fields, transforms, rev, false)?
+}
+
+priv fn apply_delete(mut s: Store, path: str, rev: u64) -> bool {
+    let old: Option<Document> = s.current_doc(path)
+    let .Some(doc) = old else { return false }
+    let collection: str = collection_of(path)
+    doc.fields.for_each { k, v => index_remove(mut s, collection, k, path, v) }
+    let _ = s.collections.modify(collection, { mut paths => { let _ = remove_sorted_path(mut paths, path) } })
+    let cid: str = collection_id_of(path)
+    let _ = s.collection_groups.modify(cid, { mut paths => { let _ = remove_sorted_path(mut paths, path) } })
+    let _ = s.docs.modify(path, { mut entry =>
+        entry.history.push(Version { revision: entry.current_revision, state: .Some(doc.clone()) })
+        entry.history.push(Version { revision: rev, state: .None })
+        entry.current = .None
+        entry.current_revision = rev
+    })
+    s.change_log.push(Change { revision: rev, path: path.clone(), deleted: true })
+    trim_change_log(mut s)
+    true
+}
+
+/// Applies a batch of writes atomically at the next revision.
+///
+/// Writes are validated in order against the state left by earlier writes in
+/// the batch, so `[Create a, Create a]` fails and `[Delete a, Create a]`
+/// succeeds. Nothing is applied unless every write validates.
+pub fn Store.commit(mut s: Store, move writes: Vec<Write>) -> CommitResult fails { CommitError } {
+    s.validate_writes(writes)?
+    let new_rev: u64 = s.revision + 1
+    let changed: u64 = 0
+    for w in move writes {
+        match w {
+            .Create { key, fields } => {
+                let _ = apply_set(mut s, key.path, fields, Vec.new<FieldTransform>(), new_rev, false)?
+                changed += 1
+            }
+            .Set { key, fields, transforms, .. } => {
+                if apply_set(mut s, key.path, fields, transforms, new_rev, true)? { changed += 1 }
+            }
+            .Patch { key, fields, update_mask, transforms, .. } => {
+                apply_patch(mut s, key.path, fields, update_mask, transforms, new_rev)?
+                changed += 1
+            }
+            .Delete { key, .. } => {
+                if apply_delete(mut s, key.path, new_rev) { changed += 1 }
+            }
+            .Verify { .. } => {}
+        }
+    }
+    s.revision = new_rev
+    CommitResult { revision: new_rev, changed }
+}
+
+/// Validates a write set against the store without mutating it.
+pub fn Store.validate_writes(s: Store, writes: Vec<Write>) -> () fails { CommitError } {
+    if s.revision == 18446744073709551615 { fail CommitError.RevisionExhausted }
+    let new_rev: u64 = s.revision + 1
+    let commit_time: Timestamp = Timestamp { seconds: new_rev.to_i64(), nanos: 0 }
+    let pending: Map<str, Option<Timestamp>> = Map.new<str, Option<Timestamp>>()
+    for i in 0..writes.len() {
+        let path: str = write_path(writes[i])
+        if !valid_document_path(path) { fail CommitError.InvalidPath { path: path.clone() } }
+        match writes[i] {
+            .Create { key, .. } => {
+                if pending_state(s, pending, key.path) is .Some(_) {
+                    fail CommitError.AlreadyExists { path: key.path.clone() }
+                }
+                pending.insert(key.path.clone(), .Some(commit_time))
+            }
+            .Set { key, fields, precondition, transforms } => {
+                let state: Option<Timestamp> = pending_state(s, pending, key.path)
+                check_precondition(state is .Some(_), state, key.path, precondition)?
+                validate_transforms(transforms, key.path)?
+                // A no-op set leaves the stored update time in place.
+                let unchanged: bool = if transforms.len() > 0 {
+                    false
+                } else {
+                    match pending.lookup(key.path) {
+                        .Some(.None) => false,
+                        .Some(.Some(ts)) => {
+                            if ts == commit_time { false } else {
+                                match s.get_view_at(s.revision, key.path) {
+                                    .Some(doc) => maps_identical(doc.fields, fields)
+                                    .None => false
+                                }
+                            }
+                        }
+                        .None => match s.get_view_at(s.revision, key.path) {
+                            .Some(doc) => maps_identical(doc.fields, fields)
+                            .None => false
+                        }
+                    }
+                }
+                if !unchanged { pending.insert(key.path.clone(), .Some(commit_time)) }
+            }
+            .Patch { key, precondition, transforms, .. } => {
+                let state: Option<Timestamp> = pending_state(s, pending, key.path)
+                check_precondition(state is .Some(_), state, key.path, precondition)?
+                validate_transforms(transforms, key.path)?
+                pending.insert(key.path.clone(), .Some(commit_time))
+            }
+            .Delete { key, precondition } => {
+                let state: Option<Timestamp> = pending_state(s, pending, key.path)
+                check_precondition(state is .Some(_), state, key.path, precondition)?
+                pending.insert(key.path.clone(), .None)
+            }
+            .Verify { key, precondition } => {
+                let state: Option<Timestamp> = pending_state(s, pending, key.path)
+                check_precondition(state is .Some(_), state, key.path, precondition)?
+            }
+        }
+    }
+}
+
+/// Convenience: set one document with no precondition.
+pub fn Store.set(mut s: Store, path: str, move fields: Map<str, Value>) -> CommitResult fails { CommitError } {
+    if !valid_document_path(path) { fail CommitError.InvalidPath { path: path.clone() } }
+    if s.revision == 18446744073709551615 { fail CommitError.RevisionExhausted }
+    let new_rev: u64 = s.revision + 1
+    let changed: bool = apply_set(mut s, path, fields, Vec.new<FieldTransform>(), new_rev, true)?
+    s.revision = new_rev
+    CommitResult { revision: new_rev, changed: if changed { 1 } else { 0 } }
+}
+
+/// The document path a write targets.
+priv fn write_path(w: Write) -> str {
+    match w {
+        .Create { key, .. } => key.path.clone()
+        .Set { key, .. } => key.path.clone()
+        .Patch { key, .. } => key.path.clone()
+        .Delete { key, .. } => key.path.clone()
+        .Verify { key, .. } => key.path.clone()
+    }
+}
+
+/// Convenience: delete one document with no precondition.
+pub fn Store.delete(mut s: Store, path: str) -> CommitResult fails { CommitError } {
+    let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: .None }]
+    s.commit(writes)?
+}
+
+
+/// Why a snapshot could not be reconstructed.
+@derive(Copy)
+pub enum SnapshotError {
+    ResetRequired { requested: u64, oldest_available: u64 }
+    FutureRevision { requested: u64, current: u64 }
+    ReadTimeExpired { requested: Timestamp, oldest_available: Timestamp }
+}
+
+/// The result of resuming a change feed after a revision.
+pub struct ChangesSince {
+    pub changes: Vec<Change>
+    pub reset_required: bool
+    pub oldest_available: u64
+}
+
+/// A direct child document or placeholder under a parent path.
+pub struct ChildEntry {
+    pub path: str
+    pub present: bool
+}
+
+/// Approximate memory held by a store, in bytes.
+@derive(Copy)
+pub struct StoreMemoryUsage {
+    pub documents: u64
+    pub history: u64
+    pub indexes: u64
+    pub change_log: u64
+    pub total: u64
+}
+
+/// A dry run of a write set: the documents as they would be after the writes.
+pub struct WritePreview {
+    priv store: Store
+}
+
+/// Reconstructs the snapshot at `revision`.
+pub fn Store.snapshot_at(s: Store, revision: u64) -> Snapshot fails { SnapshotError } {
+    if revision > s.revision {
+        fail SnapshotError.FutureRevision { requested: revision, current: s.revision }
+    }
+    if revision < s.change_floor {
+        fail SnapshotError.ResetRequired { requested: revision, oldest_available: s.change_floor }
+    }
+    Snapshot { revision }
+}
+
+/// Reconstructs the latest snapshot whose commit timestamp is no newer than `read_time`.
+pub fn Store.snapshot_at_time(s: Store, read_time: Timestamp) -> Snapshot fails { SnapshotError } {
+    if read_time.seconds < 0 {
+        fail SnapshotError.ReadTimeExpired { requested: read_time, oldest_available: Timestamp { seconds: 0, nanos: 0 } }
+    }
+    let seconds: u64 = read_time.seconds.to_u64()
+    let revision: u64 = if seconds < s.revision { seconds } else { s.revision }
+    Snapshot { revision }
+}
+
+/// Changes recorded after `revision`, with a reset signal when the bounded log
+/// has already dropped changes the caller still needs.
+pub fn Store.changes_since_checked(s: Store, revision: u64) -> ChangesSince {
+    let reset: bool = revision < s.change_floor
+    let out: Vec<Change> = Vec.new<Change>()
+    if !reset {
+        for i in 0..s.change_log.len() {
+            if s.change_log[i].revision > revision { out.push(s.change_log[i].clone()) }
+        }
+    }
+    ChangesSince { changes: out, reset_required: reset, oldest_available: s.change_floor }
+}
+
+/// The collection ids directly under `parent` (or the root when `.None`), sorted.
+pub fn Store.direct_collection_ids(s: Store, parent: Option<str>) -> Vec<str> {
+    let prefix: str = match parent {
+        .Some(p) => {
+            let p2: str = p.clone()
+            p2.push("/")
+            p2
+        }
+        .None => ""
+    }
+    let ids: Vec<str> = Vec.new<str>()
+    let all: Vec<str> = s.all_paths()
+    for i in 0..all.len() {
+        let path: str = all[i]
+        if path.len() <= prefix.len() || !path.starts_with(prefix) { continue }
+        let rest: str = path[prefix.len()..]
+        let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { std.NotFound { .. } => .None }
+        let id: str = match slash {
+            .Some(at) => rest[0..at].clone()
+            .None => rest.clone()
+        }
+        if id.len() == 0 { continue }
+        let seen: bool = for j in 0..ids.len() {
+            if ids[j] == id { break true }
+        } else {
+            false
+        }
+        if !seen { ids.push(id) }
+    }
+    ids.sort_by { a, b => compare_str(a, b) }
+    ids
+}
+
+/// The direct children under `parent`, optionally restricted to one collection id.
+/// `present` is false for a placeholder that only exists because of subcollections.
+pub fn Store.direct_children(s: Store, parent: Option<str>, collection_id: Option<str>) -> Vec<ChildEntry> {
+    let prefix: str = match parent {
+        .Some(p) => {
+            let p2: str = p.clone()
+            p2.push("/")
+            p2
+        }
+        .None => ""
+    }
+    let base: str = match collection_id {
+        .Some(cid) => {
+            let b: str = prefix.clone()
+            b.push(cid)
+            b.push("/")
+            b
+        }
+        .None => prefix.clone()
+    }
+    let depth: u64 = match collection_id {
+        .Some(_) => 1
+        .None => 2
+    }
+    let out: Vec<ChildEntry> = Vec.new<ChildEntry>()
+    let all: Vec<str> = s.all_paths()
+    for i in 0..all.len() {
+        let path: str = all[i]
+        if path.len() <= base.len() || !path.starts_with(base) { continue }
+        let rest: str = path[base.len()..].clone()
+        let parts: Vec<str> = rest.split("/")
+        if parts.len() < depth { continue }
+        let child: str = if depth == 1 {
+            parts[0].clone()
+        } else {
+            let c: str = parts[0].clone()
+            c.push("/")
+            c.push(parts[1].clone())
+            c
+        }
+        let full: str = base.clone()
+        full.push(child)
+        let present: bool = parts.len() == depth
+        let found: bool = for j in 0..out.len() {
+            if out[j].path == full {
+                if present && !out[j].present { out[j].present = true }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { out.push(ChildEntry { path: full, present }) }
+    }
+    out.sort_by { a, b => compare_document_paths(a.path, b.path) }
+    out
+}
+
+/// The number of live documents in a collection group, optionally under one ancestor.
+pub fn Store.count_collection_group(s: Store, collection_id: str, ancestor: Option<str>) -> u64 {
+    let paths: Vec<str> = s.collection_group_paths(collection_id)
+    match ancestor {
+        .None => paths.len()
+        .Some(a) => {
+            let n: u64 = 0
+            for i in 0..paths.len() {
+                if descendant_of(paths[i], a, true) { n += 1 }
+            }
+            n
+        }
+    }
+}
+
+/// Whether the store holds any live document.
+pub fn Store.has_documents(s: Store) -> bool {
+    s.document_total() > 0
+}
+
+priv fn value_bytes(v: Value) -> u64 {
+    match v {
+        .Null => 8
+        .Boolean(_) => 8
+        .Integer(_) => 16
+        .Double(_) => 16
+        .Timestamp(_) => 24
+        .String(text) => 24 + text.len()
+        .Bytes(bytes) => 24 + bytes.len()
+        .Reference(text) => 24 + text.len()
+        .GeoPoint { .. } => 24
+        .Array(items) => {
+            let n: u64 = 24
+            for i in 0..items.len() { n += value_bytes(items[i]) }
+            n
+        }
+        .Vector(items) => 24 + items.len() * 8
+        .Map(m) => {
+            let n: u64 = 24
+            m.view().for_each { k, val => { n += 24 + k.len() + value_bytes(val) } }
+            n
+        }
+    }
+}
+
+priv fn fields_bytes(fields: Map<str, Value>) -> u64 {
+    let n: u64 = 0
+    fields.for_each { k, v => { n += 24 + k.len() + value_bytes(v) } }
+    n
+}
+
+/// Approximate memory held by the store, in bytes.
+pub fn Store.memory_usage(s: Store) -> StoreMemoryUsage {
+    let documents: u64 = 0
+    let history: u64 = 0
+    s.docs.for_each { path, entry =>
+        documents += 64 + path.len()
+        if entry.current is .Some(doc) { documents += fields_bytes(doc.fields) }
+        for i in 0..entry.history.len() {
+            history += 48
+            if entry.history[i].state is .Some(doc) { history += fields_bytes(doc.fields) }
+        }
+    }
+    let indexes: u64 = 0
+    s.indexes.for_each { _collection, fields =>
+        fields.for_each { _field, ix => { indexes += 64 + ix.len() * 96 } }
+    }
+    let change_log: u64 = s.change_log.len() * 48
+    StoreMemoryUsage { documents, history, indexes, change_log, total: documents + history + indexes + change_log }
+}
+
+/// Validates and applies `writes` to a copy of the store without mutating it.
+pub fn Store.preview_writes(s: Store, move writes: Vec<Write>, request_time: Timestamp) -> WritePreview fails { CommitError } {
+    let copy: Store = s.clone()
+    let _ = copy.commit(writes)?
+    WritePreview { store: copy }
+}
+
+/// Reads a document after applying the previewed write set.
+pub fn WritePreview.get(p: WritePreview, path: str) -> Option<Document> {
+    p.store.current_doc(path)
+}

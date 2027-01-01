@@ -1,0 +1,136 @@
+/// Server-side field transforms applied after a write's fields are set.
+namespace fireblood;
+
+/// One server-side field transform attached to a document write.
+pub struct FieldTransform {
+    pub path: Vec<str>
+    pub operation: TransformOperation
+}
+
+/// Production field-transform operations used by Firestore writes.
+pub enum TransformOperation {
+    ServerTimestamp
+    Increment(Value)
+    ArrayUnion(Vec<Value>)
+    ArrayRemove(Vec<Value>)
+    Maximum(Value)
+    Minimum(Value)
+}
+
+/// Creates a transform on a top-level field.
+pub fn transform(field_name: str, move operation: TransformOperation) -> FieldTransform {
+    FieldTransform { path: [field_name.clone()], operation }
+}
+
+/// Creates a transform on a nested field path.
+pub fn nested_transform(move segments: Vec<str>, move operation: TransformOperation) -> FieldTransform {
+    FieldTransform { path: segments, operation }
+}
+
+/// Applies one transform to `fields` at `transform_time`.
+pub fn apply_transform(mut fields: Map<str, Value>, transform: FieldTransform, transform_time: Timestamp, path: str) -> () fails { CommitError } {
+    let next: Value = match transform.operation {
+        .ServerTimestamp => .Timestamp(transform_time)
+        .Increment(operand) => {
+            if !is_numeric(operand) {
+                fail CommitError.InvalidNumericTransformOperand { path: path.clone(), field: transform.path.clone() }
+            }
+            increment_value(nested_value(fields, transform.path), operand)
+        }
+        .ArrayUnion(elements) => {
+            let result: Vec<Value> = match nested_value(fields, transform.path) {
+                .Some(.Array(values)) => values.clone(),
+                _ => Vec.new<Value>()
+            }
+            for i in 0..elements.len() {
+                let present: bool = for j in 0..result.len() {
+                    if values_equal(result[j], elements[i]) { break true }
+                } else { false }
+                if !present { result.push(elements[i].clone()) }
+            }
+            .Array(result)
+        }
+        .ArrayRemove(elements) => {
+            let current: Vec<Value> = match nested_value(fields, transform.path) {
+                .Some(.Array(values)) => values.clone(),
+                _ => Vec.new<Value>()
+            }
+            let result: Vec<Value> = Vec.new<Value>()
+            for i in 0..current.len() {
+                let remove: bool = for j in 0..elements.len() {
+                    if values_equal(current[i], elements[j]) { break true }
+                } else { false }
+                if !remove { result.push(current[i].clone()) }
+            }
+            .Array(result)
+        }
+        .Maximum(operand) => numeric_bound_value(nested_value(fields, transform.path), operand, .Less, path, transform.path)?
+        .Minimum(operand) => numeric_bound_value(nested_value(fields, transform.path), operand, .Greater, path, transform.path)?
+    }
+    set_nested_value(mut fields, transform.path, 0, next)
+}
+
+/// Rejects non-numeric operands before a commit mutates anything.
+pub fn validate_transforms(transforms: Vec<FieldTransform>, path: str) -> () fails { CommitError } {
+    for i in 0..transforms.len() {
+        match transforms[i].operation {
+            .Increment(operand) => {
+                if !is_numeric(operand) {
+                    fail CommitError.InvalidNumericTransformOperand { path: path.clone(), field: transforms[i].path.clone() }
+                }
+            }
+            .Maximum(operand) => {
+                if !is_numeric(operand) {
+                    fail CommitError.InvalidNumericTransformOperand { path: path.clone(), field: transforms[i].path.clone() }
+                }
+            }
+            .Minimum(operand) => {
+                if !is_numeric(operand) {
+                    fail CommitError.InvalidNumericTransformOperand { path: path.clone(), field: transforms[i].path.clone() }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Applies every transform in order.
+pub fn apply_transforms(mut fields: Map<str, Value>, transforms: Vec<FieldTransform>, transform_time: Timestamp, path: str) -> () fails { CommitError } {
+    for i in 0..transforms.len() {
+        apply_transform(mut fields, transforms[i].clone(), transform_time, path)?
+    }
+}
+
+priv fn is_numeric(v: Value) -> bool {
+    match v {
+        .Integer(_) | .Double(_) => true
+        _ => false
+    }
+}
+
+priv fn increment_value(current: Option<Value>, operand: Value) -> Value {
+    match (current, operand) {
+        (.Some(.Integer(left)), .Integer(right)) => .Integer(left.saturating_add(right))
+        (.Some(.Integer(left)), .Double(right)) => .Double(left.to_f64() + right)
+        (.Some(.Double(left)), .Integer(right)) => .Double(left + right.to_f64())
+        (.Some(.Double(left)), .Double(right)) => .Double(left + right)
+        (_, fresh) => fresh.clone()
+    }
+}
+
+priv fn numeric_bound_value(current: Option<Value>, operand: Value, replace_when: Ordering, path: str, field: Vec<str>) -> Value fails { CommitError } {
+    if !is_numeric(operand) {
+        fail CommitError.InvalidNumericTransformOperand { path: path.clone(), field: field.clone() }
+    }
+    let .Some(cur) = current else { return operand.clone() }
+    if !is_numeric(cur) { return operand.clone() }
+    match cur {
+        .Double(d) => if d.is_nan() { return cur.clone() },
+        _ => {}
+    }
+    match operand {
+        .Double(d) => if d.is_nan() { return operand.clone() },
+        _ => {}
+    }
+    if compare_values(cur, operand) == replace_when { operand.clone() } else { cur.clone() }
+}

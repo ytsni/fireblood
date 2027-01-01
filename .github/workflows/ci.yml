@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: blood check .
+      - name: Test
+        run: blood test .
+      - name: Lint
+        run: blood lint .
+      - name: Build benchmark
+        run: blood build --release fireblood.main -o fireblood-bench
+      - name: Smoke benchmark
+        run: ./fireblood-bench --docs 200 --queries 5

@@ -1,0 +1,313 @@
+namespace fireblood;
+
+/// Deterministic splitmix64 for the differential tests.
+@derive(Copy)
+priv struct DiffRng {
+    priv state: u64
+}
+
+priv fn DiffRng.new(seed: u64) -> DiffRng {
+    DiffRng { state: seed }
+}
+
+priv fn DiffRng.next(mut r: DiffRng) -> u64 {
+    r.state = r.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z: u64 = r.state
+    let a: u64 = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let b: u64 = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb)
+    b ^ (b >> 31)
+}
+
+priv fn below(mut rng: DiffRng, n: u64) -> u64 {
+    rng.next() % n
+}
+
+priv fn str_at(i: u64) -> str {
+    match i % 3 {
+        0 => "a",
+        1 => "b",
+        _ => "c"
+    }
+}
+
+priv fn diff_tag_at(i: u64) -> str {
+    match i % 3 {
+        0 => "x",
+        1 => "y",
+        _ => "z"
+    }
+}
+
+priv fn rand_fields(mut rng: DiffRng) -> Map<str, Value> {
+    let m: Map<str, Value> = Map.with_capacity<str, Value>(6)
+    m.insert("n", .Integer(below(mut rng, 10).to_i64()))
+    m.insert("s", .String(str_at(below(mut rng, 3))))
+    m.insert("b", .Boolean(below(mut rng, 2) == 0))
+    let tags: Vec<Value> = Vec.new<Value>()
+    let count: u64 = below(mut rng, 4)
+    for _ in 0..count {
+        tags.push(.String(diff_tag_at(below(mut rng, 3))))
+    }
+    m.insert("tags", .Array(tags))
+    let nested: Map<str, Value> = Map.with_capacity<str, Value>(1)
+    nested.insert("tier", .Integer(below(mut rng, 3).to_i64()))
+    m.insert("nested", .Map(Box.new(nested)))
+    m
+}
+
+priv fn add_random_filter(mut rng: DiffRng, mut q: Query, store: Store) {
+    let kind: u64 = below(mut rng, 20)
+    let n: i64 = below(mut rng, 10).to_i64()
+    match kind {
+        0 => {}
+        1 => q.where(eq_filter("n", .Integer(n)))
+        2 => q.where(eq_filter("s", .String(str_at(below(mut rng, 3)))))
+        3 => q.where(eq_filter("b", .Boolean(below(mut rng, 2) == 0)))
+        4 => q.where(range_filter("n", .GreaterThanOrEqual, .Integer(n)))
+        5 => q.where(range_filter("n", .LessThan, .Integer(n)))
+        6 => q.where(in_filter("s", [.String("a"), .String("b")]))
+        7 => q.where(array_contains_filter("tags", .String(diff_tag_at(below(mut rng, 3)))))
+        8 => q.where(array_contains_any_filter("tags", [.String("x"), .String("y")]))
+        9 => {
+            q.where(eq_filter("n", .Integer(n)))
+            q.where(range_filter("n", .GreaterThanOrEqual, .Integer(n)))
+        }
+        10 => {
+            q.where(eq_filter("s", .String("a")))
+            q.where(eq_filter("b", .Boolean(true)))
+        }
+        11 => q.where(any_of([eq_filter("s", .String("a")), eq_filter("s", .String("b"))]))
+        12 => {
+            let paths: Vec<str> = store.collection_paths("orders")
+            if paths.len() > 0 {
+                let p: str = paths[below(mut rng, paths.len())].clone()
+                q.where(name_filter(store.database, p))
+            }
+        }
+        13 => {
+            let paths: Vec<str> = store.collection_paths("orders")
+            if paths.len() > 0 {
+                let p1: str = paths[below(mut rng, paths.len())].clone()
+                let p2: str = paths[below(mut rng, paths.len())].clone()
+                q.where(name_in_filter(store.database, [p1, p2]))
+            }
+        }
+        14 => q.where(.Field(FieldFilter.compared(field_path(["nested", "tier"]), .Equal, .Integer(below(mut rng, 3).to_i64()))))
+        15 => q.where(range_filter("s", .GreaterThanOrEqual, .String("b")))
+        16 => q.where(range_filter("s", .NotEqual, .String("a")))
+        17 => q.where(range_filter("s", .NotIn, .Array([.String("a")])))
+        18 => {
+            let m: Map<str, Value> = Map.new<str, Value>()
+            m.insert("tier", .Integer(below(mut rng, 3).to_i64()))
+            q.where(eq_filter("nested", .Map(Box.new(m))))
+        }
+        19 => q.where(in_filter("nested", [.Integer(1), .Integer(2)]))
+        _ => {}
+    }
+}
+
+priv fn add_random_orders(mut rng: DiffRng, mut q: Query) {
+    match below(mut rng, 9) {
+        0 => {}
+        1 => q.order_by(field("n"), .Ascending)
+        2 => q.order_by(field("n"), .Descending)
+        3 => q.order_by(field("s"), .Ascending)
+        4 => {
+            q.order_by(field("n"), .Descending)
+            q.order_by(.DocumentId, .Descending)
+        }
+        5 => q.order_by(.DocumentId, .Descending)
+        6 => q.order_by(field_path(["nested", "tier"]), .Ascending)
+        7 => {
+            q.order_by(field("n"), .Ascending)
+            q.order_by(.DocumentId, .Ascending)
+        }
+        8 => q.order_by(field("nested"), .Ascending)
+        _ => {}
+    }
+}
+
+priv fn add_random_cursor(mut rng: DiffRng, mut q: Query, store: Store, snapshot: Snapshot) {
+    let orders: Vec<Order> = try { normalized_orders(q)? } catch { e => { let _ = e; Vec.new<Order>() } }
+    if orders.len() == 0 { return }
+    let paths: Vec<str> = store.collection_paths("orders")
+    if paths.len() == 0 { return }
+    let p: str = paths[below(mut rng, paths.len())].clone()
+    let .Some(doc) = store.get_view_at(snapshot.revision, p) else { return }
+    let .Some(keys) = order_keys(store.database, p, doc, orders) else { return }
+    let values: Vec<Value> = Vec.new<Value>()
+    let take: u64 = 1 + below(mut rng, keys.len())
+    for i in 0..take {
+        match keys[i] {
+            .Name => values.push(.Reference(resource_name(store.database, p)))
+            .Value(v) => values.push(v.clone())
+        }
+    }
+    match below(mut rng, 4) {
+        0 => q.start_at(values)
+        1 => q.start_after(values)
+        2 => q.end_at(values)
+        _ => q.end_before(values)
+    }
+}
+
+priv fn add_random_window(mut rng: DiffRng, mut q: Query) {
+    q.skip(below(mut rng, 4))
+    match below(mut rng, 4) {
+        0 => {}
+        1 => q.limit_first(below(mut rng, 6))
+        2 => q.limit_last(below(mut rng, 6))
+        _ => q.limit_first(1 + below(mut rng, 5))
+    }
+}
+
+/// Full scan, sort and slice: the reference for the index-backed engine.
+priv fn brute_force_paths(store: Store, snapshot: Snapshot, query: Query) -> Vec<str> fails { QueryError } {
+    let orders: Vec<Order> = normalized_orders(query)?
+    let all: Vec<str> = store.all_paths()
+    let candidates: Vec<Candidate> = Vec.new<Candidate>()
+    for i in 0..all.len() {
+        let .Some(doc) = store.get_view_at(snapshot.revision, all[i]) else { continue }
+        if !candidate_matches(query, orders, store.database, all[i], doc) { continue }
+        let .Some(keys) = order_keys(store.database, all[i], doc, orders) else { continue }
+        candidates.push(Candidate { path: all[i].clone(), keys })
+    }
+    candidates.sort_by { a, b => compare_candidates(a, b, orders) }
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = candidates.len()
+    let offset: u64 = query.offset
+    match query.limit {
+        .Some(.First(k)) => {
+            let end: u64 = if offset + k < n { offset + k } else { n }
+            let i: u64 = offset
+            while i < end { out.push(candidates[i].path.clone()); i += 1 }
+        }
+        .Some(.Last(k)) => {
+            let after: u64 = if n > offset { n - offset } else { 0 }
+            let start: u64 = offset + if after > k { after - k } else { 0 }
+            for i in start..n { out.push(candidates[i].path.clone()) }
+        }
+        .None => {
+            let i: u64 = offset
+            while i < n { out.push(candidates[i].path.clone()); i += 1 }
+        }
+    }
+    out
+}
+
+priv fn random_write(mut rng: DiffRng, mut store: Store) -> () fails { CommitError } {
+    let op: u64 = below(mut rng, 10)
+    let idx: u64 = below(mut rng, 14)
+    let path: str = "orders/d"
+    path.push_u64(idx)
+    if op < 5 {
+        let _ = store.set(path, rand_fields(mut rng))?
+    } else if op < 7 {
+        let _ = store.delete(path)?
+    } else if op == 7 {
+        let patch: Map<str, Value> = Map.new<str, Value>()
+        patch.insert("n", .Integer(below(mut rng, 10).to_i64()))
+        let writes: Vec<Write> = [Write.Patch { key: DocumentKey { path: path.clone() }, fields: patch, update_mask: [["n"]], transforms: Vec.new<FieldTransform>(), precondition: .None }]
+        let _ = store.commit(writes)?
+    } else if op == 8 {
+        let writes: Vec<Write> = [Write.Set { key: DocumentKey { path: path.clone() }, fields: rand_fields(mut rng), transforms: [transform("n", .Increment(.Integer(1)))], precondition: .None }]
+        let _ = store.commit(writes)?
+    } else {
+        let writes: Vec<Write> = [Write.Set { key: DocumentKey { path: path.clone() }, fields: rand_fields(mut rng), transforms: [transform("tags", .ArrayUnion([.String("x")]))], precondition: .None }]
+        let _ = store.commit(writes)?
+    }
+}
+
+test "randomized queries match brute force scan" {
+    let store: Store = Store.new("demo/(default)")
+    let rng: DiffRng = DiffRng.new(0x0f1e2d3c4b5a6978)
+    for i in 0..12 {
+        let path: str = "orders/d"
+        path.push_u64(i)
+        let _ = store.set(path, rand_fields(mut rng))?
+    }
+    for _ in 0..40 {
+        random_write(mut rng, mut store)?
+        for _ in 0..8 {
+            let snap: Snapshot = store.snapshot()
+            let q: Query = Query.collection("orders")?
+            add_random_filter(mut rng, mut q, store)
+            add_random_orders(mut rng, mut q)
+            add_random_cursor(mut rng, mut q, store, snap)
+            add_random_window(mut rng, mut q)
+            let got_opt: Option<Vec<str>> = try { .Some(execute_paths(store, snap, q)?) } catch { e => { let _ = e; .None } }
+            let want_opt: Option<Vec<str>> = try { .Some(brute_force_paths(store, snap, q)?) } catch { e => { let _ = e; .None } }
+            if got_opt is .None || want_opt is .None {
+                // Invalid queries (such as a name order with an inequality) must be
+                // rejected by both paths.
+                assert got_opt is .None && want_opt is .None
+                continue
+            }
+            let .Some(got) = got_opt else { continue }
+            let .Some(want) = want_opt else { continue }
+            assert got.len() == want.len()
+            for i in 0..got.len() {
+                assert got[i] == want[i]
+            }
+            let c: u64 = count(store, snap, q)?
+            assert c == want.len()
+            let docs: Vec<QueryDocument> = execute(store, snap, q)?
+            assert docs.len() == got.len()
+            for i in 0..docs.len() {
+                assert docs[i].path == got[i]
+            }
+        }
+    }
+}
+
+priv fn record_state(store: Store) -> Map<str, Option<Map<str, Value>>> {
+    let state: Map<str, Option<Map<str, Value>>> = Map.new<str, Option<Map<str, Value>>>()
+    for i in 0..14 {
+        let path: str = "orders/d"
+        path.push_u64(i)
+        match store.current_doc(path) {
+            .Some(doc) => state.insert(path.clone(), .Some(doc.fields))
+            .None => state.insert(path.clone(), .None)
+        }
+    }
+    state
+}
+
+test "randomized writes keep MVCC history consistent" {
+    let store: Store = Store.new("demo/(default)")
+    let rng: DiffRng = DiffRng.new(0x1122334455667788)
+    let states: Vec<Map<str, Option<Map<str, Value>>>> = Vec.new<Map<str, Option<Map<str, Value>>>>()
+    let revisions: Vec<u64> = Vec.new<u64>()
+    states.push(record_state(store))
+    revisions.push(store.revision)
+    for _ in 0..60 {
+        random_write(mut rng, mut store)?
+        states.push(record_state(store))
+        revisions.push(store.revision)
+    }
+    for _ in 0..200 {
+        let si: u64 = below(mut rng, states.len())
+        let pi: u64 = below(mut rng, 14)
+        let path: str = "orders/d"
+        path.push_u64(pi)
+        let rev: u64 = revisions[si]
+        let expected: Option<Map<str, Value>> = states[si].lookup(path) ?? .None
+        let actual: Option<Document> = store.get_at(rev, path)
+        match (expected, actual) {
+            (.None, .None) => {}
+            (.Some(fields), .Some(doc)) => {
+                assert maps_identical(fields, doc.fields)
+            }
+            _ => assert false
+        }
+        let snap: Snapshot = Snapshot { revision: rev }
+        let via_snap: Option<Document> = snap.get(store, path)
+        match (expected, via_snap) {
+            (.None, .None) => {}
+            (.Some(fields), .Some(doc)) => {
+                assert maps_identical(fields, doc.fields)
+            }
+            _ => assert false
+        }
+    }
+}

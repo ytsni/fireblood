@@ -1,0 +1,339 @@
+/// Shared benchmark workload: document generation, result digests, timing and
+/// JSON rendering, matching `WORKLOAD.md`.
+namespace fireblood;
+
+/// splitmix64, starting at the workload's fixed seed.
+@derive(Copy)
+pub struct SplitMix64 {
+    pub state: u64
+}
+
+/// Creates the workload generator.
+pub fn SplitMix64.new() -> SplitMix64 {
+    SplitMix64 { state: 0x123456789abcdef0 }
+}
+
+/// Advances the generator and returns the next mixed value.
+pub fn SplitMix64.next(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state.wrapping_add(0x9e3779b97f4a7c15)
+    let z: u64 = rng.state
+    let a: u64 = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let b: u64 = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb)
+    b ^ (b >> 31)
+}
+
+/// One generated document.
+pub struct GeneratedDoc {
+    pub path: str
+    pub fields: Map<str, Value>
+}
+
+priv fn status_at(i: u64) -> str {
+    match i % 4 {
+        0 => "pending",
+        1 => "paid",
+        2 => "shipped",
+        _ => "cancelled"
+    }
+}
+
+priv fn region_at(i: u64) -> str {
+    match i % 4 {
+        0 => "us",
+        1 => "eu",
+        2 => "ap",
+        _ => "sa"
+    }
+}
+
+priv fn tag_at(i: u64) -> str {
+    match i % 8 {
+        0 => "alpha",
+        1 => "beta",
+        2 => "gamma",
+        3 => "delta",
+        4 => "epsilon",
+        5 => "zeta",
+        6 => "eta",
+        _ => "theta"
+    }
+}
+
+/// Appends `x` as 16 lowercase hex digits.
+/// Appends `x` zero-padded to `width` decimal digits.
+pub fn push_pad_u64(mut out: str, x: u64, width: u64) {
+    out.push_u64_pad_start(x, width, std.text.Char(48))
+}
+
+/// Generates the `orders` documents.
+pub fn generate_orders(mut rng: SplitMix64, docs: u64, mut generated: Vec<GeneratedDoc>) {
+    for index in 0..docs {
+        let fields: Map<str, Value> = Map.with_capacity<str, Value>(10)
+        let r: u64 = rng.next()
+        let customer: str = "cust-"
+        push_pad_u64(mut customer, r % 2000, 4)
+        fields.insert("customer", .String(customer))
+        let r2: u64 = rng.next()
+        fields.insert("status", .String(status_at(r2)))
+        let r3: u64 = rng.next()
+        fields.insert("total", .Integer((r3 % 100000).to_i64()))
+        let r4: u64 = rng.next()
+        fields.insert("quantity", .Integer((1 + r4 % 20).to_i64()))
+        let r5: u64 = rng.next()
+        fields.insert("active", .Boolean(r5 % 2 == 0))
+        let r6: u64 = rng.next()
+        fields.insert("created", .Timestamp(Timestamp { seconds: 1700000000 + (r6 % 1000000).to_i64(), nanos: 0 }))
+        let r7: u64 = rng.next()
+        fields.insert("region", .String(region_at(r7)))
+        let r8: u64 = rng.next()
+        let tag_count: u64 = 1 + r8 % 5
+        let tags: Vec<Value> = Vec.with_capacity<Value>(tag_count)
+        for _ in 0..tag_count {
+            let x: u64 = rng.next()
+            tags.push(.String(tag_at(x)))
+        }
+        fields.insert("tags", .Array(tags))
+        let high: u64 = rng.next()
+        let low: u64 = rng.next()
+        let note: str = "note-"
+        push_hex_u64(mut note, high)
+        note.push("-")
+        push_hex_u64(mut note, low)
+        fields.insert("note", .String(note))
+        let tier: u64 = rng.next()
+        let code: u64 = rng.next()
+        let nested: Map<str, Value> = Map.with_capacity<str, Value>(2)
+        nested.insert("tier", .Integer((tier % 5).to_i64()))
+        let code_str: str = "c"
+        code_str.push_u64(code % 100)
+        nested.insert("code", .String(code_str))
+        fields.insert("nested", .Map(Box.new(nested)))
+        let path: str = "orders/"
+        push_pad_u64(mut path, index, 6)
+        generated.push(GeneratedDoc { path, fields })
+    }
+}
+
+/// Generates the `customers` documents.
+pub fn generate_customers(mut rng: SplitMix64, docs: u64, mut generated: Vec<GeneratedDoc>) {
+    let customers: u64 = docs / 10
+    for index in 0..customers {
+        let fields: Map<str, Value> = Map.with_capacity<str, Value>(6)
+        let name: str = "Customer "
+        name.push_u64(index)
+        fields.insert("name", .String(name))
+        fields.insert("active", .Boolean(index % 2 == 0))
+        fields.insert("tier", .Integer((index % 5).to_i64()))
+        fields.insert("region", .String(region_at(index)))
+        fields.insert("created", .Timestamp(Timestamp { seconds: 1700000000 + (index * 7).to_i64(), nanos: 0 }))
+        let tag_count: u64 = 1 + index % 3
+        let tags: Vec<Value> = Vec.with_capacity<Value>(tag_count)
+        for _ in 0..tag_count {
+            let x: u64 = rng.next()
+            tags.push(.String(tag_at(x)))
+        }
+        fields.insert("tags", .Array(tags))
+        let path: str = "customers/c"
+        push_pad_u64(mut path, index, 6)
+        generated.push(GeneratedDoc { path, fields })
+    }
+}
+
+/// Generates the `orders/{id}/items/{j}` documents.
+pub fn generate_items(mut rng: SplitMix64, docs: u64, mut generated: Vec<GeneratedDoc>) {
+    for index in 0..docs {
+        if index % 10 != 0 { continue }
+        for item in 0..3 {
+            let fields: Map<str, Value> = Map.with_capacity<str, Value>(3)
+            let sku: u64 = rng.next()
+            let sku_str: str = "sku-"
+            sku_str.push_u64(sku % 50)
+            fields.insert("sku", .String(sku_str))
+            let qty: u64 = rng.next()
+            fields.insert("qty", .Integer((1 + qty % 5).to_i64()))
+            let price: u64 = rng.next()
+            fields.insert("price", .Integer((price % 1000).to_i64()))
+            let path: str = "orders/"
+            push_pad_u64(mut path, index, 6)
+            path.push("/items/")
+            path.push_u64(item)
+            generated.push(GeneratedDoc { path, fields })
+        }
+    }
+}
+
+/// Generates every document in the workload's exact draw order.
+pub fn generate_documents(docs: u64) -> Vec<GeneratedDoc> {
+    let rng: SplitMix64 = SplitMix64.new()
+    let generated: Vec<GeneratedDoc> = Vec.with_capacity<GeneratedDoc>(docs + docs / 10 + (docs / 10) * 3)
+    generate_orders(mut rng, docs, mut generated)
+    generate_customers(mut rng, docs, mut generated)
+    generate_items(mut rng, docs, mut generated)
+    generated
+}
+
+/// FNV-1a 64-bit hasher.
+@derive(Copy)
+pub struct Fnv1a {
+    pub hash: u64
+}
+
+/// Creates an FNV-1a hasher at the offset basis.
+pub fn Fnv1a.new() -> Fnv1a {
+    Fnv1a { hash: 0xcbf29ce484222325 }
+}
+
+/// Feeds the UTF-8 bytes of `s` into the hasher.
+pub fn Fnv1a.update_str(mut h: Fnv1a, s: str) {
+    for i in 0..s.len() {
+        h.hash = h.hash ^ s.byte(i).to_u64()
+        h.hash = h.hash.wrapping_mul(0x100000001b3)
+    }
+}
+
+/// The digest as 16 lowercase hex digits.
+pub fn Fnv1a.finish(h: Fnv1a) -> str {
+    let s: str = ""
+    push_hex_u64(mut s, h.hash)
+    s
+}
+
+/// FNV-1a 64 of a string, as 16 lowercase hex digits.
+pub fn fnv_hex_str(s: str) -> str {
+    let h: Fnv1a = Fnv1a.new()
+    h.update_str(s)
+    h.finish()
+}
+
+/// One document's digest line: `path=value_key(Map(fields))\n`.
+pub fn document_line(path: str, fields: Map<str, Value>) -> str {
+    let s: str = path.clone()
+    s.push("=")
+    s.push(value_key_map(fields))
+    s.push("\n")
+    s
+}
+
+/// FNV-1a over every stored document line in resource-path order.
+pub fn store_digest(store: Store) -> str {
+    let paths: Vec<str> = store.all_paths()
+    let h: Fnv1a = Fnv1a.new()
+    for i in 0..paths.len() {
+        let .Some(doc) = store.get_view_at(store.revision, paths[i]) else { continue }
+        let line: str = document_line(paths[i], doc.fields)
+        h.update_str(line)
+    }
+    h.finish()
+}
+
+/// One shape's timing and result digest.
+pub struct ShapeReport {
+    pub name: str
+    pub runs: u64
+    pub median_ns: u64
+    pub p99_ns: u64
+    pub min_ns: u64
+    pub count: u64
+    pub digest: str
+}
+
+priv fn midpoint(a: u64, b: u64) -> u64 {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+/// Builds a shape report from the timed samples of its last run.
+pub fn finish_shape(name: str, mut times: Vec<u64>, count: u64, input: str) -> ShapeReport {
+    times.sort()
+    let runs: u64 = times.len()
+    let median_ns: u64 = if runs % 2 == 1 { times[runs / 2] } else { midpoint(times[runs / 2 - 1], times[runs / 2]) }
+    let p99_index: u64 = (99 * runs + 99) / 100 - 1
+    let p99_ns: u64 = times[p99_index]
+    let min_ns: u64 = times[0]
+    ShapeReport { name: name.clone(), runs, median_ns, p99_ns, min_ns, count, digest: fnv_hex_str(input) }
+}
+
+/// Runs one warmup and `queries` timed runs of a read-only shape.
+pub fn run_shape(name: str, queries: u64, run_once: || -> (u64, u64, str)) -> ShapeReport {
+    let _ = run_once()
+    let times: Vec<u64> = Vec.new<u64>()
+    let last_count: u64 = 0
+    let last_input: str = ""
+    for _ in 0..queries {
+        let (elapsed_ns, count, input) = run_once()
+        times.push(elapsed_ns)
+        last_count = count
+        last_input = input
+    }
+    finish_shape(name, mut times, last_count, last_input)
+}
+
+/// A full document reference in the benchmark database.
+pub fn full_ref(path: str) -> Value {
+    let s: str = "projects/demo-project/databases/(default)/documents/"
+    s.push(path)
+    .Reference(s)
+}
+
+/// A string value.
+pub fn string_value(text: str) -> Value {
+    .String(text.clone())
+}
+
+/// Documents ingested per second.
+pub fn docs_per_second(docs: u64, total_ns: u64) -> f64 {
+    if total_ns == 0 { return 0.0 }
+    docs.to_f64() * 1e9 / total_ns.to_f64()
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b < 128 { out.push_byte(b) }
+        else { out.push("?") }
+    }
+    out.push("\"")
+}
+
+/// Renders the benchmark report as one JSON object.
+pub fn render_report(implementation: str, docs: u64, written: u64, queries: u64, ingest_ns: u64, ingest_digest: str, shapes: Vec<ShapeReport>, store_digest: str) -> str {
+    let out: str = "{\"impl\":"
+    push_json_str(mut out, implementation)
+    out.push(",\"docs\":")
+    out.push_u64(docs)
+    out.push(",\"queries\":")
+    out.push_u64(queries)
+    out.push(",\"ingest\":{\"total_ns\":")
+    out.push_u64(ingest_ns)
+    out.push(",\"docs_per_s\":")
+    out.push_f64_shortest(docs_per_second(written, ingest_ns))
+    out.push(",\"digest\":")
+    push_json_str(mut out, ingest_digest)
+    out.push("},\"shapes\":[")
+    for i in 0..shapes.len() {
+        let sh: ShapeReport = shapes[i].clone()
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":")
+        push_json_str(mut out, sh.name)
+        out.push(",\"runs\":")
+        out.push_u64(sh.runs)
+        out.push(",\"median_ns\":")
+        out.push_u64(sh.median_ns)
+        out.push(",\"p99_ns\":")
+        out.push_u64(sh.p99_ns)
+        out.push(",\"min_ns\":")
+        out.push_u64(sh.min_ns)
+        out.push(",\"count\":")
+        out.push_u64(sh.count)
+        out.push(",\"digest\":")
+        push_json_str(mut out, sh.digest)
+        out.push("}")
+    }
+    out.push("],\"store_digest\":")
+    push_json_str(mut out, store_digest)
+    out.push("}")
+    out
+}

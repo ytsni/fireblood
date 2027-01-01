@@ -1,0 +1,10 @@
+.blood/
+.blood-db/
+target/
+fireblood-bench
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+.DS_Store
