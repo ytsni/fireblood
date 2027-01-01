@@ -163,10 +163,14 @@ pub fn server_enter_tenant(mut server: ServerState, project: str, database: str)
             }
         }
     }
-    let auth_in: AuthState = server.auth.remove(project.clone()) ?? auth_state_new(project)
-    let _ = std.mem.replace(mut tenant.auth, move auth_in)
-    let storage_in: StorageState = server.storage.remove(project.clone()) ?? storage_state_new(project)
-    let _ = std.mem.replace(mut tenant.storage, move storage_in)
+    match server.auth.remove(project.clone()) {
+        .Some(a) => { let _ = std.mem.replace(mut tenant.auth, move a) }
+        .None => {}
+    }
+    match server.storage.remove(project.clone()) {
+        .Some(s) => { let _ = std.mem.replace(mut tenant.storage, move s) }
+        .None => {}
+    }
     let rules_in: Ruleset = if rules_is_empty(server.rules) { rules_empty() } else { server.rules.clone() }
     let _ = std.mem.replace(mut tenant.rules, move rules_in)
     tenant
@@ -191,6 +195,9 @@ priv fn server_route_target(server: ServerState, path: str) -> (str, str) {
     }
     if segs.len() >= 8 && segs[1] == "emulator" && segs[2] == "v1" && segs[3] == "projects" && segs[5] == "databases" {
         return (segs[4].clone(), segs[6].clone())
+    }
+    if segs.len() == 5 && segs[1] == "emulator" && segs[2] == "v1" && segs[3] == "projects" && segs[4].ends_with(":export") {
+        return (segs[4][..segs[4].len() - 7].clone(), "(default)")
     }
     if segs.len() >= 6 && segs[1] == "emulator" && segs[2] == "v1" && segs[3] == "projects" {
         return (segs[4].clone(), "(default)")
@@ -2402,6 +2409,65 @@ pub fn rules_allow_explicit_update(state: EmulatorState, headers: Map<str, str>,
     }
 }
 
+priv fn parent_dir(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 { return path[..i].clone() }
+    }
+    "."
+}
+
+/// Writes a Firestore snapshot plus auth and storage state for `:export`.
+priv fn handle_export(state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    let json: std.json.Value = parse_body(body)?
+    let export_dir: str = (json.get("export_directory") ?? .Null).as_str() ?? ""
+    let export_name: str = (json.get("export_name") ?? .Null).as_str() ?? "firestore_export"
+    if export_dir.len() == 0 { fail ApiError.InvalidArgument { message: "export_directory is required" } }
+    let dir: str = "${export_dir}/${export_name}"
+    ensure_dir_tree(dir)
+    let snap_bytes: Vec<u8> = std.bytes.of_str(encode_snapshot(state.store))
+    let snap_path: str = "${dir}/firestore_export.overall_export_metadata"
+    try { std.sys.Fs.write_atomic(snap_path, snap_bytes.view_of())? } catch { e => { let _ = e; fail ApiError.Internal { message: "failed to write export" } } }
+    let auth_bytes: Vec<u8> = std.bytes.of_str(auth_state_encode(state.auth))
+    let _ = try { std.sys.Fs.write_atomic("${dir}/auth.json", auth_bytes.view_of())?; true } catch { e => { let _ = e; false } }
+    let storage_bytes: Vec<u8> = std.bytes.of_str(storage_state_encode(state.storage))
+    let _ = try { std.sys.Fs.write_atomic("${dir}/storage.json", storage_bytes.view_of())?; true } catch { e => { let _ = e; false } }
+    http_json(200, "{}")
+}
+
+/// Loads a snapshot written by `:export` into `state`, replacing its store.
+pub fn emulator_import_seed(mut state: EmulatorState, path: str) -> () needs { std.sys.Fs } fails { DiskError } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "read seed file" } }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => fail DiskError.Corrupt { message: "seed file is not UTF-8" } }
+    let store: Store = decode_snapshot(state.store.database, text)?
+    state.store = store
+    let dir: str = parent_dir(path)
+    let auth_path: str = "${dir}/auth.json"
+    let has_auth: bool = try { std.sys.Fs.exists(auth_path)? } catch { e => { let _ = e; false } }
+    if has_auth {
+        let ab: Vec<u8> = try { std.sys.Fs.read(auth_path)? } catch { e => { let _ = e; Vec.new<u8>() } }
+        let at: str = try { std.text.from_utf8_slice(ab.view_of())? } catch { e => { let _ = e; "" } }
+        if at.len() > 0 { state.auth = auth_state_decode(state.project, at) }
+    }
+    let storage_path: str = "${dir}/storage.json"
+    let has_storage: bool = try { std.sys.Fs.exists(storage_path)? } catch { e => { let _ = e; false } }
+    if has_storage {
+        let sb: Vec<u8> = try { std.sys.Fs.read(storage_path)? } catch { e => { let _ = e; Vec.new<u8>() } }
+        let st: str = try { std.text.from_utf8_slice(sb.view_of())? } catch { e => { let _ = e; "" } }
+        if st.len() > 0 { state.storage = storage_state_decode(state.project, st) }
+    }
+}
+
+/// Loads a seed export into the server's default tenant.
+pub fn server_import_seed(mut server: ServerState, path: str) -> () needs { std.sys.Fs } fails { DiskError } {
+    let key: str = "${server.default_project}/${server.default_database}"
+    let tenant_opt: Option<EmulatorState> = server.tenants.remove(key.clone())
+    let .Some(tenant) = tenant_opt else { return }
+    emulator_import_seed(mut tenant, path)?
+    server.tenants.insert(key, tenant)
+}
+
 priv fn index_resource(state: EmulatorState, ix: CompositeIndex) -> std.json.Value {
     let o = std.json.object()
     o.push("name", .Str { value: "projects/${state.project}/databases/${state.database_id}/collectionGroups/${ix.collection_group}/indexes/${ix.id}" })
@@ -2574,6 +2640,12 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs {
         return http_json(200, o.finish().encode())
     }
     let segments: Vec<str> = req.path.split("/")
+    if segments.len() == 5 && segments[1] == "emulator" && segments[2] == "v1" && segments[3] == "projects" && segments[4].ends_with(":export") {
+        let project: str = segments[4][..segments[4].len() - 7].clone()
+        if req.method != "POST" { fail ApiError.InvalidArgument { message: "export requires POST" } }
+        if project != state.project { fail ApiError.NotFound { message: "unknown project: ${project}" } }
+        return handle_export(state, req.body)?
+    }
     if segments.len() >= 8 && segments[1] == "emulator" && segments[2] == "v1" && segments[3] == "projects" && segments[5] == "databases" {
         let project: str = segments[4].clone()
         let database: str = segments[6].clone()

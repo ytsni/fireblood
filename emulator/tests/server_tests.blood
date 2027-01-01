@@ -1212,3 +1212,23 @@ test "emulator composite indexes answer multi-field ordered queries" {
         assert st7 == 200 && (listed2.get("indexes") ?? .Null).len() == 0
     }
 }
+
+test "emulator export and seed import round-trip" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}")
+        let _ = emu_server_call_auth(mut server, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-project/accounts", "{\"localId\":\"u1\",\"email\":\"a@example.com\",\"password\":\"secret123\"}", "owner")
+        let _ = emu_server_call_auth(mut server, "POST", "/v0/b/demo-project.appspot.com/o?name=a.txt&uploadType=media", "hello", "owner")
+        let (st0, _) = emu_server_call(mut server, "POST", "/emulator/v1/projects/demo-project:export", "{\"database\":\"projects/demo-project/databases/(default)\",\"export_directory\":\"/export\",\"export_name\":\"firestore_export\"}")
+        assert st0 == 200
+        let server2: ServerState = server_state_new("demo-project", "(default)", .None)?
+        server_import_seed(mut server2, "/export/firestore_export/firestore_export.overall_export_metadata")?
+        let (st1, got) = emu_server_call(mut server2, "GET", "${root}/documents/users/alice", "")
+        assert st1 == 200 && emu_field_str(got, "name") == "Alice"
+        let (st2, lookup) = emu_server_call_auth(mut server2, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-project/accounts:lookup", "{\"localId\":[\"u1\"]}", "owner")
+        assert st2 == 200 && (lookup.get("users") ?? .Null).len() == 1
+        let (st3, meta) = emu_server_call_auth(mut server2, "GET", "/v0/b/demo-project.appspot.com/o/a.txt", "", "owner")
+        assert st3 == 200 && emu_str(meta, "name") == "a.txt"
+    }
+}

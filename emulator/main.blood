@@ -4,7 +4,7 @@ namespace fireblood;
 
 priv fn emu_usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("fireblood-emulator: Firestore-compatible REST emulator")
-    std.sys.Stdio.eprintln("usage: fireblood-emulator [--host HOST] [--port PORT] [--project ID] [--database ID] [--data DIR] [--rules FILE]")
+    std.sys.Stdio.eprintln("usage: fireblood-emulator [--host HOST] [--port PORT] [--project ID] [--database ID] [--data DIR] [--rules FILE] [--seed_from_export FILE]")
     2
 }
 
@@ -29,6 +29,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     let database_id: str = "(default)"
     let data_dir: Option<str> = .None
     let rules_path: Option<str> = .None
+    let seed_path: Option<str> = .None
     let i: u64 = 0
     while i < args.len() {
         let arg: str = args[i].clone()
@@ -74,6 +75,9 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         } else if flag == "--rules" {
             if !has_value { return emu_usage() }
             rules_path = .Some(value)
+        } else if flag == "--seed_from_export" || flag == "--import" {
+            if !has_value { return emu_usage() }
+            seed_path = .Some(value)
         } else {
             return emu_usage()
         }
@@ -89,6 +93,15 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
         return 1
     } }
+    match seed_path {
+        .Some(path) => {
+            try { server_import_seed(mut state, path)? } catch { e => {
+                std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
+                return 1
+            } }
+        }
+        .None => {}
+    }
     match rules_path {
         .Some(path) => {
             let text: str = try { std.sys.Fs.read_text(path)? } catch { e => { let _ = e; std.sys.Stdio.eprintln("fireblood-emulator: cannot read rules file: ${path}"); return 1 } }
