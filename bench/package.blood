@@ -3,6 +3,6 @@ Package {
     name: "fireblood-bench"
     src: "."
     entry: "fireblood.main"
-    deps: [Dep { name: "fireblood" }]
-    caps: [.Fs, .Env, .Stdio]
+    deps: [Dep { name: "fireblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Net, .Process, .Random, .Scheduler]
 }

@@ -3,6 +3,6 @@
 Package {
     name: "fireblood"
     version: "0.1.0"
-    caps: []
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Fs, .Env]
 }

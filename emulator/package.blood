@@ -4,6 +4,10 @@ Package {
     name: "fireblood-emulator"
     src: "."
     entry: "fireblood_emulator.main"
-    deps: [Dep { name: "fireblood" }]
-    caps: [.Fs, .Env, .Stdio, .Net, .Clock]
+    deps: [
+        Dep { name: "fireblood", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Net, .Clock, .Process, .Random, .Scheduler]
 }

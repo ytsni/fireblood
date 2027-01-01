@@ -1,4 +1,10 @@
 Workspace {
     members: [".", "bench", "emulator"]
     toolchain: "0.0.29"
+    grants: [
+        Grant { via: ["grpc", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["grpc", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["grpc", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["grpc", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }
