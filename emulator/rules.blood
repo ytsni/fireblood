@@ -2009,11 +2009,12 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
             },
             .Err(e) => match e {
                 EvalError.MissingResource => {
-                    // Unknown left: a true right side still allows.
-                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    // Unknown left: a true right side still allows, and a
+                    // failing right side cannot rule out a true left side.
+                    let r: RVal = try { eval_expr(right, req, store, funcs, func_map, mut env, depth)? } catch { e => { let _ = e; RVal.Null } }
                     match r {
                         .Bool(rb) => if rb { return RVal.Bool(true) }
-                        _ => fail .Failed
+                        _ => {}
                     }
                     fail .MissingResource
                 }
@@ -2021,7 +2022,14 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
             }
         }
     }
-    let l: RVal = eval_expr(left, req, store, funcs, func_map, mut env, depth)?
+    let l: RVal = try { eval_expr(left, req, store, funcs, func_map, mut env, depth)? } catch {
+        EvalError.Failed => fail .Failed
+        EvalError.MissingResource => {
+            // Unknown left: a right side that fails on its own still denies.
+            let _ = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+            fail .MissingResource
+        }
+    }
     let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
     match op {
         .Eq => RVal.Bool(rval_equal(l, r)),
@@ -2189,7 +2197,6 @@ priv fn full_request_segments(req: RulesRequest) -> Vec<str> {
 }
 
 priv fn resource_rval(req: RulesRequest, opt_fields: Option<Map<str, Value>>, full_segs: Vec<str>) -> RVal {
-    if req.probe_resource && opt_fields is .None { return RVal.Missing }
     match opt_fields {
         .Some(fields) => {
             if req.service == "storage" {
@@ -2248,7 +2255,13 @@ priv fn base_env(req: RulesRequest, snap: Snapshot) -> Map<str, RVal> {
     query.insert("orderBy", RVal.List(order))
     request.insert("query", RVal.Map(query))
     env.insert("request", RVal.Map(request))
-    env.insert("resource", resource_rval(req, req.resource, full_segs))
+    // Only the top-level `resource` variable stands for a missing document in
+    // probe mode; `request.resource` stays null when absent.
+    let resource_val: RVal = match req.resource {
+        .None => if req.probe_resource { RVal.Missing } else { RVal.Null },
+        .Some(_) => resource_rval(req, req.resource, full_segs)
+    }
+    env.insert("resource", resource_val)
     env.insert("database", RVal.Str(req.database.clone()))
     env.insert("bucket", RVal.Str(req.bucket.clone()))
     env

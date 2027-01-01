@@ -1304,3 +1304,51 @@ service cloud.firestore {
         assert st2 == 200
     }
 }
+
+test "emulator empty list probes handle unknown operands and request.resource" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // Unknown left of || with a failing right side stays unknown, so a
+        // signed-out listener is not denied when its last document goes away.
+        let or_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if resource.data.public == true || request.auth.uid == resource.data.owner;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(or_rules)?
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st == 200
+        // A comparison whose left side is missing still evaluates the right
+        // side, so a signed-out read is denied.
+        let cmp_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if resource.data.owner == request.auth.uid;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(cmp_rules)?
+        let (st2, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st2 == 403
+        // request.resource is null on a list, not a missing resource.
+        let req_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow read, write: if request.resource.data.owner == request.auth.uid;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(req_rules)?
+        let (st3, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st3 == 403
+    }
+}

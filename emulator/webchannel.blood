@@ -139,12 +139,17 @@ priv fn webchannel_queue_to(mut server: ServerState, sid: str, payload: str) {
         // frames the client never received.
         c.history.push(frame)
         // Evict only frames that are no longer pending: a large initial
-        // snapshot must stay deliverable on the first back-channel GET.
-        while c.history.len() > 4096 && c.history.len() > c.pending.len() {
+        // snapshot must stay deliverable on the first back-channel GET. The
+        // excess is dropped in one pass so a large snapshot does not copy the
+        // history once per evicted frame under the server lock.
+        let delivered: u64 = c.history.len().saturating_sub(c.pending.len())
+        let over: u64 = c.history.len().saturating_sub(4096)
+        let evict: u64 = if over < delivered { over } else { delivered }
+        if evict > 0 {
             let kept: Vec<str> = Vec.new<str>()
-            for i in 1..c.history.len() { kept.push(c.history[i].clone()) }
+            for i in evict..c.history.len() { kept.push(c.history[i].clone()) }
             c.history = kept
-            c.history_base = c.history_base + 1
+            c.history_base = c.history_base + evict
         }
     })
 }
