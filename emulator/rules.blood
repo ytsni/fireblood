@@ -1964,14 +1964,33 @@ priv fn eval_path(segs: Vec<PathSeg>, req: RulesRequest, store: Store, funcs: Ve
     RVal.Path(out)
 }
 
+/// Turns an unresolved probe binding into a missing-resource error.
+priv fn rval_known(move v: RVal) -> RVal fails { EvalError } {
+    match v {
+        .Missing => fail .MissingResource,
+        _ => {}
+    }
+    v
+}
+
+/// Built-ins and methods cannot operate on an unresolved probe binding.
+priv fn args_known(args: Vec<RVal>) -> () fails { EvalError } {
+    for i in 0..args.len() {
+        match args[i] {
+            .Missing => fail .MissingResource,
+            _ => {}
+        }
+    }
+}
+
 priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
     if op == .And {
-        let l_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(left, req, store, funcs, func_map, mut env, depth)?) } catch { e => .Err(e) }
+        let l_res: std.Result<RVal, EvalError> = try { .Ok(rval_known(eval_expr(left, req, store, funcs, func_map, mut env, depth)?)?) } catch { e => .Err(e) }
         match l_res {
             .Ok(l) => match l {
                 .Bool(b) => {
                     if !b { return RVal.Bool(false) }
-                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    let r: RVal = rval_known(eval_expr(right, req, store, funcs, func_map, mut env, depth)?)?
                     match r {
                         .Bool(rb) => return RVal.Bool(rb),
                         _ => fail .Failed
@@ -1982,7 +2001,7 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
             .Err(e) => match e {
                 EvalError.MissingResource => {
                     // Unknown left: a false right side still denies outright.
-                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    let r: RVal = rval_known(eval_expr(right, req, store, funcs, func_map, mut env, depth)?)?
                     match r {
                         .Bool(rb) => if !rb { return RVal.Bool(false) }
                         _ => fail .Failed
@@ -1994,12 +2013,12 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
         }
     }
     if op == .Or {
-        let l_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(left, req, store, funcs, func_map, mut env, depth)?) } catch { e => .Err(e) }
+        let l_res: std.Result<RVal, EvalError> = try { .Ok(rval_known(eval_expr(left, req, store, funcs, func_map, mut env, depth)?)?) } catch { e => .Err(e) }
         match l_res {
             .Ok(l) => match l {
                 .Bool(b) => {
                     if b { return RVal.Bool(true) }
-                    let r: RVal = eval_expr(right, req, store, funcs, func_map, mut env, depth)?
+                    let r: RVal = rval_known(eval_expr(right, req, store, funcs, func_map, mut env, depth)?)?
                     match r {
                         .Bool(rb) => return RVal.Bool(rb),
                         _ => fail .Failed
@@ -2011,7 +2030,7 @@ priv fn eval_binary(op: BinOp, left: Expr, right: Expr, req: RulesRequest, store
                 EvalError.MissingResource => {
                     // Unknown left: a true right side still allows, and a
                     // failing right side cannot rule out a true left side.
-                    let r: RVal = try { eval_expr(right, req, store, funcs, func_map, mut env, depth)? } catch { e => { let _ = e; RVal.Null } }
+                    let r: RVal = try { rval_known(eval_expr(right, req, store, funcs, func_map, mut env, depth)?)? } catch { e => { let _ = e; RVal.Null } }
                     match r {
                         .Bool(rb) => if rb { return RVal.Bool(true) }
                         _ => {}
@@ -2067,7 +2086,10 @@ priv fn call_user_function(f: FuncDef, args: Vec<RVal>, req: RulesRequest, store
         local.insert(f.params[i].clone(), args[i].clone())
     }
     for i in 0..f.lets.len() {
-        let v: RVal = eval_expr(f.lets[i].value, req, store, funcs, func_map, mut local, depth + 1)?
+        let v: RVal = try { eval_expr(f.lets[i].value, req, store, funcs, func_map, mut local, depth + 1)? } catch {
+            EvalError.Failed => fail .Failed
+            EvalError.MissingResource => RVal.Missing
+        }
         local.insert(f.lets[i].name.clone(), v)
     }
     eval_expr(f.result, req, store, funcs, func_map, mut local, depth + 1)?
@@ -2084,7 +2106,13 @@ priv fn call_firestore(name: str, args: Vec<RVal>, req: RulesRequest, store: Sto
 priv fn eval_call(callee: Expr, args: Vec<Expr>, req: RulesRequest, store: Store, funcs: Vec<FuncDef>, func_map: Map<str, u64>, mut env: Map<str, RVal>, depth: u64) -> RVal fails { EvalError } {
     let argv: Vec<RVal> = Vec.new<RVal>()
     for i in 0..args.len() {
-        argv.push(eval_expr(args[i], req, store, funcs, func_map, mut env, depth)?)
+        // An argument that reads a missing resource stays unknown so the
+        // callee can still deny independently (for example on request.auth).
+        let v: RVal = try { eval_expr(args[i], req, store, funcs, func_map, mut env, depth)? } catch {
+            EvalError.Failed => fail .Failed
+            EvalError.MissingResource => RVal.Missing
+        }
+        argv.push(v)
     }
     match callee {
         .Ident(name) => {
@@ -2092,21 +2120,25 @@ priv fn eval_call(callee: Expr, args: Vec<Expr>, req: RulesRequest, store: Store
                 .Some(idx) => return call_user_function(funcs[idx], argv, req, store, funcs, func_map, mut env, depth)?,
                 .None => {}
             }
+            args_known(argv)?
             return call_global(name, argv, req, store)?
         }
         .Member { object, name } => {
             match object.view() {
                 .Ident(ns) => {
                     if ns == "timestamp" || ns == "duration" || ns == "math" || ns == "latlng" {
+                        args_known(argv)?
                         return call_namespace(ns, name, argv)?
                     }
                     if ns == "firestore" {
+                        args_known(argv)?
                         return call_firestore(name, argv, req, store)?
                     }
                 }
                 _ => {}
             }
             let recv: RVal = eval_expr(object.view(), req, store, funcs, func_map, mut env, depth)?
+            args_known(argv)?
             return rval_method(recv, name, argv)?
         }
         _ => fail .Failed
@@ -2174,6 +2206,7 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
                 } else {
                     eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?
                 },
+                .Missing => fail .MissingResource,
                 _ => fail .Failed
             }
         }
@@ -2401,6 +2434,7 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
                                 }
                                 match v {
                                     .Bool(b) => b,
+                                    .Missing => { errored = true; false }
                                     _ => false
                                 }
                             }

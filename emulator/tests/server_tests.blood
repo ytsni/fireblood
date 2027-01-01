@@ -1389,3 +1389,46 @@ service cloud.firestore {
         assert st2 == 403
     }
 }
+
+test "emulator empty list probes keep function arguments and bare bindings unknown" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let alice: str = emu_test_token("alice")
+        // A helper function still denies a signed-out caller even though its
+        // argument reads a missing resource.
+        let fn_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      function isOwner(uid) {
+        return request.auth != null && request.auth.uid == uid;
+      }
+      allow read: if isOwner(resource.data.owner);
+    }
+  }
+}
+"#
+        state.rules = rules_parse(fn_rules)?
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st == 403
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st2 == 200
+        // A bare let binding that is unknown keeps a signed-in listener alive.
+        let let_rules: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      let mine = resource.data.owner == request.auth.uid;
+      allow list: if mine && request.auth != null;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(let_rules)?
+        let (st3, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st3 == 200
+        let (st4, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st4 == 403
+    }
+}
