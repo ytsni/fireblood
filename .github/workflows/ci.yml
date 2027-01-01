@@ -105,6 +105,22 @@ jobs:
           assert st == 404, st
           print("emulator server smoke ok")
           PY
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install SDK harness
+        run: npm ci
+        working-directory: bench/emulator
+      - name: Smoke gRPC endpoints
+        run: |
+          ./fireblood-emulator --port 8080 --project demo-project > emulator-grpc.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then break; fi
+            sleep 0.1
+          done
+          FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_smoke.mjs
 
   parity:
     name: benchmark parity
