@@ -208,8 +208,10 @@ streams:
   a pool of worker tasks that serve connections concurrently. Long-lived
   connections (HTTP/2 gRPC connections, WebChannel back channels and REST
   `documents:listen`) are handed off to a separate streaming worker pool (at
-  least 16 workers) so they never starve ordinary request workers; streams
-  beyond the pool wait in the unbounded handoff queue.
+  least 16 workers) so they never starve ordinary request workers. Admission
+  is bounded to four times the pool size plus sixteen active or queued
+  streams; connections beyond that limit receive `503 Service Unavailable`
+  instead of waiting without a deadline.
 
 Transactions are stored in a map keyed by a base64 token (`tx-N`); the
 transaction is removed from the map around `execute`/`get`/`commit` calls and

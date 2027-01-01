@@ -310,3 +310,76 @@ test "webchannel listener stays alive when its last matching document is deleted
         assert std.text.contains(frames3[1], "\"targetChangeType\":\"CURRENT\"")
     }
 }
+
+test "webchannel replays unacknowledged frames on a replacement back channel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let (st0, _) = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}")
+        assert st0 == 200
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let hs_body: str = "headers=X-Goog-Api-Client%3Agl-js%2F%20fire%2F13.5.0%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        // The first back channel receives the frames but the client never
+        // acknowledges them.
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames.len() == 5
+        // A replacement back channel with AID=0 replays every frame.
+        let (seq, replay) = webchannel_attach_back_channel(mut server, sid.clone(), .Some(0))
+        assert seq > 0 && replay.len() == 5
+        assert replay[0] == frames[0] && replay[4] == frames[4]
+        // AID=2 acknowledges the first two frames and replays the rest.
+        let (seq2, replay2) = webchannel_attach_back_channel(mut server, sid.clone(), .Some(2))
+        assert seq2 > 0 && replay2.len() == 3
+        assert replay2[0] == frames[2]
+        // An AID older than the retained history drops the session.
+        let (seq3, replay3) = webchannel_attach_back_channel(mut server, sid.clone(), .Some(1))
+        assert seq3 == 0 && replay3.len() == 0
+        assert server.channels.lookup(sid.clone()) is .None
+    }
+}
+
+test "webchannel validates write handshakes, listen databases and request fields" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let wpath: str = "/google.firestore.v1.Firestore/Write/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        // The opening WriteRequest may not carry writes.
+        let bad_writes: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/users/a\",\"fields\":{}}}]}"
+        let (st, body) = wc_call(mut server, "POST", wpath, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${bad_writes}")
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames.len() == 2
+        assert std.text.contains(frames[0], "\"status\":\"INVALID_ARGUMENT\"")
+        // The opening WriteRequest may not try to resume a stream.
+        let bad_resume: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"streamId\":\"abc\"}"
+        let (st2, body2) = wc_call(mut server, "POST", wpath, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${bad_resume}")
+        assert st2 == 200
+        let sid2: str = wc_sid(body2)
+        let (frames2, _) = webchannel_take_pending(mut server, sid2.clone(), 0)
+        assert frames2.len() == 2
+        assert std.text.contains(frames2[0], "\"status\":\"FAILED_PRECONDITION\"")
+        // A Listen request may not switch the stream to another database.
+        let lpath: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let (st3, body3) = wc_call(mut server, "POST", lpath, hs_query, "headers=X%3Ay%0D%0A&count=1&ofs=0&req0___data__=${listen_json}")
+        assert st3 == 200
+        let sid3: str = wc_sid(body3)
+        let (_, _) = webchannel_take_pending(mut server, sid3.clone(), 0)
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid3}&RID=2&AID=1&zx=def&t=1"
+        let switch_json: str = "{\"database\":\"projects/demo-project/databases/other\",\"removeTarget\":1002}"
+        let (st4, _) = wc_call(mut server, "POST", lpath, fwd_query, "count=1&ofs=1&req0___data__=${switch_json}")
+        assert st4 == 200
+        let (frames4, _) = webchannel_take_pending(mut server, sid3.clone(), 0)
+        assert frames4.len() == 1
+        assert std.text.contains(frames4[0], "\"status\":\"INVALID_ARGUMENT\"")
+        // A forward batch missing a declared request field is rejected.
+        let (st5, _) = wc_call(mut server, "POST", lpath, fwd_query, "count=1&ofs=1")
+        assert st5 == 400
+    }
+}

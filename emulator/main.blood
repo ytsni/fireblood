@@ -145,16 +145,20 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     let sink: std.sync.Sink<std.os.Fd> = ch.sink()
     let stream_ch: std.sync.Channel<StreamJob> = std.sync.Channel.new(0)
     let stream_sink: std.sync.Sink<StreamJob> = stream_ch.sink()
+    // Long-lived streams (HTTP/2 gRPC connections, WebChannel back channels
+    // and REST listen) run on their own workers so they never starve request
+    // workers. Keep a floor so a small BLOOD_THREADS still allows several
+    // concurrent streams (a browser SDK opens Write and Listen).
+    let stream_workers: u64 = if workers < 16 { 16 } else { workers }
+    // Bound how many streaming connections may be active or queued; excess
+    // connections are rejected with 503 instead of waiting without a deadline.
+    let stream_limit: u64 = stream_workers * 4 + 16
+    let stream_count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
     std.sync.Channel.with_receiver(ch, { rx =>
         std.sync.Channel.with_receiver(stream_ch, { srx =>
             scope {
                 let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 defer Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t| std.tasks.Task.cancel(move t))
-                // Long-lived streams (WebChannel back channels and REST listen)
-                // run on their own workers so they never starve request workers.
-                // Keep a floor so a small BLOOD_THREADS still allows several
-                // concurrent streams (a browser SDK opens Write and Listen).
-                let stream_workers: u64 = if workers < 16 { 16 } else { workers }
                 let sw: u64 = 0
                 while sw < stream_workers {
                     let t = fork {
@@ -162,6 +166,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
                         loop {
                             let job: StreamJob = try { sr.recv()? } catch { std.sync.ChannelClosed { .. } => break }
                             serve_streaming_connection(shared, job.fd, job.request)
+                            let _ = std.sync.Shared.with_mutex(stream_count, { mut n => if n > 0 { n -= 1 } })
                             std.sys.Net.close_quiet(move job.fd)
                         }
                         std.sync.Receiver.release(move sr)
@@ -178,18 +183,28 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
                             let conn: std.os.Fd = try { r.recv()? } catch { std.sync.ChannelClosed { .. } => break }
                             match serve_connection(shared, move conn) {
                                 .Some(job) => {
-                                    match ss.send(move job) {
-                                        .Ok(_) => {}
-                                        .Err(e) => match e {
-                                            .Full { item } => {
-                                                let StreamJob { fd, request } = item
-                                                let _ = request
-                                                std.sys.Net.close_quiet(move fd)
-                                            },
-                                            .Closed { item } => {
-                                                let StreamJob { fd, request } = item
-                                                let _ = request
-                                                std.sys.Net.close_quiet(move fd)
+                                    let admitted: bool = std.sync.Shared.with_mutex(stream_count, { mut n =>
+                                        if n >= stream_limit { false } else { n += 1; true }
+                                    })
+                                    if !admitted {
+                                        let StreamJob { fd, request } = job
+                                        reject_stream_job(move fd, move request)
+                                    } else {
+                                        match ss.send(move job) {
+                                            .Ok(_) => {}
+                                            .Err(e) => match e {
+                                                .Full { item } => {
+                                                    let _ = std.sync.Shared.with_mutex(stream_count, { mut n => if n > 0 { n -= 1 } })
+                                                    let StreamJob { fd, request } = item
+                                                    let _ = request
+                                                    std.sys.Net.close_quiet(move fd)
+                                                },
+                                                .Closed { item } => {
+                                                    let _ = std.sync.Shared.with_mutex(stream_count, { mut n => if n > 0 { n -= 1 } })
+                                                    let StreamJob { fd, request } = item
+                                                    let _ = request
+                                                    std.sys.Net.close_quiet(move fd)
+                                                }
                                             }
                                         }
                                     }
@@ -220,6 +235,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Sink.release(move stream_sink)
     std.sync.Channel.close_drain(move stream_ch) { move job => std.sys.Net.close_quiet(move job.fd) }
+    std.sync.Shared.release_mutex(move stream_count)
     0
 }
 

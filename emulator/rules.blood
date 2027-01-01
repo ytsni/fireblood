@@ -778,6 +778,7 @@ priv fn parse_path_literal(mut p: Parser) -> Expr fails { RulesError } {
 @derive(Copy)
 priv enum EvalError {
     Failed
+    MissingResource
 }
 
 priv enum RVal {
@@ -1610,7 +1611,13 @@ priv fn rval_member(obj: RVal, name: str) -> RVal fails { EvalError } {
     match obj {
         .Map(m) => match m.lookup(name) {
             .Some(v) => v,
-            .None => fail .Failed
+            .None => {
+                // A probe resource carries this marker so a missing field is
+                // reported as a missing-resource error rather than a generic
+                // evaluation failure.
+                if m.lookup("__missing__") is .Some(_) { fail .MissingResource }
+                fail .Failed
+            }
         },
         .Timestamp(ts) => {
             if name == "seconds" { return RVal.Int(ts.seconds) }
@@ -1635,7 +1642,10 @@ priv fn rval_index(obj: RVal, idx: RVal) -> RVal fails { EvalError } {
     match (obj, idx) {
         (.Map(m), .Str(key)) => match m.lookup(key) {
             .Some(v) => v,
-            .None => fail .Failed
+            .None => {
+                if m.lookup("__missing__") is .Some(_) { fail .MissingResource }
+                fail .Failed
+            }
         },
         (.List(items), .Int(n)) => {
             if n < 0 || n.to_u64() >= items.len() { fail .Failed }
@@ -2309,7 +2319,10 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
     for i in 0..m.items.len() {
         match m.items[i] {
             .Let(l) => {
-                let v: RVal = try { eval_expr(l.value, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => { let_failed = true; errored = true; RVal.Null } }
+                let v: RVal = try { eval_expr(l.value, req, store, funcs, local_funcs, mut env, depth)? } catch {
+                    EvalError.Failed => { let_failed = true; RVal.Null }
+                    EvalError.MissingResource => { let_failed = true; errored = true; RVal.Null }
+                }
                 if let_failed { break }
                 let lname: str = l.name.clone()
                 let old: Option<RVal> = env.lookup(lname)
@@ -2329,7 +2342,10 @@ priv fn eval_match(m: MatchDef, prefix: Vec<MatchSeg>, req: RulesRequest, store:
                         let ok: bool = match a.condition {
                             .None => true,
                             .Some(cond) => {
-                                let v: RVal = try { eval_expr(cond, req, store, funcs, local_funcs, mut env, depth)? } catch { EvalError.Failed => { errored = true; RVal.Null } }
+                                let v: RVal = try { eval_expr(cond, req, store, funcs, local_funcs, mut env, depth)? } catch {
+                                    EvalError.Failed => RVal.Null
+                                    EvalError.MissingResource => { errored = true; RVal.Null }
+                                }
                                 match v {
                                     .Bool(b) => b,
                                     _ => false
@@ -2391,7 +2407,10 @@ priv fn eval_ruleset(file: RulesFile, req: RulesRequest, store: Store, mut error
         }
         let let_failed: bool = false
         for i in 0..svc.lets.len() {
-            let v: RVal = try { eval_expr(svc.lets[i].value, req, store, file.funcs, func_map, mut env, 0)? } catch { EvalError.Failed => { let_failed = true; errored = true; RVal.Null } }
+            let v: RVal = try { eval_expr(svc.lets[i].value, req, store, file.funcs, func_map, mut env, 0)? } catch {
+                EvalError.Failed => { let_failed = true; RVal.Null }
+                EvalError.MissingResource => { let_failed = true; errored = true; RVal.Null }
+            }
             if let_failed { break }
             env.insert(svc.lets[i].name.clone(), v)
         }
@@ -2417,12 +2436,38 @@ pub fn rules_evaluate(r: Ruleset, req: RulesRequest, store: Store) -> RulesDecis
     if ok { .Allow } else { .Deny }
 }
 
-/// Evaluates the ruleset and reports whether evaluation errored (for example
-/// because `resource` is null and the rule reads `resource.data`). Returns
-/// `(allowed, errored)`.
+/// Evaluates the ruleset with a probe resource when the request has none, and
+/// reports whether evaluation failed only because the rule read a field of a
+/// missing resource (for example `resource.data.owner`). Other evaluation
+/// errors (such as `request.auth.uid` when unauthenticated) are not reported.
+/// Returns `(allowed, missing_resource)`.
 pub fn rules_evaluate_probe(r: Ruleset, req: RulesRequest, store: Store) -> (bool, bool) {
     if r.empty { return (true, false) }
+    let probe_req: RulesRequest = RulesRequest {
+        service: req.service.clone()
+        method: req.method.clone()
+        path: req.path.clone()
+        database: req.database.clone()
+        bucket: req.bucket.clone()
+        auth: req.auth.clone()
+        resource: match req.resource.clone() {
+            .Some(fields) => .Some(fields),
+            .None => {
+                let fields: Map<str, Value> = Map.new<str, Value>()
+                fields.insert("__missing__", Value.Boolean(true))
+                .Some(fields)
+            }
+        }
+        request_resource: req.request_resource.clone()
+        pending: req.pending.clone()
+        now: req.now
+        query_limit: req.query_limit
+        query_offset: req.query_offset
+        query_order_by: req.query_order_by.clone()
+        collection_group: req.collection_group
+        snapshot: req.snapshot
+    }
     let errored: bool = false
-    let ok: bool = eval_ruleset(r.file, req, store, mut errored)
+    let ok: bool = eval_ruleset(r.file, probe_req, store, mut errored)
     (ok, errored)
 }

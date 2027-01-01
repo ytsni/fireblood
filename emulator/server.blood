@@ -1663,9 +1663,12 @@ priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.F
                 }
                 .Err(e) => {
                     if disk_clear_pending(dir) {
+                        // The clear marker is on disk but the clear did not
+                        // finish; keep memory in step and stop accepting writes
+                        // until a clear succeeds so revisions stay monotonic.
                         state.store = Store.new(state.store.database)
                         state.store.revision = keep_revision
-                        state.wal_broken = false
+                        state.wal_broken = true
                         state.transactions = Map.new<str, Transaction>()
                         state.tx_touched = Map.new<str, u64>()
                     }
@@ -2010,8 +2013,8 @@ priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: 
     // and structural denials (such as collection group queries without a
     // recursive rule) still deny.
     if docs.len() == 0 {
-        let (allowed, errored) = rules_evaluate_probe(state.rules, r, state.store)
-        if allowed || errored { return .Allow }
+        let (allowed, missing_resource) = rules_evaluate_probe(state.rules, r, state.store)
+        if allowed || missing_resource { return .Allow }
         return .Deny
     }
     for i in 0..docs.len() {
@@ -2839,6 +2842,16 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>
     }
 }
 
+/// Sends a minimal 503 response for a streaming connection rejected by
+/// admission control and closes it.
+pub fn reject_stream_job(move fd: std.os.Fd, move request: StreamRequest) needs { std.sys.Net, std.sys.Clock } {
+    let _ = request
+    let resp: str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    let deadline: u64 = std.perf.now_ns() + 1_000_000_000
+    let _ = try { http_send_all(fd, resp, deadline)?; true } catch { e => { let _ = e; false } }
+    std.sys.Net.close_quiet(move fd)
+}
+
 /// Serves a streaming connection handed off by [[serve_connection]].
 pub fn serve_streaming_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, move request: StreamRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     match request {
@@ -2859,8 +2872,7 @@ priv fn serve_connection_inner(state: view std.sync.Shared<std.sync.Mutex<Server
     if http_read_preface(fd, mut buf, read_deadline) {
         return .Some(StreamRequest.Grpc { buf })
     }
-    let req_deadline: u64 = std.perf.now_ns() + 10000000000
-    let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf, req_deadline)? } catch {
+    let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf, read_deadline)? } catch {
         HttpError.Malformed { message } => {
             let deadline: u64 = std.perf.now_ns() + 10000000000
             let _ = try { http_send_all(fd, http_render(http_error(400, message), false), deadline)?; true } catch { e => { let _ = e; false } }

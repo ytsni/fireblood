@@ -1653,6 +1653,10 @@ priv fn grpc_stream_status(mut conn: http.H2Conn, stream: u32, mut output: std.b
 
 priv fn grpc_stream_finish(mut conn: http.H2Conn, stream: u32, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>) {
     let .Some(call) = calls.lookup(stream) else { return }
+    if grpc_expired(call.deadline) {
+        grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.DeadlineExceeded, "deadline exceeded"))
+        return
+    }
     if call.buffer.len() != 0 {
         grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.internal("Encountered end-of-stream mid-frame"))
         return
@@ -1794,9 +1798,17 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
     let write_count: u64 = writes.len()
     let .Some(call_state) = calls.lookup(stream) else { return }
     let token_in: str = (req.get("streamToken") ?? .Null).as_str() ?? ""
-    if !call_state.write_started && token_in.len() > 0 {
-        grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.FailedPrecondition, "Write stream resume is not supported"))
-        return
+    if !call_state.write_started {
+        // The opening WriteRequest must name the database, carry no writes and
+        // must not try to resume an existing stream.
+        if token_in.len() > 0 || stream_id_in.len() > 0 {
+            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.FailedPrecondition, "Write stream resume is not supported"))
+            return
+        }
+        if database_in.len() == 0 || write_count > 0 {
+            grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "the first WriteRequest must name the database and carry no writes"))
+            return
+        }
     }
     let database: str = if database_in.len() > 0 { database_in } else { call_state.database.clone() }
     let first: bool = !call_state.write_started
@@ -1839,10 +1851,15 @@ priv fn grpc_write_message(state: view std.sync.Shared<std.sync.Mutex<ServerStat
 priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, mut conn: http.H2Conn, stream: u32, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, payload: Vec<u8>, call: GrpcCall) needs { std.sys.Fs, std.sys.Clock } {
     let req: std.json.Value = try { pb_decode_listen_request(payload)? } catch { e => { let _ = e; grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.internal("invalid ListenRequest")); return } }
     let database_in: str = (req.get("database") ?? .Null).as_str() ?? ""
-    let database: str = if database_in.len() > 0 { database_in } else { match calls.lookup(stream) {
+    let existing_db: str = match calls.lookup(stream) {
         .Some(c) => c.database.clone(),
         .None => ""
-    } }
+    }
+    if database_in.len() > 0 && existing_db.len() > 0 && database_in != existing_db {
+        grpc_stream_status(mut conn, stream, mut output, mut calls, grpc.Status.new(.InvalidArgument, "database does not match the stream"))
+        return
+    }
+    let database: str = if database_in.len() > 0 { database_in } else { existing_db }
     if database.len() > 0 {
         let _ = calls.modify(stream, { mut c => { c.database = database.clone() } })
     }
@@ -1865,6 +1882,9 @@ priv fn grpc_listen_message(state: view std.sync.Shared<std.sync.Mutex<ServerSta
         return
     }
     let .Some(target) = req.get_view("addTarget") else { return }
+    // Catch existing targets up to the current revision before the new target
+    // announces a stream-wide read time.
+    grpc_poll_streams(state, mut conn, mut output, mut calls)
     let target_json: std.json.Value = target.to_owned()
     let target_id: u32 = 0
     match target_json.get_view("targetId") {
@@ -2083,7 +2103,8 @@ priv fn grpc_poll_streams(state: view std.sync.Shared<std.sync.Mutex<ServerState
                     // Internal existence check: admin bypass so a deleted document
                     // is reported as documentDelete even when rules read resource.data.
                     let admin_ctx: GrpcCall = GrpcCall { deadline: ctx.deadline, auth: "Bearer owner", encoding: ctx.encoding }
-                    let (st, _) = grpc_rest_call(state, "GET", "/v1/${path}", "", Vec.new<u8>(), admin_ctx)
+                    let read_time: str = format_timestamp(Timestamp { seconds: current_rev.to_i64(), nanos: 0 })
+                    let (st, _) = grpc_rest_call(state, "GET", "/v1/${path}", "readTime=${read_time}", Vec.new<u8>(), admin_ctx)
                     let resp = std.json.object()
                     if st == 404 {
                         let dd = std.json.object()

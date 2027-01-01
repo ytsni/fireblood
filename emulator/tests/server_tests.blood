@@ -1244,13 +1244,39 @@ test "emulator disk clear keeps revisions monotonic and recovers writes" {
         assert st == 200
         let (st1, _) = emu_call(mut state, "DELETE", emu_clear_path(), "")
         assert st1 == 200
+        assert state.store.revision == 2
         let (st2, _) = emu_call(mut state, "POST", "${root}/documents/users?documentId=after", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}")
         assert st2 == 200
         // Reopening replays the post-clear WAL record onto the cleared snapshot.
         let reopened: EmulatorState = emulator_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        assert reopened.store.revision == 3
         let (st3, got) = emu_call(mut reopened, "GET", "${root}/documents/users/after", "")
         assert st3 == 200 && emu_field_int(got, "n") == 2
         let (st4, _) = emu_call(mut reopened, "GET", "${root}/documents/users/before", "")
         assert st4 == 404
+    }
+}
+
+test "emulator empty list rules deny unrelated evaluation errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if request.auth.uid == 'alice';
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        // Unauthenticated: request.auth is null, so reading request.auth.uid
+        // fails; the empty result must stay denied.
+        let (st, _) = emu_call(mut state, "GET", "${root}/documents/notes", "")
+        assert st == 403
+        let alice: str = emu_test_token("alice")
+        let (st2, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st2 == 200
     }
 }

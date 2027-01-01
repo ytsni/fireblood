@@ -199,9 +199,13 @@ library. This page lists what is covered and what is not yet implemented.
   with `headers`/`count`/`ofs`/`reqN___data__` form fields, length-prefixed
   JSON frames, long-lived back-channel GET, forward POSTs, `noop` heartbeats
   and `TYPE=terminate`. The `Authorization` header encoded in the `headers`
-  form field is used for security rules. Verified with the browser build of
-  `firebase` 13.5.1 (`setDoc`, `getDocs`, `onSnapshot` on documents and
-  queries, concurrent listeners).
+  form field is used for security rules. A replacement back channel replays
+  every frame the client has not acknowledged (`AID`) from a bounded history,
+  so a dropped connection does not lose responses or re-run writes. The
+  opening `WriteRequest` must name the database, carry no writes and not try
+  to resume a stream; a `Listen` stream is bound to the database it started
+  with. Verified with the browser build of `firebase` 13.5.1 (`setDoc`,
+  `getDocs`, `onSnapshot` on documents and queries, concurrent listeners).
 - REST `documents:write` accepts `{streamId, writes, streamToken}` and returns
   a `WriteResponse` JSON object (`streamId`, `streamToken`, `writeResults`,
   `commitTime`); REST `documents:listen` streams newline-delimited
