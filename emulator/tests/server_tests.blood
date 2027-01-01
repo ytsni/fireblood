@@ -1064,3 +1064,90 @@ test "emulator persists auth and storage state across restarts" {
         assert gen1 != gen2
     }
 }
+
+priv fn emu_server_call(mut server: ServerState, method: str, path: str, body: str) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let resp: HttpResponse = try { route_server(mut server, emu_req(method, path, body))? } catch { e => api_error_response(e) }
+    let parsed: std.json.Value = if resp.body.len() == 0 { .Null } else { std.json.decode<std.json.Value>(resp.body) ?? .Null }
+    (resp.status, parsed)
+}
+
+priv fn emu_server_call_auth(mut server: ServerState, method: str, path: str, body: str, token: str) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+    let req: HttpRequest = emu_req(method, path, body)
+    if token.len() > 0 { req.headers.insert("authorization", "Bearer ${token}") }
+    let resp: HttpResponse = try { route_server(mut server, req)? } catch { e => api_error_response(e) }
+    let parsed: std.json.Value = if resp.body.len() == 0 { .Null } else { std.json.decode<std.json.Value>(resp.body) ?? .Null }
+    (resp.status, parsed)
+}
+
+test "emulator serves multiple databases and projects in one process" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let root: str = "/v1/projects/demo-project/databases/(default)"
+        let gym: str = "/v1/projects/demo-project/databases/gym-community"
+        let other: str = "/v1/projects/other-project/databases/(default)"
+        let (st0, _) = emu_server_call(mut server, "POST", "${root}/documents/users?documentId=alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}")
+        assert st0 == 200
+        let (st1, _) = emu_server_call(mut server, "POST", "${gym}/documents/members?documentId=bob", "{\"fields\":{\"name\":{\"stringValue\":\"Bob\"}}}")
+        assert st1 == 200
+        let (st2, _) = emu_server_call(mut server, "POST", "${other}/documents/users?documentId=carol", "{\"fields\":{\"name\":{\"stringValue\":\"Carol\"}}}")
+        assert st2 == 200
+        // Each database is isolated.
+        let (st3, _) = emu_server_call(mut server, "GET", "${root}/documents/members/bob", "")
+        assert st3 == 404
+        let (st4, _) = emu_server_call(mut server, "GET", "${gym}/documents/users/alice", "")
+        assert st4 == 404
+        let (st5, got) = emu_server_call(mut server, "GET", "${gym}/documents/members/bob", "")
+        assert st5 == 200 && emu_field_str(got, "name") == "Bob"
+        let (st6, got2) = emu_server_call(mut server, "GET", "${other}/documents/users/carol", "")
+        assert st6 == 200 && emu_field_str(got2, "name") == "Carol"
+        // Auth is shared across a project's databases.
+        let (st7, _) = emu_server_call_auth(mut server, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-project/accounts", "{\"localId\":\"u1\",\"email\":\"a@example.com\",\"password\":\"secret123\"}", "owner")
+        assert st7 == 200
+        let (st8, lookup) = emu_server_call_auth(mut server, "POST", "/identitytoolkit.googleapis.com/v1/projects/demo-project/accounts:lookup", "{\"localId\":[\"u1\"]}", "owner")
+        assert st8 == 200 && (lookup.get("users") ?? .Null).len() == 1
+        // Storage buckets are scoped to their project.
+        let (st9, _) = emu_server_call_auth(mut server, "POST", "/v0/b/demo-project.appspot.com/o?name=a.txt&uploadType=media", "one", "owner")
+        assert st9 == 200
+        let (st10, _) = emu_server_call_auth(mut server, "POST", "/v0/b/other-project.appspot.com/o?name=a.txt&uploadType=media", "two", "owner")
+        assert st10 == 200
+        let (st11, list1) = emu_server_call_auth(mut server, "GET", "/v0/b/demo-project.appspot.com/o", "", "owner")
+        assert st11 == 200 && (list1.get("items") ?? .Null).len() == 1
+        let (st12, list2) = emu_server_call_auth(mut server, "GET", "/v0/b/other-project.appspot.com/o", "", "owner")
+        assert st12 == 200 && (list2.get("items") ?? .Null).len() == 1
+    }
+}
+
+test "emulator rules apply to every database tenant" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
+"#
+        server.rules = rules_parse(rules_text)?
+        let alice: str = emu_test_token("alice")
+        let gym: str = "/v1/projects/demo-project/databases/gym-community"
+        let (st0, _) = emu_server_call_auth(mut server, "POST", "${gym}/documents/users?documentId=alice", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", alice)
+        assert st0 == 200
+        let (st1, _) = emu_server_call_auth(mut server, "POST", "${gym}/documents/users?documentId=bob", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", alice)
+        assert st1 == 403
+    }
+}
+
+test "emulator persists non-default database tenants on disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir: str = "/multi"
+        let server: ServerState = server_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let gym: str = "/v1/projects/demo-project/databases/gym-community"
+        let (st0, _) = emu_server_call(mut server, "POST", "${gym}/documents/members?documentId=bob", "{\"fields\":{\"name\":{\"stringValue\":\"Bob\"}}}")
+        assert st0 == 200
+        let server2: ServerState = server_state_new("demo-project", "(default)", .Some(dir.clone()))?
+        let (st1, got) = emu_server_call(mut server2, "GET", "${gym}/documents/members/bob", "")
+        assert st1 == 200 && emu_field_str(got, "name") == "Bob"
+    }
+}

@@ -94,6 +94,150 @@ pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>)
     }
 }
 
+/// Server-wide state: one tenant per project/database plus project-level auth,
+/// storage and rules shared across a project's databases.
+pub struct ServerState {
+    pub tenants: Map<str, EmulatorState>
+    pub auth: Map<str, AuthState>
+    pub storage: Map<str, StorageState>
+    pub rules: Ruleset
+    pub default_project: str
+    pub default_database: str
+    pub disk_dir: Option<str>
+}
+
+/// Creates server state with the default tenant.
+pub fn server_state_new(project: str, database_id: str, disk_dir: Option<str>) -> ServerState needs { std.sys.Fs } fails { DiskError } {
+    let tenant: EmulatorState = emulator_state_new(project, database_id, disk_dir)?
+    let tenants: Map<str, EmulatorState> = Map.new<str, EmulatorState>()
+    tenants.insert("${project}/${database_id}", tenant)
+    ServerState {
+        tenants
+        auth: Map.new<str, AuthState>()
+        storage: Map.new<str, StorageState>()
+        rules: rules_empty()
+        default_project: project.clone()
+        default_database: database_id.clone()
+        disk_dir: disk_dir.clone()
+    }
+}
+
+priv fn ensure_dir_tree(dir: str) needs { std.sys.Fs } {
+    let parts: Vec<str> = dir.split("/")
+    let cur: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { cur.push("/") }
+        cur.push(parts[i])
+        if cur.len() == 0 { continue }
+        let exists: bool = try { std.sys.Fs.exists(cur)? } catch { e => { let _ = e; false } }
+        if !exists {
+            let _ = try { std.sys.Fs.create_dir(cur)?; true } catch { e => { let _ = e; false } }
+        }
+    }
+}
+
+/// Loads the tenant for `project/database` and lends it the project's auth,
+/// storage and rules state. Pair with [[server_leave_tenant]].
+pub fn server_enter_tenant(mut server: ServerState, project: str, database: str) -> EmulatorState needs { std.sys.Fs } fails { ApiError } {
+    let key: str = "${project}/${database}"
+    let tenant_opt: Option<EmulatorState> = server.tenants.remove(key)
+    let tenant: EmulatorState = match tenant_opt {
+        .Some(t) => t
+        .None => {
+            let tdir: Option<str> = match server.disk_dir {
+                .Some(base) => {
+                    if project == server.default_project && database == server.default_database {
+                        .Some(base.clone())
+                    } else {
+                        .Some("${base}/tenants/${project}/${database}")
+                    }
+                }
+                .None => .None
+            }
+            match tdir {
+                .Some(d) => {
+                    ensure_dir_tree(d)
+                    try { emulator_state_new(project, database, .Some(d))? } catch { e => fail ApiError.Unavailable { message: disk_message(e) } }
+                }
+                .None => try { emulator_state_new(project, database, .None)? } catch { e => fail ApiError.Unavailable { message: disk_message(e) } }
+            }
+        }
+    }
+    let auth_in: AuthState = server.auth.remove(project.clone()) ?? auth_state_new(project)
+    let _ = std.mem.replace(mut tenant.auth, move auth_in)
+    let storage_in: StorageState = server.storage.remove(project.clone()) ?? storage_state_new(project)
+    let _ = std.mem.replace(mut tenant.storage, move storage_in)
+    let rules_in: Ruleset = if rules_is_empty(server.rules) { rules_empty() } else { server.rules.clone() }
+    let _ = std.mem.replace(mut tenant.rules, move rules_in)
+    tenant
+}
+
+/// Returns a tenant loaded by [[server_enter_tenant]] to the server state.
+pub fn server_leave_tenant(mut server: ServerState, project: str, database: str, move tenant: EmulatorState) {
+    let key: str = "${project}/${database}"
+    let auth_out: AuthState = std.mem.replace(mut tenant.auth, auth_state_new(project))
+    server.auth.insert(project.clone(), auth_out)
+    let storage_out: StorageState = std.mem.replace(mut tenant.storage, storage_state_new(project))
+    server.storage.insert(project.clone(), storage_out)
+    let rules_out: Ruleset = std.mem.replace(mut tenant.rules, rules_empty())
+    server.rules = rules_out
+    server.tenants.insert(key, tenant)
+}
+
+priv fn server_route_target(server: ServerState, path: str) -> (str, str) {
+    let segs: Vec<str> = path.split("/")
+    if segs.len() >= 7 && segs[1] == "v1" && segs[2] == "projects" && segs[4] == "databases" {
+        return (segs[3].clone(), segs[5].clone())
+    }
+    if segs.len() >= 8 && segs[1] == "emulator" && segs[2] == "v1" && segs[3] == "projects" && segs[5] == "databases" {
+        return (segs[4].clone(), segs[6].clone())
+    }
+    if segs.len() >= 6 && segs[1] == "emulator" && segs[2] == "v1" && segs[3] == "projects" {
+        return (segs[4].clone(), "(default)")
+    }
+    if segs.len() >= 6 && segs[1] == "identitytoolkit.googleapis.com" && segs[2] == "v1" && segs[3] == "projects" {
+        return (segs[4].clone(), "(default)")
+    }
+    let bucket: str = ""
+    if segs.len() >= 5 && segs[1] == "v0" && segs[2] == "b" {
+        bucket = segs[3].clone()
+    } else if segs.len() >= 6 && segs[1] == "storage" && segs[2] == "v1" && segs[3] == "b" {
+        bucket = segs[4].clone()
+    } else if segs.len() >= 7 && segs[1] == "upload" && segs[2] == "storage" && segs[3] == "v1" && segs[4] == "b" {
+        bucket = segs[5].clone()
+    }
+    if bucket.len() > 0 {
+        let project: str = server.default_project.clone()
+        if bucket.ends_with(".appspot.com") {
+            project = bucket[..bucket.len() - 12].clone()
+        } else if bucket.ends_with(".firebasestorage.app") {
+            project = bucket[..bucket.len() - 20].clone()
+        }
+        return (project, "(default)")
+    }
+    (server.default_project.clone(), server.default_database.clone())
+}
+
+/// Routes one request to the tenant selected by its project/database path.
+pub fn route_server(mut server: ServerState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let (project, database) = server_route_target(server, req.path)
+    let tenant: EmulatorState = server_enter_tenant(mut server, project, database)?
+    let outcome: std.Result<HttpResponse, ApiError> = try { .Ok(route(mut tenant, req)?) } catch { e => .Err(e) }
+    server_leave_tenant(mut server, project, database, move tenant)
+    match outcome {
+        .Ok(r) => r,
+        .Err(e) => fail e
+    }
+}
+
+/// Handles one request against the multi-tenant server state.
+pub fn handle_request_server(mut server: ServerState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    if req.method == "OPTIONS" {
+        return HttpResponse { status: 204, content_type: "text/plain", body: "", raw_body: .None, headers: Map.new<str, str>() }
+    }
+    try { route_server(mut server, req)? } catch { e => api_error_response(e) }
+}
+
 priv fn tx_evict_expired(mut state: EmulatorState) {
     let now: u64 = std.perf.now_ns()
     let expired: Vec<str> = Vec.new<str>()
@@ -2393,7 +2537,7 @@ pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpRespons
 
 /// Reads one request from a connection, handles it and writes the response.
 /// Connections that open with the HTTP/2 preface are served by the gRPC front.
-pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let read_deadline: u64 = std.perf.now_ns() + 10000000000
     if http_read_preface(fd, mut buf, read_deadline) {
@@ -2426,7 +2570,7 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState
     let resp_opt: Option<HttpResponse> = {
         let done: Option<HttpResponse> = .None
         loop {
-            let attempt: Option<HttpResponse> = std.sync.Shared.try_with_mutex(state, { mut state => handle_request(mut state, req.clone()) })
+            let attempt: Option<HttpResponse> = std.sync.Shared.try_with_mutex(state, { mut state => handle_request_server(mut state, req.clone()) })
             match attempt {
                 .Some(r) => { done = .Some(r); break }
                 .None => {

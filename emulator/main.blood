@@ -85,7 +85,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
             return 2
         }
     }
-    let state: EmulatorState = try { emulator_state_new(project, database_id, data_dir)? } catch { e => {
+    let state: ServerState = try { server_state_new(project, database_id, data_dir)? } catch { e => {
         std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
         return 1
     } }
@@ -101,7 +101,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         }
         .None => {}
     }
-    let shared: std.sync.Shared<std.sync.Mutex<EmulatorState>> = std.sync.Shared.new_mutex(move state)
+    let shared: std.sync.Shared<std.sync.Mutex<ServerState>> = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
     let listener: std.os.Fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => {

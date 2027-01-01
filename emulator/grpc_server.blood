@@ -48,7 +48,7 @@ pub fn grpc_known_method(path: str) -> bool {
 
 /// Serves one accepted HTTP/2 connection carrying Firestore gRPC calls.
 /// `buf` already holds the 24-byte client connection preface.
-pub fn serve_grpc_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, fd: std.os.Fd, move buf: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+pub fn serve_grpc_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, move buf: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let output: std.bytes.Bytes = std.bytes.Bytes.new()
     let cfg: http.H2Config = http.H2Config.streaming()
     cfg.max_send_body = 67_108_864
@@ -155,7 +155,7 @@ priv fn grpc_parse_timeout(text: str) -> Option<u64> {
     .Some(n.saturating_mul(mult))
 }
 
-priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, event: http.H2StreamEvent) needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, event: http.H2StreamEvent) needs { std.sys.Fs, std.sys.Clock } {
     match event {
         .Headers { stream, headers, end_stream } => {
             let path: str = http.h2_text(headers, ":path") ?? ""
@@ -226,7 +226,7 @@ priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<EmulatorSta
     }
 }
 
-priv fn grpc_process_frames(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32, end_stream: bool) needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_process_frames(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32, end_stream: bool) needs { std.sys.Fs, std.sys.Clock } {
     if !end_stream { return }
     grpc_finish_call(state, mut conn, mut output, mut calls, stream)
 }
@@ -256,7 +256,7 @@ priv fn grpc_expire_calls(mut conn: http.H2Conn, mut output: std.bytes.Bytes, mu
 }
 
 /// Decodes the single request message of a unary call and dispatches it.
-priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, path: str, buf: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, path: str, buf: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } {
     if grpc_expired(call.deadline) {
         return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") }
     }
@@ -288,7 +288,7 @@ priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<EmulatorStat
     dispatch_grpc(state, path, decoded, call)
 }
 
-priv fn grpc_finish_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32) needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_finish_call(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32) needs { std.sys.Fs, std.sys.Clock } {
     let .Some(call) = calls.lookup(stream) else { return }
     let effective_deadline: Option<u64> = match call.deadline {
         .Some(at) => .Some(at),
@@ -458,7 +458,7 @@ priv fn grpc_deadline_response() -> HttpResponse {
     http_json(504, o.finish().encode())
 }
 
-priv fn grpc_rest_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, method: str, path: str, query: str, body: Vec<u8>, call: GrpcCall) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_rest_call(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, method: str, path: str, query: str, body: Vec<u8>, call: GrpcCall) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let headers: Map<str, str> = Map.new<str, str>()
     if call.auth.len() > 0 { headers.insert("authorization", call.auth.clone()) }
     let req: HttpRequest = HttpRequest {
@@ -483,7 +483,7 @@ priv fn grpc_rest_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>
                     if std.perf.now_ns() >= at {
                         grpc_deadline_response()
                     } else {
-                        handle_request(mut state, req.clone())
+                        handle_request_server(mut state, req.clone())
                     }
                 })
                 match attempt {
@@ -496,7 +496,7 @@ priv fn grpc_rest_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>
             }
             done ?? grpc_deadline_response()
         }
-        .None => std.sync.Shared.with_mutex(state, { mut state => handle_request(mut state, req) })
+        .None => std.sync.Shared.with_mutex(state, { mut state => handle_request_server(mut state, req) })
     }
     grpc_parse_response(resp)
 }
@@ -561,7 +561,7 @@ priv fn grpc_api_error(e: ApiError) -> GrpcReply {
 // --- dispatch ---
 
 /// Dispatches one decoded request message for `path`.
-pub fn dispatch_grpc(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, path: str, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } {
+pub fn dispatch_grpc(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, path: str, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } {
     let slash: u64 = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => 0 }
     let method: str = path[slash + 1..].clone()
     let reply: GrpcReply = try {
@@ -573,7 +573,7 @@ pub fn dispatch_grpc(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>,
     reply
 }
 
-priv fn grpc_dispatch_method(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, method: str, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_dispatch_method(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, method: str, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     if method == "GetDocument" { return grpc_get_document_inner(state, payload, call)? }
     if method == "ListDocuments" { return grpc_list_documents_inner(state, payload, call)? }
     if method == "CreateDocument" { return grpc_create_document_inner(state, payload, call)? }
@@ -627,7 +627,7 @@ priv fn grpc_without_fields(doc: std.json.Value) -> std.json.Value {
     }
 }
 
-priv fn grpc_get_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_get_document_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let name: str = ""
     let has_mask: bool = false
@@ -673,7 +673,7 @@ priv fn grpc_get_document_inner(state: view std.sync.Shared<std.sync.Mutex<Emula
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_list_documents_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_list_documents_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let collection_id: str = ""
@@ -751,7 +751,7 @@ priv fn grpc_list_documents_inner(state: view std.sync.Shared<std.sync.Mutex<Emu
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_create_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_create_document_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let collection_id: str = ""
@@ -793,7 +793,7 @@ priv fn grpc_create_document_inner(state: view std.sync.Shared<std.sync.Mutex<Em
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_update_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_update_document_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let document: std.json.Value = .Null
     let has_update_mask: bool = false
@@ -863,7 +863,24 @@ priv fn grpc_decode_mask_list(list: Vec<str>) -> std.Result<Vec<Vec<str>>, ApiEr
     .Ok(segs)
 }
 
-priv fn grpc_update_explicit_inner(mut state: EmulatorState, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre_obj: Precondition, resp_mask: Option<Vec<str>>, call: GrpcCall) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_name_target(name: str) -> (str, str) {
+    let segs: Vec<str> = name.split("/")
+    if segs.len() >= 6 && segs[0] == "projects" && segs[2] == "databases" {
+        return (segs[1].clone(), segs[3].clone())
+    }
+    ("", "")
+}
+
+priv fn grpc_update_explicit_inner(mut server: ServerState, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre_obj: Precondition, resp_mask: Option<Vec<str>>, call: GrpcCall) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let (project, database) = grpc_name_target(name)
+    if project.len() == 0 { return api_error_response(ApiError.InvalidArgument { message: "invalid document name" }) }
+    let tenant: EmulatorState = try { server_enter_tenant(mut server, project, database)? } catch { e => return api_error_response(e) }
+    let resp: HttpResponse = grpc_update_explicit_tenant(mut tenant, name, body, update_mask, pre_obj, resp_mask, call)
+    server_leave_tenant(mut server, project, database, move tenant)
+    resp
+}
+
+priv fn grpc_update_explicit_tenant(mut state: EmulatorState, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre_obj: Precondition, resp_mask: Option<Vec<str>>, call: GrpcCall) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     let path: str = try { decode_document_name(state.store.database, name)? } catch { e => return api_error_response(e) }
     let mask_paths: Option<Vec<Vec<str>>> = match update_mask {
         .Some(list) => match grpc_decode_mask_list(list) {
@@ -887,7 +904,7 @@ priv fn grpc_update_explicit_inner(mut state: EmulatorState, name: str, body: Ve
     try { update_document_explicit(mut state, path, body, mask_paths, pre_obj, resp_segs)? } catch { e => api_error_response(e) }
 }
 
-priv fn grpc_rest_update_explicit(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre: std.json.Value, resp_mask: Option<Vec<str>>, call: GrpcCall) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
+priv fn grpc_rest_update_explicit(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre: std.json.Value, resp_mask: Option<Vec<str>>, call: GrpcCall) -> (u16, std.json.Value) needs { std.sys.Fs, std.sys.Clock } {
     let pre_obj: Precondition = try { precondition_from_object(pre)? } catch { e => return grpc_parse_response(api_error_response(e)) }
     let deadline: Option<u64> = call.deadline
     let resp: HttpResponse = match deadline {
@@ -918,7 +935,7 @@ priv fn grpc_rest_update_explicit(state: view std.sync.Shared<std.sync.Mutex<Emu
     grpc_parse_response(resp)
 }
 
-priv fn grpc_delete_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error } {
+priv fn grpc_delete_document_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let name: str = ""
     let pre: std.json.Value = .Null
@@ -949,7 +966,7 @@ priv fn grpc_delete_document_inner(state: view std.sync.Shared<std.sync.Mutex<Em
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_batch_get_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_batch_get_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let documents: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1057,7 +1074,7 @@ priv fn grpc_batch_get_inner(state: view std.sync.Shared<std.sync.Mutex<Emulator
     return GrpcReply { messages, status: grpc.Status.ok() }
 }
 
-priv fn grpc_begin_transaction_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error } {
+priv fn grpc_begin_transaction_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let options: std.json.Value = .Null
@@ -1082,7 +1099,7 @@ priv fn grpc_begin_transaction_inner(state: view std.sync.Shared<std.sync.Mutex<
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_commit_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_commit_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let writes: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1124,7 +1141,7 @@ priv fn grpc_commit_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorSta
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_rollback_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error } {
+priv fn grpc_rollback_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let transaction: Vec<u8> = Vec.new<u8>()
@@ -1145,7 +1162,7 @@ priv fn grpc_rollback_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorS
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_run_query_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_run_query_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let sq: Option<std.json.Value> = .None
@@ -1251,7 +1268,7 @@ priv fn grpc_run_query_reply(resp: std.json.Value) -> GrpcReply fails { ApiError
     return GrpcReply { messages, status: grpc.Status.ok() }
 }
 
-priv fn grpc_run_aggregation_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_run_aggregation_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let saq: Option<std.json.Value> = .None
@@ -1359,7 +1376,7 @@ priv fn grpc_run_aggregation_inner(state: view std.sync.Shared<std.sync.Mutex<Em
     return GrpcReply { messages, status: grpc.Status.ok() }
 }
 
-priv fn grpc_partition_query_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_partition_query_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let sq: Option<std.json.Value> = .None
@@ -1412,7 +1429,7 @@ priv fn grpc_partition_query_inner(state: view std.sync.Shared<std.sync.Mutex<Em
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_list_collection_ids_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_list_collection_ids_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let page_size: i32 = 0
@@ -1455,7 +1472,7 @@ priv fn grpc_list_collection_ids_inner(state: view std.sync.Shared<std.sync.Mute
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_batch_write_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
+priv fn grpc_batch_write_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, payload: Vec<u8>, call: GrpcCall) -> GrpcReply needs { std.sys.Fs, std.sys.Clock } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let writes: buf<std.json.Value> = std.buf.new<std.json.Value>()
