@@ -1,3 +1,12 @@
+## [0.1.7](https://github.com/ytsni/fireblood/compare/v0.1.6...v0.1.7) (2027-01-01)
+
+
+### Bug Fixes
+
+* keep HTTP/1.1 connections alive between requests ([456f502](https://github.com/ytsni/fireblood/commit/456f502a0ec4ecf97cf4c6a22739ccc3f06b1c65e6bf980465853d58edb139a4))
+* treat a ternary with one failing branch as unknown when the condition is unknown ([61ce204](https://github.com/ytsni/fireblood/commit/61ce20404a27066d050bc82f8c700c0e4b3c2ab695389b9f6dbe69a005986336))
+* use wall-clock commit timestamps for documents and read times ([28b6104](https://github.com/ytsni/fireblood/commit/28b61043d318e5832b4d7186a19fda8eab01ecdf153d056d74e5d14b12720dac))
+
 ## [0.1.6](https://github.com/ytsni/fireblood/compare/v0.1.5...v0.1.6) (2027-01-01)
 
 
