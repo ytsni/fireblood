@@ -1,13 +1,35 @@
 name: Setup Blood
-description: Install the pinned Blood toolchain
+description: Install the pinned Blood toolchain and cache fetched packages
 inputs:
   version:
     description: Blood toolchain version
     required: false
     default: "0.0.29"
+  cache:
+    description: Cache the installed toolchain
+    required: false
+    default: "true"
+  cache-packages:
+    description: Cache fetched Blood packages (~/.cache/blood/v1/pkgs)
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
+    - name: Cache Blood toolchain
+      if: inputs.cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ~/.blood/toolchains/v${{ inputs.version }}
+        key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+    - name: Cache Blood packages
+      if: inputs.cache-packages == 'true' && hashFiles('**/package.lock') != ''
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/blood/v1/pkgs
+        key: blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ hashFiles('**/package.lock') }}
+        restore-keys: |
+          blood-pkgs-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-
     - name: Install Blood
       shell: bash
       run: |

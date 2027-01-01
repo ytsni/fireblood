@@ -17,6 +17,9 @@ jobs:
     name: semantic release
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.semantic.outputs.released }}
+      tag: ${{ steps.semantic.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,6 +36,46 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Semantic release
+        id: semantic
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx semantic-release
+        run: |
+          before=$(git describe --tags --abbrev=0 origin/main 2>/dev/null || echo "")
+          npx semantic-release
+          git fetch origin main --tags --force
+          after=$(git describe --tags --abbrev=0 origin/main 2>/dev/null || echo "")
+          if [ -n "$after" ] && [ "$after" != "$before" ]; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$after" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  binaries:
+    name: release binaries (${{ matrix.target }})
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: ./.github/actions/setup-blood
+      - name: Build binaries
+        run: |
+          blood build --release fireblood.main -o fireblood-bench
+          blood build --release fireblood_emulator.main -o fireblood-emulator
+          tar -czf "fireblood-${{ needs.release.outputs.tag }}-${{ matrix.target }}.tar.gz" fireblood-bench fireblood-emulator
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" "fireblood-${TAG}-${{ matrix.target }}.tar.gz" --clobber
