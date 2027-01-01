@@ -282,6 +282,17 @@ pub fn Query.under_ancestor(mut q: Query, path: str) -> () fails { QueryError } 
     q.ancestor = .Some(path.clone())
 }
 
+/// Restricts an all-descendants query to documents strictly below a collection path.
+pub fn Query.under_collection(mut q: Query, collection: str) -> () fails { QueryError } {
+    if !(q.scope is .AllDescendants) { fail QueryError.InvalidScope { path: collection.clone() } }
+    let parts: Vec<str> = collection.split("/")
+    if parts.len() == 0 || parts.len() % 2 != 1 { fail QueryError.InvalidScope { path: collection.clone() } }
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 { fail QueryError.InvalidScope { path: collection.clone() } }
+    }
+    q.ancestor = .Some(collection.clone())
+}
+
 /// Adds a filter conjunct (AND) to the query.
 pub fn Query.where(mut q: Query, move filter: Filter) {
     match q.filter {

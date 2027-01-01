@@ -143,8 +143,9 @@ Limitations: no WebChannel front, no real-time listeners (gRPC `Listen` and
 `Write` streams return `UNIMPLEMENTED`; REST `documents:listen` and
 `documents:write` return `501 UNIMPLEMENTED`), security rules are enforced
 only when `--rules FILE` is passed (without it every request is allowed, and
-`Authorization: Bearer owner` always bypasses rules as admin), rules
-`resource.data` conditions are not evaluated for list queries, one
+`Authorization: Bearer owner` always bypasses rules as admin), list rules
+that read `resource.data` are evaluated against each returned document (an
+empty result stays denied), one
 project/database per process, no Emulator Hub or import/export, and one
 request per HTTP/1.1 connection (`Connection: close`). Connections are served
 concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to

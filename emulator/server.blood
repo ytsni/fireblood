@@ -684,13 +684,10 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
             let s: Snapshot = tx.snapshot
             tx.record_query(listing)
             if show_missing {
-                // Placeholders are derived from descendants, so any write under
-                // the parent can change the listing.
-                let g: Query = Query.kindless()
-                match parent_opt {
-                    .Some(p) => { try { g.under_ancestor(p)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ancestor: ${p}" } } } }
-                    .None => {}
-                }
+                // Placeholders are derived from descendants of the listed
+                // collection, so any write below it can change the listing.
+                let g: Query = Query.all_descendants()
+                try { g.under_collection(collection)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection path: ${collection}" } } }
                 tx.record_query(g)
             }
             tx_put(mut state, id, tx)
@@ -1727,6 +1724,49 @@ priv fn rules_writes_decision(state: EmulatorState, headers: Map<str, str>, writ
     .Allow
 }
 
+priv fn rules_list_with_resources(state: EmulatorState, r: RulesRequest, query: Option<Query>) -> RulesDecision {
+    match rules_evaluate(state.rules, r, state.store) {
+        .Allow => return .Allow,
+        .Deny => {}
+    }
+    // Rules that read resource.data deny when resource is null; retry against
+    // each document the query would return.
+    let .Some(q) = query else { return .Deny }
+    let snap: Snapshot = match r.snapshot {
+        .Some(s) => s
+        .None => state.store.snapshot()
+    }
+    let docs: Vec<QueryDocument> = try { execute(state.store, snap, q)? } catch { e => { let _ = e; return .Deny } }
+    // An empty result cannot prove the rule would allow any document, so keep
+    // the denial (this also preserves structural denials such as collection
+    // group queries without a recursive rule).
+    if docs.len() == 0 { return .Deny }
+    for i in 0..docs.len() {
+        let r2: RulesRequest = RulesRequest {
+            service: r.service.clone()
+            method: r.method.clone()
+            path: r.path.clone()
+            database: r.database.clone()
+            bucket: r.bucket.clone()
+            auth: r.auth.clone()
+            resource: .Some(docs[i].document.fields.clone())
+            request_resource: r.request_resource.clone()
+            pending: r.pending.clone()
+            now: r.now
+            query_limit: r.query_limit
+            query_offset: r.query_offset
+            query_order_by: r.query_order_by.clone()
+            collection_group: r.collection_group
+            snapshot: r.snapshot
+        }
+        match rules_evaluate(state.rules, r2, state.store) {
+            .Allow => {}
+            .Deny => return .Deny
+        }
+    }
+    .Allow
+}
+
 priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str, parent: str) -> RulesDecision needs { std.sys.Clock } {
     if act == "commit" {
         let json: std.json.Value = try { parse_body(req.body)? } catch { e => { let _ = e; return .Deny } }
@@ -1826,7 +1866,8 @@ priv fn rules_firestore_action(state: EmulatorState, req: HttpRequest, act: str,
             }
             _ => {}
         }
-        return rules_evaluate(state.rules, r, state.store)
+        let query_opt: Option<Query> = try { .Some(decode_structured_query(parent, sq)?) } catch { e => { let _ = e; .None } }
+        return rules_list_with_resources(state, r, query_opt)
     }
     // beginTransaction, rollback, listCollectionIds and unknown actions do not
     // read or write documents.
@@ -1867,7 +1908,7 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
         if req.method == "GET" {
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "list"
-            return rules_evaluate(state.rules, r, state.store)
+            return rules_list_with_resources(state, r, .Some(Query.kindless()))
         }
         return .Allow
     }
@@ -1890,7 +1931,7 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
             let read_time: Option<str> = http_query_first(params, "readTime")
             let r: RulesRequest = rules_base(state, req, "firestore")
             r.method = "list"
-            r.path = path
+            r.path = path.clone()
             r.snapshot = .Some(rules_snapshot_for(state, tx_id, read_time))
             match http_query_first(params, "pageSize") {
                 .Some(v) => {
@@ -1912,7 +1953,8 @@ priv fn rules_firestore_decision(state: EmulatorState, req: HttpRequest) -> Rule
                 }
                 .None => {}
             }
-            return rules_evaluate(state.rules, r, state.store)
+            let query_opt: Option<Query> = try { .Some(Query.collection(path.clone())?) } catch { e => { let _ = e; .None } }
+            return rules_list_with_resources(state, r, query_opt)
         }
         if req.method == "POST" {
             let doc_id: str = match http_query_first(params, "documentId") {
@@ -2094,11 +2136,29 @@ priv fn rules_storage_decision(state: EmulatorState, req: HttpRequest) -> RulesD
         let rest_start: u64 = bucket_idx + 2
         if segs.len() == rest_start || (segs.len() == rest_start + 1 && segs[rest_start].len() == 0) {
             if req.method == "GET" {
+                let prefix: str = http_query_first(params, "prefix") ?? ""
                 let r: RulesRequest = rules_base(state, req, "storage")
                 r.method = "list"
-                r.bucket = bucket
-                r.path = http_query_first(params, "prefix") ?? ""
-                return rules_evaluate(state.rules, r, state.store)
+                r.bucket = bucket.clone()
+                r.path = prefix.clone()
+                match rules_evaluate(state.rules, r, state.store) {
+                    .Deny => return .Deny,
+                    .Allow => {}
+                }
+                // Every object the prefix would return must also be covered by
+                // the rule, so a prefix like `public` cannot expose `public2/...`.
+                let names: Vec<str> = storage_object_names(state.storage, bucket, prefix)
+                for i in 0..names.len() {
+                    let r2: RulesRequest = rules_base(state, req, "storage")
+                    r2.method = "list"
+                    r2.bucket = bucket.clone()
+                    r2.path = names[i].clone()
+                    match rules_evaluate(state.rules, r2, state.store) {
+                        .Allow => {}
+                        .Deny => return .Deny
+                    }
+                }
+                return .Allow
             }
             if req.method == "POST" { return rules_storage_upload_decision(state, req, bucket, params) }
             return .Allow

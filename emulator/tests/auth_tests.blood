@@ -425,3 +425,55 @@ test "auth admin accounts endpoints and custom token claims" {
     }
 }
 
+test "auth refresh preserves session auth_time and provider" {
+    provide { std.sys.Clock.Test } {
+        let state: AuthState = auth_state_new("demo-project")
+        let (st, created) = auth_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake", "{\"email\":\"alice@example.com\",\"password\":\"secret123\",\"returnSecureToken\":true}")
+        assert st == 200
+        let refresh: str = auth_str(created, "refreshToken")
+        let first_claims: Option<Map<str, std.json.Value>> = auth_token_claims(auth_str(created, "idToken"))
+        let .Some(fc) = first_claims else { assert false; return }
+        let auth_time0: i64 = (fc.lookup("auth_time") ?? .Null).as_i64() ?? 0
+        // Sign in with a second provider; the original session keeps its provider.
+        let idp_token: str = auth_test_jwt("{\"sub\":\"g-1\",\"email\":\"alice@example.com\",\"email_verified\":true}")
+        let post: str = "id_token=${idp_token}&providerId=google.com"
+        let (st_idp, _) = auth_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=fake", "{\"postBody\":\"${post}\",\"requestUri\":\"http://localhost\",\"returnSecureToken\":true}")
+        assert st_idp == 200
+        // Time passes before the refresh; auth_time stays at the original sign-in.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000_000 })
+        let (st_t, tok) = auth_call(mut state, "POST", "/securetoken.googleapis.com/v1/token?key=fake", "grant_type=refresh_token&refresh_token=${refresh}")
+        assert st_t == 200
+        let claims_opt: Option<Map<str, std.json.Value>> = auth_token_claims(auth_str(tok, "id_token"))
+        let .Some(rc) = claims_opt else { assert false; return }
+        assert (rc.lookup("auth_time") ?? .Null).as_i64() == .Some(auth_time0)
+        assert (rc.lookup("iat") ?? .Null).as_i64() == .Some(auth_time0 + 100)
+        let fb: std.json.Value = rc.lookup("firebase") ?? .Null
+        assert (fb.get("sign_in_provider") ?? .Null).as_str() == .Some("password")
+    }
+}
+
+test "auth signInWithIdp does not auto-link unverified emails" {
+    provide { std.sys.Clock.Fixed } {
+        let state: AuthState = auth_state_new("demo-project")
+        let (st, created) = auth_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake", "{\"email\":\"alice@example.com\",\"password\":\"secret123\",\"returnSecureToken\":true}")
+        assert st == 200
+        let uid: str = auth_str(created, "localId")
+        // Unverified IdP email matching an existing account is a conflict.
+        let unverified: str = auth_test_jwt("{\"sub\":\"g-1\",\"email\":\"alice@example.com\",\"email_verified\":false}")
+        let post_bad: str = "id_token=${unverified}&providerId=google.com"
+        let (st_bad, bad) = auth_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=fake", "{\"postBody\":\"${post_bad}\",\"requestUri\":\"http://localhost\",\"returnSecureToken\":true}")
+        assert st_bad == 400 && auth_err(bad) == "ACCOUNT_EXISTS_WITH_DIFFERENT_CREDENTIAL"
+        // Verified email links to the existing account.
+        let verified: str = auth_test_jwt("{\"sub\":\"g-1\",\"email\":\"alice@example.com\",\"email_verified\":true}")
+        let post_ok: str = "id_token=${verified}&providerId=google.com"
+        let (st_ok, ok) = auth_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=fake", "{\"postBody\":\"${post_ok}\",\"requestUri\":\"http://localhost\",\"returnSecureToken\":true}")
+        assert st_ok == 200 && auth_str(ok, "localId") == uid
+        // allowDuplicateEmails creates a separate account instead of linking.
+        let (st_cfg, _) = auth_call(mut state, "PATCH", "/emulator/v1/projects/demo-project/config", "{\"signIn\":{\"allowDuplicateEmails\":true}}")
+        assert st_cfg == 200
+        let other: str = auth_test_jwt("{\"sub\":\"g-2\",\"email\":\"alice@example.com\",\"email_verified\":true}")
+        let post_dup: str = "id_token=${other}&providerId=google.com"
+        let (st_dup, dup) = auth_call(mut state, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=fake", "{\"postBody\":\"${post_dup}\",\"requestUri\":\"http://localhost\",\"returnSecureToken\":true}")
+        assert st_dup == 200 && auth_str(dup, "localId") != uid
+    }
+}

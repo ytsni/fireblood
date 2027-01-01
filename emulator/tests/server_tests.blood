@@ -954,3 +954,88 @@ service firebase.storage {
         assert st9 == 403
     }
 }
+
+test "emulator rules evaluate resource.data for list queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let rules_text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow get, list: if resource.data.owner == request.auth.uid;
+      allow create, update: if request.auth != null && request.resource.data.owner == request.auth.uid;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        let alice: str = emu_test_token("alice")
+        let bob: str = emu_test_token("bob")
+        let (st0, _) = emu_call_auth(mut state, "POST", "${root}/documents/notes?documentId=n1", "{\"fields\":{\"owner\":{\"stringValue\":\"alice\"}}}", alice)
+        assert st0 == 200
+        // Listing notes as alice succeeds because every returned document passes.
+        let (st1, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st1 == 200
+        // Bob's note makes the unfiltered list fail for alice.
+        let (st2, _) = emu_call_auth(mut state, "POST", "${root}/documents/notes?documentId=n2", "{\"fields\":{\"owner\":{\"stringValue\":\"bob\"}}}", bob)
+        assert st2 == 200
+        let (st3, _) = emu_call_auth(mut state, "GET", "${root}/documents/notes", "", alice)
+        assert st3 == 403
+        // A filtered query returning only alice's note is allowed.
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"notes\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"owner\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"alice\"}}}}}"
+        let (st4, _) = emu_call_auth(mut state, "POST", "${root}/documents:runQuery", q, alice)
+        assert st4 == 200
+        // Bob's filtered query is allowed too.
+        let qb: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"notes\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"owner\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"bob\"}}}}}"
+        let (st5, _) = emu_call_auth(mut state, "POST", "${root}/documents:runQuery", qb, bob)
+        assert st5 == 200
+    }
+}
+
+test "storage list rules require the prefix result set to be covered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let rules_text: str = r#"rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /public/{rest=**} {
+      allow read, list: if true;
+    }
+  }
+}
+"#
+        state.rules = rules_parse(rules_text)?
+        let (st0, _) = emu_call_auth(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=public%2Fa.txt&uploadType=media", "hi", "owner")
+        assert st0 == 200
+        let (st1, _) = emu_call_auth(mut state, "POST", "/v0/b/demo-project.appspot.com/o?name=public2%2Fb.txt&uploadType=media", "hi", "owner")
+        assert st1 == 200
+        // Prefix `public` would also return public2/b.txt, which the rule does not cover.
+        let (st2, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o?prefix=public", "")
+        assert st2 == 403
+        // Prefix `public/` only returns objects under the allowed path.
+        let (st3, _) = emu_call(mut state, "GET", "/v0/b/demo-project.appspot.com/o?prefix=public%2F", "")
+        assert st3 == 200
+    }
+}
+
+test "transaction showMissing tracks descendant placeholder changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        // Seed a document with a descendant so users/alice is a placeholder.
+        let _ = emu_call(mut state, "POST", "${root}/documents/users/alice/messages?documentId=m1", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}")
+        let (st0, begun) = emu_call(mut state, "POST", "${root}/documents:beginTransaction", "{}")
+        assert st0 == 200
+        let tx: str = emu_str(begun, "transaction")
+        let (st1, _) = emu_call(mut state, "GET", "${root}/documents/users?showMissing=true&transaction=${tx}", "")
+        assert st1 == 200
+        // Another writer adds a new descendant under users/bob, introducing a placeholder.
+        let (st2, _) = emu_call(mut state, "POST", "${root}/documents/users/bob/messages?documentId=m2", "{\"fields\":{\"a\":{\"integerValue\":\"2\"}}}")
+        assert st2 == 200
+        // Committing the transaction must abort because the listing changed.
+        let commit: str = "{\"transaction\":\"${tx}\",\"writes\":[{\"update\":{\"name\":\"projects/demo-project/databases/(default)/documents/other/o1\",\"fields\":{\"a\":{\"integerValue\":\"1\"}}}}]}"
+        let (st3, err) = emu_call(mut state, "POST", "${root}/documents:commit", commit)
+        assert st3 == 409 && emu_str(err.get("error") ?? .Null, "status") == "ABORTED"
+    }
+}

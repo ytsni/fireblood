@@ -163,9 +163,14 @@ library. This page lists what is covered and what is not yet implemented.
   `request.query.limit`/`offset`/`orderBy`), `create`, `update`, `delete`,
   `commit`/`batchWrite` (per write, with `getAfter` seeing the batch's pending
   writes), and `batchGet` (per document). List rules match the collection path
-  with trailing wildcards unbound, as in the official emulator.
+  with trailing wildcards unbound, as in the official emulator; rules that
+  read `resource.data` are re-evaluated against each returned document, and an
+  empty result stays denied.
 - Storage: `get` (metadata and downloads), `list`, `create` (media, multipart
-  and resumable uploads), `update` (metadata patch) and `delete`.
+  and resumable uploads), `update` (metadata patch) and `delete`. Storage list
+  rules must also allow every object matching the prefix. Storage rules can
+  query Firestore through `firestore.exists`/`firestore.get` (and
+  `existsAfter`/`getAfter`) with `(default)` path literals.
 - Rules language: `rules_version = '2'`, `service cloud.firestore` and
   `service firebase.storage`, nested `match` paths with `{wildcard}` and
   `{rest=**}`, `allow` with method lists and conditions, `function` and `let`

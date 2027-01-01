@@ -1393,6 +1393,15 @@ pub fn storage_download_token(state: StorageState, bucket: str, name: str) -> Op
     }
 }
 
+/// Object names in `bucket` whose names start with `prefix`.
+pub fn storage_object_names(state: StorageState, bucket: str, prefix: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    state.objects.for_each { _k, obj => {
+        if obj.bucket == bucket && obj.name.starts_with(prefix) { out.push(obj.name.clone()) }
+    } }
+    out
+}
+
 /// Parses an upload request into (name, contentType, size, custom metadata)
 /// without mutating state, for security rules.
 pub fn storage_upload_info(req: HttpRequest) -> Option<(str, str, u64, Map<str, str>)> {
