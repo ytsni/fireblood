@@ -202,7 +202,9 @@ priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<ServerState
                 grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: e }, .Identity)
                 return
             } }
-            let response_encoding: grpc.Compression = grpc.negotiate_compression(.Gzip, headers)
+            let accepted: grpc.AcceptedEncodings = grpc.accepted_encodings(headers)
+            let preferred: grpc.Compression = if accepted.zstd { .Zstd } else if accepted.gzip { .Gzip } else if accepted.deflate { .Deflate } else { .Identity }
+            let response_encoding: grpc.Compression = grpc.negotiate_compression(preferred, headers)
             let streaming: bool = path.ends_with("/Listen") || path.ends_with("/Write")
             let call: GrpcCallState = GrpcCallState {
                 path: path.clone()
