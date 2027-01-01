@@ -924,8 +924,13 @@ priv fn pb_decode_target(data: [u8]) -> std.json.Value fails { proto.Error } {
         match f.number() {
             2 if f.wire() is .LengthDelimited => o.push("query", pb_decode_query_target(f.payload(data))?)
             3 if f.wire() is .LengthDelimited => o.push("documents", pb_decode_documents_target(f.payload(data))?)
+            4 if f.wire() is .LengthDelimited => {
+                let b: Vec<u8> = r.bytes(data, f)?
+                o.push("resumeToken", .Str { value: std.enc.base64_str(b.view_of(), .Standard) })
+            }
             5 if f.wire() is .Varint => o.push("targetId", std.json.Value.from_i64(r.int32(data, f)?.to_i64()))
             6 if f.wire() is .Varint => o.push("once", .Bool { value: r.int32(data, f)? != 0 })
+            11 if f.wire() is .LengthDelimited => o.push("readTime", pb_decode_timestamp_json(f.payload(data))?)
             _ => {}
         }
     }
@@ -1000,6 +1005,17 @@ priv fn pb_encode_target_change(v: std.json.Value) -> Vec<u8> fails { ApiError }
     match v.get_view("readTime") {
         .Some(.Str { value }) => pb_write_timestamp_str(mut w, 6, value)?,
         _ => {}
+    }
+    match v.get_view("cause") {
+        .Some(c) => {
+            let cw = proto.Writer.new()
+            let code: i64 = (c.get("code") ?? .Null).as_i64() ?? 0
+            if code != 0 { cw.int32(1, code.to_i32()) }
+            let message: str = (c.get("message") ?? .Null).as_str() ?? ""
+            if message.len() > 0 { cw.string(2, message) }
+            w.message(3, cw.view_of())
+        }
+        .None => {}
     }
     w.finish()
 }

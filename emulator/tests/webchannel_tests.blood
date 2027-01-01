@@ -144,3 +144,102 @@ test "rest documents write and listen request detection" {
         assert !rest_listen_is_request(other_req)
     }
 }
+
+test "webchannel retransmitted forward batches are not executed twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let path: str = "/google.firestore.v1.Firestore/Write/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let hs_body: str = "headers=X-Goog-Api-Client%3Agl-js%2F%20fire%2F13.5.0%0D%0A&count=1&ofs=0&req0___data__=%7B%22database%22%3A%22projects%2Fdemo-project%2Fdatabases%2F(default)%22%7D"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        let write_json: str = "{\"streamToken\":\"MA==\",\"writes\":[{\"transform\":{\"document\":\"projects/demo-project/databases/(default)/documents/counters/c1\",\"fieldTransforms\":[{\"fieldPath\":\"n\",\"increment\":{\"integerValue\":\"1\"}}]}}]}"
+        let fwd_body: str = "count=1&ofs=1&req0___data__=${write_json}"
+        let (st1, _) = wc_call(mut server, "POST", path, fwd_query, fwd_body)
+        assert st1 == 200
+        let (st2, doc1) = emu_server_call(mut server, "GET", "/v1/projects/demo-project/databases/(default)/documents/counters/c1", "")
+        assert st2 == 200
+        assert emu_field_int(doc1, "n") == 1
+        // Retransmitting the same batch (same ofs) must not increment again.
+        let (st3, _) = wc_call(mut server, "POST", path, fwd_query, fwd_body)
+        assert st3 == 200
+        let (st4, doc2) = emu_server_call(mut server, "GET", "/v1/projects/demo-project/databases/(default)/documents/counters/c1", "")
+        assert st4 == 200
+        assert emu_field_int(doc2, "n") == 1
+        // A new batch at the next offset is applied.
+        let fwd_body2: str = "count=1&ofs=2&req0___data__=${write_json}"
+        let (st5, _) = wc_call(mut server, "POST", path, fwd_query, fwd_body2)
+        assert st5 == 200
+        let (st6, doc3) = emu_server_call(mut server, "GET", "/v1/projects/demo-project/databases/(default)/documents/counters/c1", "")
+        assert st6 == 200
+        assert emu_field_int(doc3, "n") == 2
+    }
+}
+
+test "webchannel listen rejects duplicate targets, resets resumed targets and reports errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let hs_body: str = "headers=X-Goog-Api-Client%3Agl-js%2F%20fire%2F13.5.0%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames.len() == 4
+        // Duplicate target ID is rejected with a REMOVE cause.
+        let fwd_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&SID=${sid}&RID=2&AID=1&zx=def&t=1"
+        let dup_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let (st2, _) = wc_call(mut server, "POST", path, fwd_query, "count=1&ofs=1&req0___data__=${dup_json}")
+        assert st2 == 200
+        let (frames2, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames2.len() == 1
+        assert std.text.contains(frames2[0], "\"targetChangeType\":\"REMOVE\"")
+        assert std.text.contains(frames2[0], "\"cause\":{\"code\":3")
+        // A resumed target is reset before its snapshot.
+        let resume_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1003,\"resumeToken\":\"ZmItMQ==\"}}"
+        let (st3, _) = wc_call(mut server, "POST", path, fwd_query, "count=1&ofs=2&req0___data__=${resume_json}")
+        assert st3 == 200
+        let (frames3, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames3.len() >= 4
+        assert std.text.contains(frames3[0], "\"targetChangeType\":\"ADD\"")
+        assert std.text.contains(frames3[1], "\"targetChangeType\":\"RESET\"")
+        // A document target outside the database is rejected with a cause.
+        let bad_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"documents\":{\"documents\":[\"projects/other/databases/(default)/documents/users/x\"]},\"targetId\":1004}}"
+        let (st4, _) = wc_call(mut server, "POST", path, fwd_query, "count=1&ofs=3&req0___data__=${bad_json}")
+        assert st4 == 200
+        let (frames4, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        assert frames4.len() == 2
+        assert std.text.contains(frames4[0], "\"targetChangeType\":\"ADD\"")
+        assert std.text.contains(frames4[1], "\"targetChangeType\":\"REMOVE\"")
+        assert std.text.contains(frames4[1], "\"cause\":{\"code\":3")
+        // An oversized count is rejected before creating a channel.
+        let (st5, _) = wc_call(mut server, "POST", path, hs_query, "count=999999&ofs=0")
+        assert st5 == 400
+    }
+}
+
+test "webchannel listen reports rules denials as target errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let server: ServerState = server_state_new("demo-project", "(default)", .None)?
+        let rules_text: str = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /users/{uid} {\n      allow read, write: if false;\n    }\n  }\n}\n"
+        server.rules = rules_parse(rules_text)?
+        let path: str = "/google.firestore.v1.Firestore/Listen/channel"
+        let hs_query: str = "VER=8&database=projects%2Fdemo-project%2Fdatabases%2F(default)&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid&zx=abc&t=1"
+        let listen_json: str = "{\"database\":\"projects/demo-project/databases/(default)\",\"addTarget\":{\"query\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]}},\"targetId\":1002}}"
+        let hs_body: str = "headers=X-Goog-Api-Client%3Agl-js%2F%20fire%2F13.5.0%0D%0A&count=1&ofs=0&req0___data__=${listen_json}"
+        let (st, body) = wc_call(mut server, "POST", path, hs_query, hs_body)
+        assert st == 200
+        let sid: str = wc_sid(body)
+        let (frames, _) = webchannel_take_pending(mut server, sid.clone(), 0)
+        // ADD, REMOVE with cause, noop.
+        assert frames.len() == 3
+        assert std.text.contains(frames[0], "\"targetChangeType\":\"ADD\"")
+        assert std.text.contains(frames[1], "\"targetChangeType\":\"REMOVE\"")
+        assert std.text.contains(frames[1], "\"cause\":{\"code\":403")
+        assert frames[2] == "[[3,[\"noop\"]]]"
+    }
+}

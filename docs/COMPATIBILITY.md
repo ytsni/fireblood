@@ -99,9 +99,9 @@ library. This page lists what is covered and what is not yet implemented.
 - Connections are served concurrently by a worker pool (`BLOOD_THREADS` sets
   its width, defaulting to 32) over shared emulator state. Idle gRPC
   connections are closed with GOAWAY after 30 seconds and calls without
-  `grpc-timeout` expire after 60 seconds. HTTP/1.1 connections are kept alive
-  until the client sends `Connection: close` or goes idle, with a 10 second
-  request read deadline (`408`) and a 64 MiB body limit (`413`).
+  `grpc-timeout` expire after 60 seconds. Each HTTP/1.1 connection handles one
+  request, with a 10 second request read deadline (`408`) and a 64 MiB body
+  limit (`413`).
 - gRPC front: unary Firestore v1 methods `GetDocument`, `ListDocuments`,
   `CreateDocument`, `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`,
   `BeginTransaction`, `Commit`, `Rollback`, `RunQuery`,
@@ -249,5 +249,6 @@ library. This page lists what is covered and what is not yet implemented.
   Emulator Hub registration (the Hub is CLI-side; the export endpoint and
   `--seed_from_export` are implemented).
 - Document timestamps are revision-based (`seconds = revision`, `nanos = 0`).
-- HTTP/2 is used for gRPC only; HTTP/1.1 keep-alive is supported for REST.
+- One request per HTTP/1.1 connection (`Connection: close`); HTTP/2 is used
+  for gRPC only.
 - gRPC compression supports `gzip` only (deflate/zstd are not negotiated).

@@ -128,8 +128,7 @@ streams:
 
 - `http.blood` parses request heads, `Content-Length` and chunked bodies,
   decodes URL/query parameters and renders responses with CORS headers and
-  HTTP/1.1 keep-alive (`Connection: close` is honoured). `http_recv` switches
-  the socket to non-blocking and
+  `Connection: close`. `http_recv` switches the socket to non-blocking and
   polls with a 10 second deadline (`HttpError.Timeout` becomes `408`).
   `http_read_preface` reads the first bytes of a connection and reports
   whether they are the HTTP/2 client preface; the bytes stay in the buffer so
@@ -203,7 +202,10 @@ streams:
 - `main.blood` parses CLI flags (`--rules`, `--seed_from_export`/`--import`),
   wraps the server state in `std.sync.Shared<std.sync.Mutex<ServerState>>`,
   and runs the accept loop; accepted descriptors are handed over a channel to
-  a pool of worker tasks that serve connections concurrently.
+  a pool of worker tasks that serve connections concurrently. Long-lived
+  streams (WebChannel back channels and REST `documents:listen`) are handed
+  off to a separate streaming worker pool (at least 16 workers) so they never
+  starve ordinary request workers.
 
 Transactions are stored in a map keyed by a base64 token (`tx-N`); the
 transaction is removed from the map around `execute`/`get`/`commit` calls and

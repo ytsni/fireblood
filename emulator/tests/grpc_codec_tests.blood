@@ -58,3 +58,57 @@ test "proto codecs round-trip Listen and Write streaming messages" {
     let lbytes: Vec<u8> = try { pb_encode_listen_response(lr.finish())? } catch { e => { let _ = e; assert false; Vec.new<u8>() } }
     assert lbytes.len() > 0
 }
+
+test "proto codecs round-trip Listen resume tokens and target causes" {
+    // Target with resume_token (field 4) and read_time (field 11).
+    let target = proto.Writer.new()
+    target.bytes(4, b"fb-1")
+    let ts = proto.Writer.new()
+    ts.int64(1, 100)
+    target.message(11, ts.view_of())
+    target.int32(5, 7)
+    let lw = proto.Writer.new()
+    lw.message(2, target.view_of())
+    let lbytes: Vec<u8> = lw.finish()
+    let ldec: std.json.Value = try { pb_decode_listen_request(lbytes.view_of())? } catch { e => { assert e.at == 999999; .Null } }
+    let add: std.json.Value = ldec.get("addTarget") ?? .Null
+    assert (add.get("resumeToken") ?? .Null).as_str() == .Some("ZmItMQ==")
+    assert (add.get("readTime") ?? .Null).as_str() == .Some("1970-01-01T00:01:40Z")
+    assert (add.get("targetId") ?? .Null).as_i64() == .Some(7)
+    // TargetChange with a cause status (field 3).
+    let lr = std.json.object()
+    let tc = std.json.object()
+    tc.push("targetChangeType", .Str { value: "REMOVE" })
+    let ids = std.buf.new<std.json.Value>()
+    ids.push(std.json.Value.from_u64(7))
+    tc.push("targetIds", .List { items: ids })
+    let cause = std.json.object()
+    cause.push("code", std.json.Value.from_i64(7))
+    cause.push("message", .Str { value: "denied" })
+    tc.push("cause", cause.finish())
+    lr.push("targetChange", tc.finish())
+    let out: Vec<u8> = try { pb_encode_listen_response(lr.finish())? } catch { e => { let _ = e; assert false; Vec.new<u8>() } }
+    // Decode the TargetChange submessage and check the cause fields.
+    let r = proto.Reader.new(out.view_of(), proto.Options.standard())?
+    let f_opt = r.next(out.view_of())?
+    let .Some(f) = f_opt else { assert false; return }
+    assert f.number() == 2
+    let sub: [u8] = f.payload(out.view_of())
+    let sr = proto.Reader.new(sub, proto.Options.standard())?
+    let cause_found: bool = false
+    while sr.next(sub)? is .Some(sf) {
+        if sf.number() == 3 && sf.wire() is .LengthDelimited {
+            cause_found = true
+            let cb: [u8] = sf.payload(sub)
+            let cr = proto.Reader.new(cb, proto.Options.standard())?
+            let code_seen: bool = false
+            let msg_seen: bool = false
+            while cr.next(cb)? is .Some(cf) {
+                if cf.number() == 1 && cf.wire() is .Varint { code_seen = cr.int32(cb, cf)? == 7 }
+                if cf.number() == 2 && cf.wire() is .LengthDelimited { msg_seen = cr.string(cb, cf)? == "denied" }
+            }
+            assert code_seen && msg_seen
+        }
+    }
+    assert cause_found
+}
