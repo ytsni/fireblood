@@ -1250,6 +1250,23 @@ pub fn Store.direct_collection_ids(s: Store, parent: Option<str>) -> Vec<str> {
 /// The direct children under `parent`, optionally restricted to one collection id.
 /// `present` is false for a placeholder that only exists because of subcollections.
 pub fn Store.direct_children(s: Store, parent: Option<str>, collection_id: Option<str>) -> Vec<ChildEntry> {
+    children_from_paths(s.all_paths(), parent, collection_id)
+}
+
+/// The direct children under `parent` as of `snapshot`, optionally restricted
+/// to one collection id. `present` is false for a placeholder that only exists
+/// because of subcollections.
+pub fn Store.direct_children_at(s: Store, snapshot: Snapshot, parent: Option<str>, collection_id: Option<str>) -> Vec<ChildEntry> {
+    if snapshot.revision == s.revision { return s.direct_children(parent, collection_id) }
+    let live: Vec<str> = Vec.new<str>()
+    let known: Vec<str> = s.known_paths()
+    for i in 0..known.len() {
+        if s.get_view_at(snapshot.revision, known[i]) is .Some(_) { live.push(known[i].clone()) }
+    }
+    children_from_paths(live, parent, collection_id)
+}
+
+priv fn children_from_paths(paths: Vec<str>, parent: Option<str>, collection_id: Option<str>) -> Vec<ChildEntry> {
     let prefix: str = match parent {
         .Some(p) => {
             let p2: str = p.clone()
@@ -1272,9 +1289,8 @@ pub fn Store.direct_children(s: Store, parent: Option<str>, collection_id: Optio
         .None => 2
     }
     let out: Vec<ChildEntry> = Vec.new<ChildEntry>()
-    let all: Vec<str> = s.all_paths()
-    for i in 0..all.len() {
-        let path: str = all[i]
+    for i in 0..paths.len() {
+        let path: str = paths[i]
         if path.len() <= base.len() || !path.starts_with(base) { continue }
         let rest: str = path[base.len()..].clone()
         let parts: Vec<str> = rest.split("/")

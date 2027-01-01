@@ -93,8 +93,8 @@ The server accepts one project/database per process and exposes:
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:batchGet` | batch get (`transaction`, `newTransaction`, `readTime`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:beginTransaction` | begin a read-write or read-only transaction |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:rollback` | roll back a transaction |
-| `POST` | `/v1/projects/{p}/databases/{d}/documents:runQuery` | structured query (filters, order, cursors, projection, `findNearest`; `transaction`, `newTransaction`, `readTime`) |
-| `POST` | `/v1/projects/{p}/databases/{d}/documents:runAggregationQuery` | count, sum and average (`transaction`, `newTransaction`, `readTime`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:runQuery` | structured query (filters, order, cursors, projection, `findNearest`; `transaction`, `newTransaction`, `readTime`, `explainOptions`) |
+| `POST` | `/v1/projects/{p}/databases/{d}/documents:runAggregationQuery` | count, sum and average (`transaction`, `newTransaction`, `readTime`, `explainOptions`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:partitionQuery` | partition cursors (`pageSize`, `pageToken`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:listCollectionIds` | direct collection ids (`pageSize`, `pageToken`) |
 | `POST` | `/v1/projects/{p}/databases/{d}/documents:batchWrite` | per-write status batch |
@@ -129,10 +129,14 @@ Limitations: no WebChannel front, no real-time listeners (gRPC `Listen` and
 `documents:write` return `501 UNIMPLEMENTED`), no security rules or
 authentication enforcement (any `Authorization` header is accepted), one
 project/database per process, no Emulator Hub or import/export, and one
-request per HTTP/1.1 connection (`Connection: close`). The server is
-single-threaded, reads a request with a 10 second deadline (`408` on timeout)
-and rejects bodies over 64 MiB (`413`). gRPC requests must be uncompressed
-(`grpc-encoding` is ignored; compressed messages return `UNIMPLEMENTED`).
+request per HTTP/1.1 connection (`Connection: close`). Connections are served
+concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to
+the CPU count) over shared emulator state; each request has a 10 second read
+deadline (`408` on timeout) and bodies over 64 MiB are rejected (`413`). gRPC
+requests must be uncompressed (`grpc-encoding` is ignored; compressed messages
+return `UNIMPLEMENTED`). `ListDocuments` supports `showMissing`, `orderBy` and
+an empty `collection_id` (kindless listing); `RunQuery` and
+`RunAggregationQuery` return `explainMetrics` when `explainOptions` is set.
 Document timestamps are revision-based (`seconds = revision`, `nanos = 0`). A
 missing document with `currentDocument.exists: true` returns `404 NOT_FOUND`;
 an existing document with `exists: false` returns `409 ALREADY_EXISTS`; an

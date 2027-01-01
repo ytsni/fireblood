@@ -96,19 +96,27 @@ library. This page lists what is covered and what is not yet implemented.
   Precondition failures map to `404 NOT_FOUND` (`exists: true` on a missing
   document), `409 ALREADY_EXISTS` (`exists: false` on an existing document)
   and `400 FAILED_PRECONDITION` (`updateTime` mismatch).
-- The server is single-threaded, one request per HTTP/1.1 connection, with a
-  10 second request read deadline (`408`) and a 64 MiB body limit (`413`).
+- Connections are served concurrently by a worker pool (`BLOOD_THREADS` sets
+  its width, defaulting to the CPU count) over shared emulator state. Each
+  HTTP/1.1 connection handles one request, with a 10 second request read
+  deadline (`408`) and a 64 MiB body limit (`413`).
 - gRPC front: unary Firestore v1 methods `GetDocument`, `ListDocuments`,
   `CreateDocument`, `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`,
   `BeginTransaction`, `Commit`, `Rollback`, `RunQuery`,
   `RunAggregationQuery`, `PartitionQuery`, `ListCollectionIds` and
   `BatchWrite`, translated to the REST handlers and back. `RunQuery` and
-  `RunAggregationQuery` stream their response messages. `grpc-timeout` is
-  honoured, compressed request messages return `UNIMPLEMENTED`, and unknown
-  methods return `UNIMPLEMENTED`. Verified against `@google-cloud/firestore`
-  9.4.1: the 20,000-document benchmark workload produces the same ingest,
-  store and 26 query-shape digests as the in-memory library and the official
-  emulator.
+  `RunAggregationQuery` stream their response messages, report a started
+  transaction in its own first message, and return `explainMetrics` when
+  `explainOptions` is set. `ListDocuments` supports `showMissing`, `orderBy`
+  (including `__name__` ascending; descending key scans return
+  `FAILED_PRECONDITION`) and an empty `collection_id` (kindless listing).
+  Explicitly empty request and response field masks are preserved.
+  `grpc-timeout` is honoured, unary requests must contain exactly one complete
+  message frame, compressed request messages return `UNIMPLEMENTED`, and
+  unknown methods return `UNIMPLEMENTED`. Verified against
+  `@google-cloud/firestore` 9.4.1: the 20,000-document benchmark workload
+  produces the same ingest, store and 26 query-shape digests as the in-memory
+  library and the official emulator.
 
 ## Not yet implemented
 

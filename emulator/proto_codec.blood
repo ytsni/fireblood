@@ -426,19 +426,25 @@ pub fn pb_decode_find_nearest(data: [u8]) -> std.json.Value fails { proto.Error 
                 o.push("distanceMeasure", .Str { value: name })
             }
             4 if f.wire() is .LengthDelimited => {
+                // Int32Value wrapper: present with no fields means 0.
                 let sub: [u8] = f.payload(data)
                 let lr = proto.Reader.new(sub, proto.Options.standard())?
+                let limit: i32 = 0
                 while lr.next(sub)? is .Some(lf) {
-                    if lf.number() == 1 && lf.wire() is .Varint { o.push("limit", std.json.Value.from_i64(lr.int32(sub, lf)?.to_i64())) }
+                    if lf.number() == 1 && lf.wire() is .Varint { limit = lr.int32(sub, lf)? }
                 }
+                o.push("limit", std.json.Value.from_i64(limit.to_i64()))
             }
             5 if f.wire() is .LengthDelimited => o.push("distanceResultField", .Str { value: r.string(data, f)? })
             6 if f.wire() is .LengthDelimited => {
+                // DoubleValue wrapper: present with no fields means 0.0.
                 let sub: [u8] = f.payload(data)
                 let dr = proto.Reader.new(sub, proto.Options.standard())?
+                let threshold: f64 = 0.0
                 while dr.next(sub)? is .Some(df) {
-                    if df.number() == 1 && df.wire() is .Fixed64 { o.push("distanceThreshold", std.json.Value.from_f64(dr.double(sub, df)?)) }
+                    if df.number() == 1 && df.wire() is .Fixed64 { threshold = dr.double(sub, df)? }
                 }
+                o.push("distanceThreshold", std.json.Value.from_f64(threshold))
             }
             _ => {}
         }
@@ -505,11 +511,14 @@ pub fn pb_decode_structured_query(data: [u8]) -> std.json.Value fails { proto.Er
                 orders.push(ord.finish())
             }
             5 if f.wire() is .LengthDelimited => {
+                // Int32Value wrapper: present with no fields means 0.
                 let sub: [u8] = f.payload(data)
                 let lr = proto.Reader.new(sub, proto.Options.standard())?
+                let limit: i32 = 0
                 while lr.next(sub)? is .Some(lf) {
-                    if lf.number() == 1 && lf.wire() is .Varint { o.push("limit", std.json.Value.from_i64(lr.int32(sub, lf)?.to_i64())) }
+                    if lf.number() == 1 && lf.wire() is .Varint { limit = lr.int32(sub, lf)? }
                 }
+                o.push("limit", std.json.Value.from_i64(limit.to_i64()))
             }
             6 if f.wire() is .Varint => o.push("offset", std.json.Value.from_i64(r.int32(data, f)?.to_i64()))
             7 if f.wire() is .LengthDelimited => o.push("startAt", pb_decode_cursor(f.payload(data))?)
@@ -535,11 +544,14 @@ pub fn pb_decode_aggregation(data: [u8]) -> std.json.Value fails { proto.Error }
                 let cr = proto.Reader.new(sub, proto.Options.standard())?
                 while cr.next(sub)? is .Some(cf) {
                     if cf.number() == 1 && cf.wire() is .LengthDelimited {
+                        // Int64Value wrapper: present with no fields means 0.
                         let us: [u8] = cf.payload(sub)
                         let ur = proto.Reader.new(us, proto.Options.standard())?
+                        let up_to: i64 = 0
                         while ur.next(us)? is .Some(uf) {
-                            if uf.number() == 1 && uf.wire() is .Varint { c.push("upTo", std.json.Value.from_i64(ur.int64(us, uf)?)) }
+                            if uf.number() == 1 && uf.wire() is .Varint { up_to = ur.int64(us, uf)? }
                         }
+                        c.push("upTo", std.json.Value.from_i64(up_to))
                     }
                 }
                 o.push("count", c.finish())
@@ -794,4 +806,81 @@ pub fn pb_encode_cursor(cursor: std.json.Value, mut w: proto.Writer) fails { Api
     }
     let before: bool = (cursor.get("before") ?? .Null).as_bool() ?? false
     if before { w.bool(2, true) }
+}
+
+/// Decodes an `ExplainOptions` message into the REST JSON options object.
+pub fn pb_decode_explain_options(data: [u8]) -> std.json.Value fails { proto.Error } {
+    let o = std.json.object()
+    let r = proto.Reader.new(data, proto.Options.standard())?
+    while r.next(data)? is .Some(f) {
+        if f.number() == 1 && f.wire() is .Varint { o.push("analyze", .Bool { value: r.bool(data, f)? }) }
+    }
+    o.finish()
+}
+
+priv fn parse_i64_or_zero(text: str) -> i64 {
+    try { std.num.parse_i64(text.trim())? } catch { e => { let _ = e; 0 } }
+}
+
+priv fn parse_duration_text(text: str) -> (i64, i32) {
+    let body: str = if text.ends_with("s") { text[..text.len() - 1].clone() } else { text.clone() }
+    let dot: Option<u64> = try { .Some(body.find(".")?) } catch { std.NotFound { .. } => .None }
+    match dot {
+        .Some(at) => {
+            let secs: i64 = parse_i64_or_zero(body[..at].clone())
+            let frac: str = body[at + 1..].clone()
+            let nanos: i64 = 0
+            let mult: i64 = 100_000_000
+            for i in 0..frac.len() {
+                if i >= 9 { break }
+                let d: i64 = frac.byte(i).to_i64() - 48
+                if d < 0 || d > 9 { break }
+                nanos += d * mult
+                mult /= 10
+            }
+            (secs, nanos.to_i32())
+        }
+        .None => (parse_i64_or_zero(body), 0)
+    }
+}
+
+/// Encodes a REST JSON `ExplainMetrics` object as an `ExplainMetrics` message.
+pub fn pb_encode_explain_metrics(v: std.json.Value) -> Vec<u8> {
+    let w = proto.Writer.new()
+    match v.get_view("planSummary") {
+        .Some(_) => {
+            let pw = proto.Writer.new()
+            w.message(1, pw.view_of())
+        }
+        .None => {}
+    }
+    match v.get_view("executionStats") {
+        .Some(es_view) => {
+            let es: std.json.Value = es_view.to_owned()
+            let ew = proto.Writer.new()
+            match es.get_view("resultsReturned") {
+                .Some(.Str { value }) => ew.int64(1, parse_i64_or_zero(value)),
+                .Some(.Number { value }) => ew.int64(1, parse_i64_or_zero(value.text)),
+                _ => {}
+            }
+            match es.get_view("executionDuration") {
+                .Some(.Str { value }) => {
+                    let (secs, nanos) = parse_duration_text(value)
+                    let dw = proto.Writer.new()
+                    dw.int64(1, secs)
+                    if nanos > 0 { dw.int32(2, nanos) }
+                    ew.message(3, dw.view_of())
+                }
+                _ => {}
+            }
+            match es.get_view("readOperations") {
+                .Some(.Str { value }) => ew.int64(4, parse_i64_or_zero(value)),
+                .Some(.Number { value }) => ew.int64(4, parse_i64_or_zero(value.text)),
+                _ => {}
+            }
+            w.message(2, ew.view_of())
+        }
+        .None => {}
+    }
+    w.finish()
 }

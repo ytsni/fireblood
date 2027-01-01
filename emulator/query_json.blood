@@ -35,8 +35,19 @@ pub fn decode_structured_query(parent: str, q: std.json.Value) -> Query fails { 
     let .List { items } = from else { fail ApiError.InvalidArgument { message: "structuredQuery.from is required" } }
     if items.len() == 0 { fail ApiError.InvalidArgument { message: "structuredQuery.from is empty" } }
     let first: std.json.Value = items.get(0).clone()
-    let collection_id: str = (first.get("collectionId") ?? .Null).as_str() ?? ""
-    let all_descendants: bool = (first.get("allDescendants") ?? .Null).as_bool() ?? false
+    let .Object { .. } = first else { fail ApiError.InvalidArgument { message: "structuredQuery.from entries must be objects" } }
+    let collection_id: str = match first.get_view("collectionId") {
+        .Some(.Str { value }) => value.clone()
+        .Some(.Null) => ""
+        .Some(_) => fail ApiError.InvalidArgument { message: "collectionId must be a string" }
+        .None => ""
+    }
+    let all_descendants: bool = match first.get_view("allDescendants") {
+        .Some(.Bool { value }) => value
+        .Some(.Null) => false
+        .Some(_) => fail ApiError.InvalidArgument { message: "allDescendants must be a boolean" }
+        .None => false
+    }
     let query: Query = if collection_id.len() == 0 {
         let g: Query = if all_descendants { Query.all_descendants() } else { Query.kindless() }
         if parent.len() > 0 {
@@ -266,7 +277,7 @@ pub fn decode_aggregations(v: std.json.Value) -> Vec<Aggregation> fails { ApiErr
             let up_to: Option<u64> = match count.get_view("upTo") {
                 .Some(u) => {
                     let n: i64 = decode_json_i64(u.clone()) ?? fail ApiError.InvalidArgument { message: "count.upTo must be an integer" }
-                    if n <= 0 { fail ApiError.InvalidArgument { message: "count.upTo must be positive" } }
+                    if n < 0 { fail ApiError.InvalidArgument { message: "count.upTo must be non-negative" } }
                     .Some(n.to_u64())
                 }
                 .None => .None

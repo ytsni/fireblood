@@ -534,21 +534,6 @@ pub fn wal_append(dir: str, revision: u64, writes: Vec<Write>) -> () needs { std
     try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "close wal" } }
 }
 
-/// Appends pre-encoded WAL records (one per line) in a single durable write.
-pub fn wal_append_lines(dir: str, lines: Vec<str>) -> () needs { std.sys.Fs } fails { DiskError } {
-    if lines.len() == 0 { return }
-    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    for i in 0..lines.len() {
-        bytes.push_str(lines[i].clone())
-        bytes.push_str("\n")
-    }
-    let path: str = wal_path(dir)
-    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Append)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "open wal" } }
-    try { std.sys.Fs.write_all(fd, bytes.view_of())? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); fail DiskError.Io { message: "write wal" } } }
-    try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(move fd); fail DiskError.Io { message: "sync wal" } } }
-    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => fail DiskError.Io { message: "close wal" } }
-}
-
 /// The outcome of replaying a WAL onto a store.
 pub struct WalReplay {
     pub valid_lines: Vec<str>

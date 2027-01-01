@@ -121,6 +121,7 @@ jobs:
             sleep 0.1
           done
           FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_smoke.mjs
+          FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_raw_smoke.mjs
 
   parity:
     name: benchmark parity

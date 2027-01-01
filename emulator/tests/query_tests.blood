@@ -1,5 +1,21 @@
 namespace fireblood;
 
+priv fn emu_row_names(rows: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    match rows {
+        .List { items } => {
+            for i in 0..items.len() {
+                let doc: std.json.Value = (items.get(i).clone()).get("document") ?? .Null
+                let name: str = (doc.get("name") ?? .Null).as_str() ?? ""
+                let at: u64 = try { name.rfind("/documents/")? } catch { std.NotFound { .. } => 0 }
+                names.push(name[at + 11..].clone())
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
 test "emulator runs structured queries" {
     provide { std.sys.MemFs } {
         let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
@@ -31,13 +47,21 @@ test "emulator runs structured queries" {
         let kindless: str = "{\"structuredQuery\":{\"from\":[{}]}}"
         let (st6, rows6) = emu_call(mut state, "POST", "${root}/documents:runQuery", kindless)
         assert st6 == 200 && rows6.len() == 3
+        let names6: Vec<str> = emu_row_names(rows6)
+        assert names6.len() == 3 && names6[0] == "users/alice" && names6[1] == "users/bob" && names6[2] == "users/carol"
         let (st7, rows7) = emu_call(mut state, "POST", "${root}/documents/users/alice:runQuery", kindless)
         assert st7 == 200 && rows7.len() == 1
+        let names7: Vec<str> = emu_row_names(rows7)
+        assert names7.len() == 1 && names7[0] == "users/alice/workouts/w1"
         let kindless_all: str = "{\"structuredQuery\":{\"from\":[{\"allDescendants\":true}]}}"
         let (st8, rows8) = emu_call(mut state, "POST", "${root}/documents/users/alice:runQuery", kindless_all)
         assert st8 == 200 && rows8.len() == 1
+        let names8: Vec<str> = emu_row_names(rows8)
+        assert names8.len() == 1 && names8[0] == "users/alice/workouts/w1"
         let (st9, rows9) = emu_call(mut state, "POST", "${root}/documents:runQuery", kindless_all)
         assert st9 == 200 && rows9.len() == 4
+        let names9: Vec<str> = emu_row_names(rows9)
+        assert names9.len() == 4 && names9[0] == "users/alice" && names9[1] == "users/alice/workouts/w1" && names9[2] == "users/bob" && names9[3] == "users/carol"
         let bad: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a..b\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"x\"}}}}}"
         let (st5, err) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad)
         assert st5 == 400 && emu_str(err.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
@@ -99,5 +123,47 @@ test "emulator runs aggregations, partitions and collection ids" {
         assert st4 == 200
         let clist: std.json.Value = ids.get("collectionIds") ?? .Null
         assert clist.len() == 1 && (clist.at(0) ?? .Null).as_str() == .Some("users")
+    }
+}
+
+test "emulator validates query selectors and explain options" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=a", "{\"fields\":{\"age\":{\"integerValue\":\"10\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=b", "{\"fields\":{\"age\":{\"integerValue\":\"20\"}}}")
+        let bad1: str = "{\"structuredQuery\":{\"from\":[\"users\"]}}"
+        let (st1, e1) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad1)
+        assert st1 == 400 && emu_str(e1.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        let bad2: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":5}]}}"
+        let (st2, e2) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad2)
+        assert st2 == 400 && emu_str(e2.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        let bad3: str = "{\"structuredQuery\":{\"from\":[{\"allDescendants\":\"yes\"}]}}"
+        let (st3, e3) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad3)
+        assert st3 == 400 && emu_str(e3.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        // explainOptions analyze=true adds metrics to the final row.
+        let q: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"explainOptions\":{\"analyze\":true}}"
+        let (st4, rows) = emu_call(mut state, "POST", "${root}/documents:runQuery", q)
+        assert st4 == 200 && rows.len() == 2
+        let last: std.json.Value = rows.at(1) ?? .Null
+        let em: std.json.Value = last.get("explainMetrics") ?? .Null
+        let es: std.json.Value = em.get("executionStats") ?? .Null
+        assert ((es.get("resultsReturned") ?? .Null).as_str() ?? "") == "2"
+        assert em.get_view("planSummary") is .Some(_)
+        // analyze=false returns only metrics.
+        let q2: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"explainOptions\":{\"analyze\":false}}"
+        let (st5, rows2) = emu_call(mut state, "POST", "${root}/documents:runQuery", q2)
+        assert st5 == 200 && rows2.len() == 1
+        let only: std.json.Value = rows2.at(0) ?? .Null
+        assert only.get_view("explainMetrics") is .Some(_) && only.get_view("document") is .None
+        // Aggregation explain options.
+        let agg: str = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"aggregations\":[{\"count\":{}}]},\"explainOptions\":{\"analyze\":true}}"
+        let (st6, arows) = emu_call(mut state, "POST", "${root}/documents:runAggregationQuery", agg)
+        assert st6 == 200 && arows.len() == 1
+        let arow: std.json.Value = arows.at(0) ?? .Null
+        assert arow.get_view("explainMetrics") is .Some(_)
+        let bad4: str = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"users\"}]},\"explainOptions\":\"yes\"}"
+        let (st7, e7) = emu_call(mut state, "POST", "${root}/documents:runQuery", bad4)
+        assert st7 == 400 && emu_str(e7.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
     }
 }

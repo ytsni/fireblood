@@ -15,22 +15,20 @@ pub struct GrpcReply {
 pub struct GrpcCallState {
     pub path: str
     pub buffer: Vec<u8>
-    pub dispatched: bool
-    pub responded: bool
     pub deadline: Option<u64>
 }
 
 /// Whether `path` names a Firestore v1 method this server implements.
 pub fn grpc_known_method(path: str) -> bool {
-    if !std.text.starts_with(path, "/google.firestore.v1.Firestore/") { return false }
-    let slash: u64 = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => 0 }
-    let method: str = path[slash + 1..].clone()
+    let prefix: str = "/google.firestore.v1.Firestore/"
+    if !std.text.starts_with(path, prefix) { return false }
+    let method: str = path[prefix.len()..].clone()
     method == "GetDocument" || method == "ListDocuments" || method == "CreateDocument" || method == "UpdateDocument" || method == "DeleteDocument" || method == "BatchGetDocuments" || method == "BeginTransaction" || method == "Commit" || method == "Rollback" || method == "RunQuery" || method == "RunAggregationQuery" || method == "PartitionQuery" || method == "ListCollectionIds" || method == "BatchWrite"
 }
 
 /// Serves one accepted HTTP/2 connection carrying Firestore gRPC calls.
 /// `buf` already holds the 24-byte client connection preface.
-pub fn serve_grpc_connection(state_box: u64, fd: std.os.Fd, move buf: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+pub fn serve_grpc_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, fd: std.os.Fd, move buf: std.bytes.Bytes) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let output: std.bytes.Bytes = std.bytes.Bytes.new()
     let cfg: http.H2Config = http.H2Config.streaming()
     cfg.max_send_body = 67_108_864
@@ -62,15 +60,16 @@ pub fn serve_grpc_connection(state_box: u64, fd: std.os.Fd, move buf: std.bytes.
             match ev {
                 .Some(event) => {
                     progressed = true
-                    grpc_handle_event(state_box, mut conn, mut output, mut calls, event)
+                    grpc_handle_event(state, mut conn, mut output, mut calls, event)
                 }
                 .None => {}
             }
         }
-        if closed { break }
+        if !closed {
+            grpc_expire_calls(mut conn, mut output, mut calls)
+        }
         if !grpc_flush_output(fd, mut output) { break }
-        let flush: DiskFlush = std.hot.try_with_box_mut(state_box, { mut state => flush_pending_disk(mut state) }) ?? DiskFlush { failed: false, message: "" }
-        let _ = flush
+        if closed { break }
         if at == input.len() {
             if input.len() > 0 { input.truncate_zeroize(0) }
             at = 0
@@ -126,7 +125,7 @@ priv fn grpc_parse_timeout(text: str) -> Option<u64> {
     .Some(n.saturating_mul(mult))
 }
 
-priv fn grpc_handle_event(state_box: u64, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, event: http.H2StreamEvent) {
+priv fn grpc_handle_event(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, event: http.H2StreamEvent) needs { std.sys.Fs } {
     match event {
         .Headers { stream, headers, end_stream } => {
             let path: str = http.h2_text(headers, ":path") ?? ""
@@ -140,8 +139,6 @@ priv fn grpc_handle_event(state_box: u64, mut conn: http.H2Conn, mut output: std
             let call: GrpcCallState = GrpcCallState {
                 path: path.clone()
                 buffer: Vec.new<u8>()
-                dispatched: false
-                responded: false
                 deadline
             }
             calls.insert(stream, call)
@@ -156,27 +153,23 @@ priv fn grpc_handle_event(state_box: u64, mut conn: http.H2Conn, mut output: std
                 return
             }
             if end_stream {
-                grpc_finish_call(state_box, mut conn, mut output, mut calls, stream)
+                grpc_finish_call(state, mut conn, mut output, mut calls, stream)
             }
         },
         .Data { stream, bytes, end_stream } => {
-            match calls.lookup(stream) {
-                .Some(call) => {
-                    let buf: Vec<u8> = call.buffer
-                    for i in 0..bytes.len() { buf.push(bytes[i]) }
-                    call.buffer = buf
-                    calls.insert(stream, call)
-                }
-                .None => {}
-            }
+            // Append in place so a message split across many DATA frames is
+            // not copied once per frame.
+            let _ = calls.modify(stream, { mut call =>
+                for i in 0..bytes.len() { call.buffer.push(bytes[i]) }
+            })
             if !end_stream && bytes.len() > 0 {
                 let _ = try { conn.release_stream_capacity(stream, bytes.len(), mut output)?; true } catch { e => { let _ = e; false } }
             }
-            grpc_process_frames(state_box, mut conn, mut output, mut calls, stream, end_stream)
+            grpc_process_frames(state, mut conn, mut output, mut calls, stream, end_stream)
         },
         .Trailers { stream, trailers } => {
             let _ = trailers
-            grpc_finish_call(state_box, mut conn, mut output, mut calls, stream)
+            grpc_finish_call(state, mut conn, mut output, mut calls, stream)
         },
         .Reset { stream, code } => {
             let _ = code
@@ -193,52 +186,9 @@ priv fn grpc_handle_event(state_box: u64, mut conn: http.H2Conn, mut output: std
     }
 }
 
-priv fn grpc_process_frames(state_box: u64, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32, end_stream: bool) {
-    let .Some(call) = calls.lookup(stream) else { return }
-    if call.responded { return }
-    let buf: Vec<u8> = call.buffer
-    let pos: u64 = 0
-    let path: str = call.path.clone()
-    while buf.len() - pos >= 5 {
-        let compressed: u8 = buf[pos]
-        let len: u64 = (buf[pos + 1].to_u64() << 24) | (buf[pos + 2].to_u64() << 16) | (buf[pos + 3].to_u64() << 8) | buf[pos + 4].to_u64()
-        if buf.len() - pos < 5 + len { break }
-        if compressed != 0 {
-            grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Unimplemented, "compressed requests are not supported") })
-            call.responded = true
-            call.buffer = Vec.new<u8>()
-            calls.insert(stream, call)
-            return
-        }
-        let payload: Vec<u8> = Vec.new<u8>()
-        for i in 0..len { payload.push(buf[pos + 5 + i]) }
-        pos += 5 + len
-        let reply: GrpcReply = if grpc_expired(call.deadline) {
-            GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") }
-        } else {
-            dispatch_grpc(state_box, path, payload)
-        }
-        grpc_send_reply(mut conn, stream, mut output, reply)
-        call.dispatched = true
-        call.responded = true
-        break
-    }
-    let rest: Vec<u8> = Vec.new<u8>()
-    for i in pos..buf.len() { rest.push(buf[i]) }
-    let truncated: bool = rest.len() > 0
-    call.buffer = rest
-    if end_stream && !call.responded {
-        let reply: GrpcReply = if truncated {
-            GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.invalid_argument("truncated request message") }
-        } else if grpc_expired(call.deadline) {
-            GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") }
-        } else {
-            dispatch_grpc(state_box, path, Vec.new<u8>())
-        }
-        grpc_send_reply(mut conn, stream, mut output, reply)
-        call.responded = true
-    }
-    calls.insert(stream, call)
+priv fn grpc_process_frames(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32, end_stream: bool) needs { std.sys.Fs } {
+    if !end_stream { return }
+    grpc_finish_call(state, mut conn, mut output, mut calls, stream)
 }
 
 priv fn grpc_expired(deadline: Option<u64>) -> bool {
@@ -248,17 +198,48 @@ priv fn grpc_expired(deadline: Option<u64>) -> bool {
     }
 }
 
-priv fn grpc_finish_call(state_box: u64, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32) {
-    let .Some(call) = calls.lookup(stream) else { return }
-    if call.responded { return }
-    let reply: GrpcReply = if grpc_expired(call.deadline) {
-        GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") }
-    } else {
-        dispatch_grpc(state_box, call.path, Vec.new<u8>())
+priv fn grpc_expire_calls(mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>) {
+    let expired: Vec<u32> = Vec.new<u32>()
+    calls.for_each { k, v => if grpc_expired(v.deadline) { expired.push(k) } }
+    for i in 0..expired.len() {
+        let stream: u32 = expired[i]
+        let _ = calls.remove(stream)
+        grpc_send_reply(mut conn, stream, mut output, GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") })
     }
+}
+
+/// Decodes the single request message of a unary call and dispatches it.
+priv fn grpc_unary_reply(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, path: str, buf: Vec<u8>, deadline: Option<u64>) -> GrpcReply needs { std.sys.Fs } {
+    if grpc_expired(deadline) {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.DeadlineExceeded, "deadline exceeded") }
+    }
+    if buf.len() == 0 {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Internal, "Half-closed without a request") }
+    }
+    if buf.len() < 5 {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Internal, "Encountered end-of-stream mid-frame") }
+    }
+    let compressed: u8 = buf[0]
+    let len: u64 = (buf[1].to_u64() << 24) | (buf[2].to_u64() << 16) | (buf[3].to_u64() << 8) | buf[4].to_u64()
+    if compressed != 0 {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Unimplemented, "compressed requests are not supported") }
+    }
+    if buf.len() < 5 + len {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Internal, "Encountered end-of-stream mid-frame") }
+    }
+    if buf.len() > 5 + len {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.new(.Internal, "Too many requests") }
+    }
+    let payload: Vec<u8> = Vec.new<u8>()
+    for i in 0..len { payload.push(buf[5 + i]) }
+    dispatch_grpc(state, path, payload)
+}
+
+priv fn grpc_finish_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, mut conn: http.H2Conn, mut output: std.bytes.Bytes, mut calls: Map<u32, GrpcCallState>, stream: u32) needs { std.sys.Fs } {
+    let .Some(call) = calls.lookup(stream) else { return }
+    let reply: GrpcReply = grpc_unary_reply(state, call.path, call.buffer, call.deadline)
     grpc_send_reply(mut conn, stream, mut output, reply)
-    call.responded = true
-    calls.insert(stream, call)
+    let _ = calls.remove(stream)
 }
 
 priv fn grpc_frame(payload: Vec<u8>) -> Vec<u8> {
@@ -363,7 +344,7 @@ priv fn grpc_internal_response() -> HttpResponse {
     }
 }
 
-priv fn grpc_rest_call(state_box: u64, method: str, path: str, query: str, body: Vec<u8>) -> (u16, std.json.Value) {
+priv fn grpc_rest_call(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, method: str, path: str, query: str, body: Vec<u8>) -> (u16, std.json.Value) needs { std.sys.Fs } {
     let req: HttpRequest = HttpRequest {
         method: method.clone()
         target: path.clone()
@@ -372,9 +353,7 @@ priv fn grpc_rest_call(state_box: u64, method: str, path: str, query: str, body:
         headers: Map.new<str, str>()
         body: body.clone()
     }
-    let resp: HttpResponse = std.hot.try_with_box_mut(state_box, { mut state =>
-        handle_request(mut state, req)
-    }) ?? grpc_internal_response()
+    let resp: HttpResponse = std.sync.Shared.with_mutex(state, { mut state => handle_request(mut state, req) })
     grpc_parse_response(resp)
 }
 
@@ -438,11 +417,11 @@ priv fn grpc_api_error(e: ApiError) -> GrpcReply {
 // --- dispatch ---
 
 /// Dispatches one decoded request message for `path`.
-pub fn dispatch_grpc(state_box: u64, path: str, payload: Vec<u8>) -> GrpcReply {
+pub fn dispatch_grpc(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, path: str, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } {
     let slash: u64 = try { std.text.rfind(path, "/")? } catch { std.NotFound { .. } => 0 }
     let method: str = path[slash + 1..].clone()
     let reply: GrpcReply = try {
-        grpc_dispatch_method(state_box, method, payload)?
+        grpc_dispatch_method(state, method, payload)?
     } catch {
         proto.Error { .. } => grpc_proto_error(),
         e => grpc_api_error(e),
@@ -450,29 +429,45 @@ pub fn dispatch_grpc(state_box: u64, path: str, payload: Vec<u8>) -> GrpcReply {
     reply
 }
 
-priv fn grpc_dispatch_method(state_box: u64, method: str, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
-    if method == "GetDocument" { return grpc_get_document_inner(state_box, payload)? }
-    if method == "ListDocuments" { return grpc_list_documents_inner(state_box, payload)? }
-    if method == "CreateDocument" { return grpc_create_document_inner(state_box, payload)? }
-    if method == "UpdateDocument" { return grpc_update_document_inner(state_box, payload)? }
-    if method == "DeleteDocument" { return grpc_delete_document_inner(state_box, payload)? }
-    if method == "BatchGetDocuments" { return grpc_batch_get_inner(state_box, payload)? }
-    if method == "BeginTransaction" { return grpc_begin_transaction_inner(state_box, payload)? }
-    if method == "Commit" { return grpc_commit_inner(state_box, payload)? }
-    if method == "Rollback" { return grpc_rollback_inner(state_box, payload)? }
-    if method == "RunQuery" { return grpc_run_query_inner(state_box, payload)? }
-    if method == "RunAggregationQuery" { return grpc_run_aggregation_inner(state_box, payload)? }
-    if method == "PartitionQuery" { return grpc_partition_query_inner(state_box, payload)? }
-    if method == "ListCollectionIds" { return grpc_list_collection_ids_inner(state_box, payload)? }
-    if method == "BatchWrite" { return grpc_batch_write_inner(state_box, payload)? }
+priv fn grpc_dispatch_method(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, method: str, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
+    if method == "GetDocument" { return grpc_get_document_inner(state, payload)? }
+    if method == "ListDocuments" { return grpc_list_documents_inner(state, payload)? }
+    if method == "CreateDocument" { return grpc_create_document_inner(state, payload)? }
+    if method == "UpdateDocument" { return grpc_update_document_inner(state, payload)? }
+    if method == "DeleteDocument" { return grpc_delete_document_inner(state, payload)? }
+    if method == "BatchGetDocuments" { return grpc_batch_get_inner(state, payload)? }
+    if method == "BeginTransaction" { return grpc_begin_transaction_inner(state, payload)? }
+    if method == "Commit" { return grpc_commit_inner(state, payload)? }
+    if method == "Rollback" { return grpc_rollback_inner(state, payload)? }
+    if method == "RunQuery" { return grpc_run_query_inner(state, payload)? }
+    if method == "RunAggregationQuery" { return grpc_run_aggregation_inner(state, payload)? }
+    if method == "PartitionQuery" { return grpc_partition_query_inner(state, payload)? }
+    if method == "ListCollectionIds" { return grpc_list_collection_ids_inner(state, payload)? }
+    if method == "BatchWrite" { return grpc_batch_write_inner(state, payload)? }
     return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.unimplemented("unknown method: ${method}") }
 }
 
 // --- method handlers ---
 
-priv fn grpc_get_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+/// Returns a copy of a REST document object without its `fields` entry, used
+/// for an explicitly empty response field mask.
+priv fn grpc_without_fields(doc: std.json.Value) -> std.json.Value {
+    match doc {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                if keys.get(i).clone() != "fields" { o.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+            o.finish()
+        }
+        _ => doc
+    }
+}
+
+priv fn grpc_get_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let name: str = ""
+    let has_mask: bool = false
     let mask: Vec<str> = Vec.new<str>()
     let transaction: Option<Vec<u8>> = .None
     let read_time: Option<str> = .None
@@ -480,7 +475,10 @@ priv fn grpc_get_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply f
     while r.next(data)? is .Some(f) {
         match f.number() {
             1 if f.wire() is .LengthDelimited => name = r.string(data, f)?
-            2 if f.wire() is .LengthDelimited => mask = pb_decode_mask(f.payload(data))?
+            2 if f.wire() is .LengthDelimited => {
+                has_mask = true
+                mask = pb_decode_mask(f.payload(data))?
+            }
             3 if f.wire() is .LengthDelimited => transaction = .Some(r.bytes(data, f)?)
             5 if f.wire() is .LengthDelimited => read_time = .Some((pb_decode_timestamp_json(f.payload(data))?).as_str() ?? "")
             _ => {}
@@ -497,21 +495,23 @@ priv fn grpc_get_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply f
         .Some(rt) => grpc_query_add(mut q, "readTime", grpc_url_encode(rt)),
         .None => {}
     }
-    let (status, body) = grpc_rest_call(state_box, "GET", path, q, Vec.new<u8>())
+    let (status, body) = grpc_rest_call(state, "GET", path, q, Vec.new<u8>())
     if status != 200 { return grpc_error_reply(status, body) }
+    let doc: std.json.Value = if has_mask && mask.len() == 0 { grpc_without_fields(body) } else { body }
     let w = proto.Writer.new()
-    pb_encode_document(body, mut w)?
+    pb_encode_document(doc, mut w)?
     let msgs: Vec<Vec<u8>> = [w.finish()]
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_list_documents_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_list_documents_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let collection_id: str = ""
     let page_size: i32 = 0
     let page_token: str = ""
     let order_by: str = ""
+    let has_mask: bool = false
     let mask: Vec<str> = Vec.new<str>()
     let transaction: Option<Vec<u8>> = .None
     let read_time: Option<str> = .None
@@ -524,15 +524,23 @@ priv fn grpc_list_documents_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply
             3 if f.wire() is .Varint => page_size = r.int32(data, f)?
             4 if f.wire() is .LengthDelimited => page_token = r.string(data, f)?
             6 if f.wire() is .LengthDelimited => order_by = r.string(data, f)?
-            7 if f.wire() is .LengthDelimited => mask = pb_decode_mask(f.payload(data))?
+            7 if f.wire() is .LengthDelimited => {
+                has_mask = true
+                mask = pb_decode_mask(f.payload(data))?
+            }
             8 if f.wire() is .LengthDelimited => transaction = .Some(r.bytes(data, f)?)
             10 if f.wire() is .LengthDelimited => read_time = .Some((pb_decode_timestamp_json(f.payload(data))?).as_str() ?? "")
             12 if f.wire() is .Varint => show_missing = r.bool(data, f)?
             _ => {}
         }
     }
-    let path: str = "/v1/${parent}/${collection_id}"
+    if show_missing && collection_id.len() == 0 {
+        return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.invalid_argument("collection id must be set when show_missing is true") }
+    }
+    // An empty collection_id lists documents kindlessly under the parent.
+    let path: str = if collection_id.len() == 0 { "/v1/${parent}" } else { "/v1/${parent}/${collection_id}" }
     let q: str = ""
+    if collection_id.len() == 0 { grpc_query_add(mut q, "kindless", "true") }
     if page_size > 0 { grpc_query_add(mut q, "pageSize", std.json.encode(page_size.to_u64())) }
     if page_token.len() > 0 { grpc_query_add(mut q, "pageToken", grpc_url_encode(page_token)) }
     if order_by.len() > 0 { grpc_query_add(mut q, "orderBy", grpc_url_encode(order_by)) }
@@ -546,14 +554,16 @@ priv fn grpc_list_documents_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply
         .None => {}
     }
     if show_missing { grpc_query_add(mut q, "showMissing", "true") }
-    let (status, body) = grpc_rest_call(state_box, "GET", path, q, Vec.new<u8>())
+    let (status, body) = grpc_rest_call(state, "GET", path, q, Vec.new<u8>())
     if status != 200 { return grpc_error_reply(status, body) }
     let w = proto.Writer.new()
     match body.get_view("documents") {
         .Some(.List { items }) => {
             for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                let doc: std.json.Value = if has_mask && mask.len() == 0 { grpc_without_fields(item) } else { item }
                 let dw = proto.Writer.new()
-                pb_encode_document(items.get(i).clone(), mut dw)?
+                pb_encode_document(doc, mut dw)?
                 w.message(1, dw.view_of())
             }
         }
@@ -565,12 +575,13 @@ priv fn grpc_list_documents_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_create_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_create_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let collection_id: str = ""
     let document_id: str = ""
     let document: std.json.Value = .Null
+    let has_mask: bool = false
     let mask: Vec<str> = Vec.new<str>()
     let r = proto.Reader.new(data, proto.Options.standard())?
     while r.next(data)? is .Some(f) {
@@ -579,7 +590,10 @@ priv fn grpc_create_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
             2 if f.wire() is .LengthDelimited => collection_id = r.string(data, f)?
             3 if f.wire() is .LengthDelimited => document_id = r.string(data, f)?
             4 if f.wire() is .LengthDelimited => document = pb_decode_document(f.payload(data))?
-            5 if f.wire() is .LengthDelimited => mask = pb_decode_mask(f.payload(data))?
+            5 if f.wire() is .LengthDelimited => {
+                has_mask = true
+                mask = pb_decode_mask(f.payload(data))?
+            }
             _ => {}
         }
     }
@@ -588,19 +602,21 @@ priv fn grpc_create_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
     if document_id.len() > 0 { grpc_query_add(mut q, "documentId", grpc_url_encode(document_id)) }
     for i in 0..mask.len() { grpc_query_add(mut q, "mask.fieldPaths", grpc_url_encode(mask[i].clone())) }
     let body_bytes: Vec<u8> = grpc_json_body(document)
-    let (status, body) = grpc_rest_call(state_box, "POST", path, q, body_bytes)
+    let (status, body) = grpc_rest_call(state, "POST", path, q, body_bytes)
     if status != 200 { return grpc_error_reply(status, body) }
+    let doc: std.json.Value = if has_mask && mask.len() == 0 { grpc_without_fields(body) } else { body }
     let w = proto.Writer.new()
-    pb_encode_document(body, mut w)?
+    pb_encode_document(doc, mut w)?
     let msgs: Vec<Vec<u8>> = [w.finish()]
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_update_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_update_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let document: std.json.Value = .Null
     let has_update_mask: bool = false
     let update_mask: Vec<str> = Vec.new<str>()
+    let has_mask: bool = false
     let mask: Vec<str> = Vec.new<str>()
     let pre: std.json.Value = .Null
     let r = proto.Reader.new(data, proto.Options.standard())?
@@ -611,7 +627,10 @@ priv fn grpc_update_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
                 has_update_mask = true
                 update_mask = pb_decode_mask(f.payload(data))?
             }
-            3 if f.wire() is .LengthDelimited => mask = pb_decode_mask(f.payload(data))?
+            3 if f.wire() is .LengthDelimited => {
+                has_mask = true
+                mask = pb_decode_mask(f.payload(data))?
+            }
             4 if f.wire() is .LengthDelimited => pre = pb_decode_precondition(f.payload(data))?
             _ => {}
         }
@@ -630,10 +649,15 @@ priv fn grpc_update_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
         _ => {}
     }
     let body_bytes: Vec<u8> = grpc_json_body(document)
-    let (status, body) = if has_update_mask && update_mask.len() == 0 {
-        grpc_rest_update_empty_mask(state_box, name, body_bytes, pre, mask)
+    // An explicitly empty update mask or response mask cannot be expressed as
+    // REST query parameters, so those requests go through the explicit path.
+    let need_explicit: bool = (has_update_mask && update_mask.len() == 0) || (has_mask && mask.len() == 0)
+    let (status, body) = if need_explicit {
+        let upd: Option<Vec<str>> = if has_update_mask { .Some(update_mask) } else { .None }
+        let resp_mask: Option<Vec<str>> = if has_mask { .Some(mask) } else { .None }
+        grpc_rest_update_explicit(state, name, body_bytes, upd, pre, resp_mask)
     } else {
-        grpc_rest_call(state_box, "PATCH", path, q, body_bytes)
+        grpc_rest_call(state, "PATCH", path, q, body_bytes)
     }
     if status != 200 { return grpc_error_reply(status, body) }
     let w = proto.Writer.new()
@@ -642,24 +666,46 @@ priv fn grpc_update_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_rest_update_empty_mask(state_box: u64, path: str, body: Vec<u8>, pre: std.json.Value, mask: Vec<str>) -> (u16, std.json.Value) {
-    let pre_obj: Precondition = try { precondition_from_object(pre)? } catch { e => return grpc_parse_response(api_error_response(e)) }
+priv fn grpc_decode_mask_list(list: Vec<str>) -> std.Result<Vec<Vec<str>>, ApiError> {
     let segs: Vec<Vec<str>> = Vec.new<Vec<str>>()
-    for i in 0..mask.len() {
-        let res: std.Result<Vec<str>, ApiError> = try { .Ok(decode_field_segments(mask[i].clone())?) } catch { e => .Err(e) }
+    for i in 0..list.len() {
+        let res: std.Result<Vec<str>, ApiError> = try { .Ok(decode_field_segments(list[i].clone())?) } catch { e => .Err(e) }
         match res {
-            .Ok(s) => segs.push(s)
-            .Err(e) => return grpc_parse_response(api_error_response(e))
+            .Ok(s) => segs.push(s),
+            .Err(e) => return .Err(e)
         }
     }
-    let resp_mask: Option<Vec<Vec<str>>> = if mask.len() > 0 { .Some(segs) } else { .None }
-    let resp: HttpResponse = std.hot.try_with_box_mut(state_box, { mut state =>
-        try { update_document_explicit(mut state, path, body, .Some(Vec.new<Vec<str>>()), pre_obj, resp_mask)? } catch { e => api_error_response(e) }
-    }) ?? grpc_internal_response()
+    .Ok(segs)
+}
+
+priv fn grpc_update_explicit_inner(mut state: EmulatorState, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre_obj: Precondition, resp_mask: Option<Vec<str>>) -> HttpResponse needs { std.sys.Fs } {
+    let path: str = try { decode_document_name(state.store.database, name)? } catch { e => return api_error_response(e) }
+    let mask_paths: Option<Vec<Vec<str>>> = match update_mask {
+        .Some(list) => match grpc_decode_mask_list(list) {
+            .Ok(segs) => .Some(segs),
+            .Err(e) => return api_error_response(e)
+        },
+        .None => .None
+    }
+    let resp_segs: Option<Vec<Vec<str>>> = match resp_mask {
+        .Some(list) => match grpc_decode_mask_list(list) {
+            .Ok(segs) => .Some(segs),
+            .Err(e) => return api_error_response(e)
+        },
+        .None => .None
+    }
+    try { update_document_explicit(mut state, path, body, mask_paths, pre_obj, resp_segs)? } catch { e => api_error_response(e) }
+}
+
+priv fn grpc_rest_update_explicit(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, name: str, body: Vec<u8>, update_mask: Option<Vec<str>>, pre: std.json.Value, resp_mask: Option<Vec<str>>) -> (u16, std.json.Value) needs { std.sys.Fs } {
+    let pre_obj: Precondition = try { precondition_from_object(pre)? } catch { e => return grpc_parse_response(api_error_response(e)) }
+    let resp: HttpResponse = std.sync.Shared.with_mutex(state, { mut state =>
+        grpc_update_explicit_inner(mut state, name, body, update_mask, pre_obj, resp_mask)
+    })
     grpc_parse_response(resp)
 }
 
-priv fn grpc_delete_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error } {
+priv fn grpc_delete_document_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let name: str = ""
     let pre: std.json.Value = .Null
@@ -681,12 +727,13 @@ priv fn grpc_delete_document_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
         .Some(.Str { value }) => grpc_query_add(mut q, "currentDocument.updateTime", grpc_url_encode(value)),
         _ => {}
     }
-    let (status, body) = grpc_rest_call(state_box, "DELETE", path, q, Vec.new<u8>())
+    let (status, body) = grpc_rest_call(state, "DELETE", path, q, Vec.new<u8>())
     if status != 200 { return grpc_error_reply(status, body) }
-    return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.ok() }
+    let msgs: Vec<Vec<u8>> = [Vec.new<u8>()]
+    return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_batch_get_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_batch_get_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let documents: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -728,7 +775,7 @@ priv fn grpc_batch_get_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fail
         .None => {}
     }
     let path: str = "/v1/${database}/documents:batchGet"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let tx_token: Option<str> = .None
     let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
@@ -789,7 +836,7 @@ priv fn grpc_batch_get_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fail
     return GrpcReply { messages, status: grpc.Status.ok() }
 }
 
-priv fn grpc_begin_transaction_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error } {
+priv fn grpc_begin_transaction_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let options: std.json.Value = .Null
@@ -804,7 +851,7 @@ priv fn grpc_begin_transaction_inner(state_box: u64, payload: Vec<u8>) -> GrpcRe
     let body = std.json.object()
     if options is .Object { .. } { body.push("options", options) }
     let path: str = "/v1/${database}/documents:beginTransaction"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let token: str = (resp.get("transaction") ?? .Null).as_str() ?? ""
     let w = proto.Writer.new()
@@ -814,7 +861,7 @@ priv fn grpc_begin_transaction_inner(state_box: u64, payload: Vec<u8>) -> GrpcRe
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_commit_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_commit_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let writes: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -835,7 +882,7 @@ priv fn grpc_commit_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails {
         .None => {}
     }
     let path: str = "/v1/${database}/documents:commit"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let w = proto.Writer.new()
     match resp.get_view("writeResults") {
@@ -856,7 +903,7 @@ priv fn grpc_commit_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails {
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_rollback_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error } {
+priv fn grpc_rollback_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let transaction: Vec<u8> = Vec.new<u8>()
@@ -871,18 +918,20 @@ priv fn grpc_rollback_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails
     let body = std.json.object()
     body.push("transaction", .Str { value: grpc_b64(transaction) })
     let path: str = "/v1/${database}/documents:rollback"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
-    return GrpcReply { messages: Vec.new<Vec<u8>>(), status: grpc.Status.ok() }
+    let msgs: Vec<Vec<u8>> = [Vec.new<u8>()]
+    return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_run_query_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_run_query_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let sq: Option<std.json.Value> = .None
     let transaction: Option<Vec<u8>> = .None
     let new_tx: Option<std.json.Value> = .None
     let read_time: Option<str> = .None
+    let explain: Option<std.json.Value> = .None
     let r = proto.Reader.new(data, proto.Options.standard())?
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -891,6 +940,7 @@ priv fn grpc_run_query_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fail
             5 if f.wire() is .LengthDelimited => transaction = .Some(r.bytes(data, f)?)
             6 if f.wire() is .LengthDelimited => new_tx = .Some(pb_decode_transaction_options(f.payload(data))?)
             7 if f.wire() is .LengthDelimited => read_time = .Some((pb_decode_timestamp_json(f.payload(data))?).as_str() ?? "")
+            10 if f.wire() is .LengthDelimited => explain = .Some(pb_decode_explain_options(f.payload(data))?)
             _ => {}
         }
     }
@@ -911,8 +961,12 @@ priv fn grpc_run_query_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fail
         .Some(rt) => body.push("readTime", .Str { value: rt }),
         .None => {}
     }
+    match explain {
+        .Some(o) => body.push("explainOptions", o),
+        .None => {}
+    }
     let path: str = "/v1/${parent}:runQuery"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     return grpc_run_query_reply(resp)?
 }
@@ -934,18 +988,20 @@ priv fn grpc_run_query_reply(resp: std.json.Value) -> GrpcReply fails { ApiError
         _ => {}
     }
     let messages: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    // The transaction is reported in its own response message with no other
+    // fields set, before any query results.
+    match tx_token {
+        .Some(t) => {
+            let tw = proto.Writer.new()
+            let tb: Vec<u8> = grpc_b64_decode(t)
+            tw.bytes(2, tb.view_of())
+            messages.push(tw.finish())
+        }
+        .None => {}
+    }
     for i in 0..rows.len() {
         let row: std.json.Value = rows[i].clone()
         let w = proto.Writer.new()
-        if i == 0 {
-            match tx_token {
-                .Some(t) => {
-                    let tb: Vec<u8> = grpc_b64_decode(t)
-                    w.bytes(2, tb.view_of())
-                }
-                .None => {}
-            }
-        }
         match row.get_view("document") {
             .Some(doc) => {
                 let dw = proto.Writer.new()
@@ -962,18 +1018,26 @@ priv fn grpc_run_query_reply(resp: std.json.Value) -> GrpcReply fails { ApiError
             .Some(.Bool { value }) => if value { w.bool(6, true) },
             _ => {}
         }
+        match row.get_view("explainMetrics") {
+            .Some(em) => {
+                let emb: Vec<u8> = pb_encode_explain_metrics(em.clone())
+                w.message(11, emb.view_of())
+            }
+            .None => {}
+        }
         messages.push(w.finish())
     }
     return GrpcReply { messages, status: grpc.Status.ok() }
 }
 
-priv fn grpc_run_aggregation_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_run_aggregation_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let saq: Option<std.json.Value> = .None
     let transaction: Option<Vec<u8>> = .None
     let new_tx: Option<std.json.Value> = .None
     let read_time: Option<str> = .None
+    let explain: Option<std.json.Value> = .None
     let r = proto.Reader.new(data, proto.Options.standard())?
     while r.next(data)? is .Some(f) {
         match f.number() {
@@ -982,6 +1046,7 @@ priv fn grpc_run_aggregation_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
             4 if f.wire() is .LengthDelimited => transaction = .Some(r.bytes(data, f)?)
             5 if f.wire() is .LengthDelimited => new_tx = .Some(pb_decode_transaction_options(f.payload(data))?)
             6 if f.wire() is .LengthDelimited => read_time = .Some((pb_decode_timestamp_json(f.payload(data))?).as_str() ?? "")
+            8 if f.wire() is .LengthDelimited => explain = .Some(pb_decode_explain_options(f.payload(data))?)
             _ => {}
         }
     }
@@ -1002,8 +1067,12 @@ priv fn grpc_run_aggregation_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
         .Some(rt) => body.push("readTime", .Str { value: rt }),
         .None => {}
     }
+    match explain {
+        .Some(o) => body.push("explainOptions", o),
+        .None => {}
+    }
     let path: str = "/v1/${parent}:runAggregationQuery"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let tx_token: Option<str> = .None
     let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
@@ -1021,18 +1090,18 @@ priv fn grpc_run_aggregation_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
         _ => {}
     }
     let messages: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    match tx_token {
+        .Some(t) => {
+            let tw = proto.Writer.new()
+            let tb: Vec<u8> = grpc_b64_decode(t)
+            tw.bytes(2, tb.view_of())
+            messages.push(tw.finish())
+        }
+        .None => {}
+    }
     for i in 0..rows.len() {
         let row: std.json.Value = rows[i].clone()
         let w = proto.Writer.new()
-        if i == 0 {
-            match tx_token {
-                .Some(t) => {
-                    let tb: Vec<u8> = grpc_b64_decode(t)
-                    w.bytes(2, tb.view_of())
-                }
-                .None => {}
-            }
-        }
         match row.get_view("result") {
             .Some(result) => {
                 let rw = proto.Writer.new()
@@ -1057,12 +1126,19 @@ priv fn grpc_run_aggregation_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
             .Some(.Str { value }) => pb_write_timestamp_str(mut w, 3, value)?,
             _ => {}
         }
+        match row.get_view("explainMetrics") {
+            .Some(em) => {
+                let emb: Vec<u8> = pb_encode_explain_metrics(em.clone())
+                w.message(10, emb.view_of())
+            }
+            .None => {}
+        }
         messages.push(w.finish())
     }
     return GrpcReply { messages, status: grpc.Status.ok() }
 }
 
-priv fn grpc_partition_query_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_partition_query_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let sq: Option<std.json.Value> = .None
@@ -1095,7 +1171,7 @@ priv fn grpc_partition_query_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
         .None => {}
     }
     let path: str = "/v1/${parent}:partitionQuery"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let w = proto.Writer.new()
     match resp.get_view("partitions") {
@@ -1114,7 +1190,7 @@ priv fn grpc_partition_query_inner(state_box: u64, payload: Vec<u8>) -> GrpcRepl
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_list_collection_ids_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error } {
+priv fn grpc_list_collection_ids_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error } {
     let data: [u8] = payload.view_of()
     let parent: str = ""
     let page_size: i32 = 0
@@ -1138,7 +1214,7 @@ priv fn grpc_list_collection_ids_inner(state_box: u64, payload: Vec<u8>) -> Grpc
         .None => {}
     }
     let path: str = "/v1/${parent}:listCollectionIds"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let w = proto.Writer.new()
     match resp.get_view("collectionIds") {
@@ -1156,7 +1232,7 @@ priv fn grpc_list_collection_ids_inner(state_box: u64, payload: Vec<u8>) -> Grpc
     return GrpcReply { messages: msgs, status: grpc.Status.ok() }
 }
 
-priv fn grpc_batch_write_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fails { proto.Error, ApiError } {
+priv fn grpc_batch_write_inner(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, payload: Vec<u8>) -> GrpcReply needs { std.sys.Fs } fails { proto.Error, ApiError } {
     let data: [u8] = payload.view_of()
     let database: str = ""
     let writes: buf<std.json.Value> = std.buf.new<std.json.Value>()
@@ -1171,7 +1247,7 @@ priv fn grpc_batch_write_inner(state_box: u64, payload: Vec<u8>) -> GrpcReply fa
     let body = std.json.object()
     body.push("writes", .List { items: writes })
     let path: str = "/v1/${database}/documents:batchWrite"
-    let (status, resp) = grpc_rest_call(state_box, "POST", path, "", grpc_json_body(body.finish()))
+    let (status, resp) = grpc_rest_call(state, "POST", path, "", grpc_json_body(body.finish()))
     if status != 200 { return grpc_error_reply(status, resp) }
     let w = proto.Writer.new()
     match resp.get_view("writeResults") {

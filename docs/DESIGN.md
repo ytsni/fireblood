@@ -110,9 +110,12 @@ round-trips exactly.
 
 ## Server fronts
 
-`fireblood-emulator` (`emulator/`) is a single-threaded server over
-`std.sys.Net` that translates Firestore REST `v1` and gRPC requests into
-library calls:
+`fireblood-emulator` (`emulator/`) is a server over `std.sys.Net` that
+translates Firestore REST `v1` and gRPC requests into library calls. The
+accept loop hands each connection to a worker pool (`std.tasks` forks over a
+channel of file descriptors); workers share one `EmulatorState` behind a
+`std.sync.Mutex`, so a long-lived gRPC connection does not block other
+clients:
 
 - `http.blood` parses request heads, `Content-Length` and chunked bodies,
   decodes URL/query parameters and renders responses with CORS headers and
@@ -137,24 +140,29 @@ library calls:
   feeds the pre-read preface and socket bytes into `receive_stream`, parses
   the 5-byte gRPC message framing, dispatches unary Firestore v1 methods
   through the REST handlers, and writes replies with `send_grpc_ok` or
-  headers/data/trailers. Errors use Trailers-Only responses. `grpc-timeout`
-  sets a per-call deadline; compressed messages and unknown methods return
-  `UNIMPLEMENTED`.
+  headers/data/trailers. Errors use Trailers-Only responses. A unary call is
+  dispatched only after END_STREAM and must carry exactly one complete
+  message frame; `grpc-timeout` sets a per-call deadline that is also enforced
+  while waiting for request data. Compressed messages and unknown methods
+  return `UNIMPLEMENTED`. Explicitly empty field masks are preserved, and
+  `explainOptions` produces `explainMetrics` on the final response message.
 - `server.blood` holds `EmulatorState` (store, project, database, optional
-  disk directory, transaction table, pending WAL lines and clear flag), routes
-  requests, and implements the document, commit, transaction, query,
-  aggregation, partition, batch and emulator-clear handlers. Request handling
-  is pure: `state_commit` validates writes, queues the WAL line and commits in
-  memory, returning per-write outcomes (`updateTime`, `transformResults`) from
-  `Store.commit_with_outcomes`; `handle_clear` resets the store and marks a
-  pending clear. `flush_pending_disk` writes the queued WAL lines or clear
-  marker after each request, and a flush failure turns a `200` into
-  `503 persistence unavailable`. Document listing at a snapshot uses
-  `Store.collection_paths_at`; clearing a disk store writes a `clear.marker`
-  first so an interrupted clear is finished on the next `DiskStore.open`.
-- `main.blood` parses CLI flags, boxes the emulator state once with
-  `std.hot.try_box_new_shared`, and runs the accept loop; each connection
-  handler borrows the shared state through `std.hot.try_with_box_mut`.
+  disk directory, transaction table and `wal_broken` flag), routes requests,
+  and implements the document, commit, transaction, query, aggregation,
+  partition, batch and emulator-clear handlers. `state_commit` validates
+  writes, appends the WAL record synchronously when disk-backed (marking
+  `wal_broken` on failure before any in-memory commit), then commits in memory
+  and returns per-write outcomes (`updateTime`, `transformResults`) from
+  `Store.commit_with_outcomes`. `handle_clear` clears the disk store first
+  (writing a `clear.marker` so an interrupted clear is finished on the next
+  `DiskStore.open`) and only then resets the in-memory store; a failed clear
+  leaves the live store intact. Document listing at a snapshot uses
+  `Store.direct_children_at` and supports `showMissing`, `orderBy` and
+  kindless scopes.
+- `main.blood` parses CLI flags, wraps the emulator state in
+  `std.sync.Shared<std.sync.Mutex<EmulatorState>>`, and runs the accept loop;
+  accepted descriptors are handed over a channel to a pool of worker tasks
+  that serve connections concurrently.
 
 Transactions are stored in a map keyed by a base64 token (`tx-N`); the
 transaction is removed from the map around `execute`/`get`/`commit` calls and

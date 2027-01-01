@@ -10,13 +10,7 @@ priv fn emu_req(method: str, path: str, body: str) -> HttpRequest {
 }
 
 priv fn emu_call(mut state: EmulatorState, method: str, path: str, body: str) -> (u16, std.json.Value) needs { std.sys.Fs } {
-    let resp0: HttpResponse = try { route(mut state, emu_req(method, path, body))? } catch { e => api_error_response(e) }
-    let flush: DiskFlush = flush_pending_disk(mut state)
-    let resp: HttpResponse = if flush.failed && resp0.status == 200 {
-        api_error_response(ApiError.Unavailable { message: "persistence unavailable: ${flush.message}" })
-    } else {
-        resp0
-    }
+    let resp: HttpResponse = try { route(mut state, emu_req(method, path, body))? } catch { e => api_error_response(e) }
     let parsed: std.json.Value = if resp.body.len() == 0 { .Null } else { std.json.decode<std.json.Value>(resp.body) ?? .Null }
     (resp.status, parsed)
 }
@@ -579,5 +573,62 @@ test "emulator transaction tokens are unique across instances" {
         assert t1.len() > 0 && t2.len() > 0
         assert t1 != t2
         assert t1 != "dHgtMQ=="
+    }
+}
+
+test "emulator list documents showMissing, orderBy and kindless" {
+    provide { std.sys.MemFs } {
+        let state: EmulatorState = emulator_state_new("demo-project", "(default)", .None)?
+        let root: str = emu_root()
+        let _ = emu_call(mut state, "POST", "${root}/documents/users/alice/workouts?documentId=w1", "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=bob", "{\"fields\":{\"a\":{\"integerValue\":\"2\"},\"age\":{\"integerValue\":\"30\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users/carol/workouts?documentId=w2", "{\"fields\":{\"a\":{\"integerValue\":\"3\"}}}")
+        let _ = emu_call(mut state, "POST", "${root}/documents/users?documentId=dave", "{\"fields\":{\"a\":{\"integerValue\":\"4\"},\"age\":{\"integerValue\":\"20\"}}}")
+        // showMissing includes placeholders with only a name.
+        let (st, listed) = emu_call(mut state, "GET", "${root}/documents/users?showMissing=true", "")
+        assert st == 200
+        let docs: std.json.Value = listed.get("documents") ?? .Null
+        assert docs.len() == 4
+        let d0: std.json.Value = docs.at(0) ?? .Null
+        assert emu_str(d0, "name").ends_with("/users/alice")
+        assert d0.get_view("fields") is .None && d0.get_view("createTime") is .None
+        let d1: std.json.Value = docs.at(1) ?? .Null
+        assert emu_str(d1, "name").ends_with("/users/bob") && emu_field_int(d1, "a") == 2
+        // showMissing cannot be combined with orderBy or an empty collection id.
+        let (st2, err2) = emu_call(mut state, "GET", "${root}/documents/users?showMissing=true&orderBy=age", "")
+        assert st2 == 400 && emu_str(err2.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        let (st3, err3) = emu_call(mut state, "GET", "${root}/documents?kindless=true&showMissing=true", "")
+        assert st3 == 400 && emu_str(err3.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        // orderBy sorts by field, excludes documents missing the field, and rejects descending key scans.
+        let (st4, asc) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age", "")
+        assert st4 == 200
+        let adocs: std.json.Value = asc.get("documents") ?? .Null
+        assert adocs.len() == 2
+        assert emu_str(adocs.at(0) ?? .Null, "name").ends_with("/users/dave")
+        assert emu_str(adocs.at(1) ?? .Null, "name").ends_with("/users/bob")
+        let (st5, desc) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=age%20desc", "")
+        assert st5 == 200
+        let ddocs: std.json.Value = desc.get("documents") ?? .Null
+        assert ddocs.len() == 2
+        assert emu_str(ddocs.at(0) ?? .Null, "name").ends_with("/users/bob")
+        let (st6, err6) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=__name__%20desc", "")
+        assert st6 == 400 && emu_str(err6.get("error") ?? .Null, "status") == "FAILED_PRECONDITION"
+        let (st7, err7) = emu_call(mut state, "GET", "${root}/documents/users?orderBy=a..b", "")
+        assert st7 == 400 && emu_str(err7.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
+        // Kindless listing at the root returns top-level documents; under a document it returns direct children.
+        let (st8, root_list) = emu_call(mut state, "GET", "${root}/documents?kindless=true", "")
+        assert st8 == 200
+        let rdocs: std.json.Value = root_list.get("documents") ?? .Null
+        assert rdocs.len() == 2
+        assert emu_str(rdocs.at(0) ?? .Null, "name").ends_with("/users/bob")
+        assert emu_str(rdocs.at(1) ?? .Null, "name").ends_with("/users/dave")
+        let (st9, child_list) = emu_call(mut state, "GET", "${root}/documents/users/alice?kindless=true", "")
+        assert st9 == 200
+        let cdocs: std.json.Value = child_list.get("documents") ?? .Null
+        assert cdocs.len() == 1
+        assert emu_str(cdocs.at(0) ?? .Null, "name").ends_with("/users/alice/workouts/w1")
+        // A collection path with a known action suffix is a bad parent, not a custom method.
+        let (st10, err10) = emu_call(mut state, "POST", "${root}/documents/users:runQuery", "{}")
+        assert st10 == 400 && emu_str(err10.get("error") ?? .Null, "status") == "INVALID_ARGUMENT"
     }
 }

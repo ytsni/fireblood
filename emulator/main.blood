@@ -21,7 +21,7 @@ priv fn parse_host(host: str) -> Option<u32> {
     .Some(bits)
 }
 
-pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let args: Vec<str> = std.os.args()
     let host: str = "127.0.0.1"
     let port: u16 = 8080
@@ -85,14 +85,8 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("fireblood-emulator: ${disk_message(e)}")
         return 1
     } }
-    let state_box: u64 = match std.hot.try_box_new_shared(move state) {
-        .Ok(raw) => raw,
-        .Err(returned) => {
-            let _ = returned
-            std.sys.Stdio.eprintln("fireblood-emulator: failed to allocate emulator state")
-            return 1
-        }
-    }
+    let shared: std.sync.Shared<std.sync.Mutex<EmulatorState>> = std.sync.Shared.new_mutex(move state)
+    defer std.sync.Shared.release_mutex(move shared)
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host_bits), port)
     let listener: std.os.Fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })? } catch { e => {
         let _ = e
@@ -111,11 +105,40 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
     banner.push(database_id)
     banner.push(")\n")
     std.sys.Stdio.write_out(banner) ?? ()
-    while true {
-        let conn: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => { let _ = e; continue } }
-        serve_connection(state_box, conn)
-        std.sys.Net.close_quiet(move conn)
-    }
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    let sink: std.sync.Sink<std.os.Fd> = ch.sink()
+    std.sync.Channel.with_receiver(ch, { rx =>
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            defer Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t| std.tasks.Task.cancel(move t))
+            let w: u64 = 0
+            while w < 32 {
+                let t = fork {
+                    let r = rx.share()
+                    loop {
+                        let conn: std.os.Fd = try { r.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+                        serve_connection(shared, conn)
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                    std.sync.Receiver.release(move r)
+                }
+                tasks.push_linear(t)
+                w += 1
+            }
+            while true {
+                let conn: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => { let _ = e; continue } }
+                match sink.send(move conn) {
+                    .Ok(_) => {}
+                    .Err(e) => match e {
+                        .Full { item } => std.sys.Net.close_quiet(move item),
+                        .Closed { item } => std.sys.Net.close_quiet(move item)
+                    }
+                }
+            }
+        }
+    })
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
     0
 }
 
@@ -123,7 +146,7 @@ namespace fireblood_emulator;
 
 /// Program entry: wires the host environment and stdio, then runs the server.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net } {
-    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         fireblood.emulator_run()
     }
 }

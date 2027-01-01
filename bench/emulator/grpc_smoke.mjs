@@ -5,6 +5,11 @@
 
 import { Firestore, FieldPath, FieldValue, Timestamp, GeoPoint, AggregateField } from '@google-cloud/firestore';
 
+if (!process.env.FIRESTORE_EMULATOR_HOST) {
+  console.error('FIRESTORE_EMULATOR_HOST must be set to the emulator host:port');
+  process.exit(2);
+}
+
 const db = new Firestore({ projectId: 'demo-project' });
 let fails = 0;
 

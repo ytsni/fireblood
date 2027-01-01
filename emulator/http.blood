@@ -311,13 +311,20 @@ pub fn http_send_all(fd: std.os.Fd, text: str, deadline_ns: u64) -> () needs { s
 /// HTTP/1.1 parser can consume them when the connection is not HTTP/2.
 pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
     let deadline: u64 = std.perf.now_ns() + 10000000000
+    let preface: [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     while buf.len() < 24 {
+        // Reject as soon as the bytes read so far diverge from the preface so
+        // an HTTP/1.1 request is not held until 24 bytes or the deadline.
+        let view: [u8] = buf.view_of()
+        for i in 0..buf.len() {
+            if view[i] != preface[i] { return false }
+        }
         let n: u64 = try { http_recv(fd, mut buf, deadline)? } catch { e => { let _ = e; return false } }
         if n == 0 { break }
     }
     if buf.len() < 24 { return false }
     let view: [u8] = buf.view_of()
-    std.bytes.eq(view[0..24], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    std.bytes.eq(view[0..24], preface)
 }
 
 /// Reads one HTTP request from `fd`, appending to `buf`. Returns `None` on a

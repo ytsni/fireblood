@@ -13,8 +13,6 @@ pub struct EmulatorState {
     pub next_tx: u64
     pub next_doc: u64
     pub wal_broken: bool
-    pub pending_wal: Vec<str>
-    pub pending_clear: bool
 }
 
 /// Transactions idle for longer than this are evicted, matching Firestore's
@@ -43,8 +41,6 @@ pub fn emulator_state_new(project: str, database_id: str, disk_dir: Option<str>)
         next_tx: 1
         next_doc: 1
         wal_broken: false
-        pending_wal: Vec.new<str>()
-        pending_clear: false
     }
 }
 
@@ -71,57 +67,21 @@ priv fn tx_put(mut state: EmulatorState, id: str, move tx: Transaction) {
     state.transactions.insert(id.clone(), tx)
 }
 
-/// Validates and commits a write set. When disk-backed, the WAL record is
-/// queued and written by [[flush_pending_disk]] before the response is sent.
-pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) fails { CommitError } {
+/// Validates and commits a write set, appending the WAL first when disk-backed.
+pub fn state_commit(mut s: EmulatorState, move writes: Vec<Write>) -> (CommitResult, Vec<WriteOutcome>) needs { std.sys.Fs } fails { CommitError } {
     match s.disk_dir {
-        .Some(_) => {
+        .Some(dir) => {
             if s.wal_broken { fail CommitError.PersistenceUnavailable { message: "write-ahead log needs reconciliation after a failed append" } }
+            if disk_clear_pending(dir) {
+                s.store = try { disk_clear(dir, s.store.database)? } catch { e => fail CommitError.PersistenceUnavailable { message: disk_message(e) } }
+            }
             s.store.validate_writes(writes)?
             let new_rev: u64 = s.store.revision + 1
-            let line: str = encode_wal_record(new_rev, writes)
-            let (result, outcomes) = s.store.commit_with_outcomes(writes)?
-            s.pending_wal.push(line)
-            (result, outcomes)
+            try { wal_append(dir, new_rev, writes)? } catch { e => { s.wal_broken = true; fail CommitError.PersistenceUnavailable { message: disk_message(e) } } }
+            s.store.commit_with_outcomes(writes)?
         }
         .None => s.store.commit_with_outcomes(writes)?
     }
-}
-
-/// Result of flushing queued disk work.
-pub struct DiskFlush {
-    pub failed: bool
-    pub message: str
-}
-
-/// Writes queued WAL records and pending clears to disk. Called by the server
-/// loops after each request, before the response is flushed to the client.
-pub fn flush_pending_disk(mut state: EmulatorState) -> DiskFlush needs { std.sys.Fs } {
-    let .Some(dir) = state.disk_dir else { return DiskFlush { failed: false, message: "" } }
-    if state.pending_clear {
-        state.pending_clear = false
-        try { let _ = disk_clear(dir, state.store.database)? } catch { e => {
-            state.wal_broken = true
-            return DiskFlush { failed: true, message: disk_message(e) }
-        } }
-    }
-    if state.pending_wal.len() == 0 { return DiskFlush { failed: false, message: "" } }
-    let lines: Vec<str> = state.pending_wal.clone()
-    state.pending_wal = Vec.new<str>()
-    if state.wal_broken {
-        return DiskFlush { failed: true, message: "write-ahead log needs reconciliation after a failed append" }
-    }
-    if disk_clear_pending(dir) {
-        try { let _ = disk_clear(dir, state.store.database)? } catch { e => {
-            state.wal_broken = true
-            return DiskFlush { failed: true, message: disk_message(e) }
-        } }
-    }
-    try { wal_append_lines(dir, lines)? } catch { e => {
-        state.wal_broken = true
-        return DiskFlush { failed: true, message: disk_message(e) }
-    } }
-    DiskFlush { failed: false, message: "" }
 }
 
 /// Maps a commit error to an API error.
@@ -198,6 +158,65 @@ priv fn optional_json(json: std.json.Value, key: str) -> Option<std.json.Value> 
 
 priv fn decode_u64_str(s: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(s.trim())?) } catch { e => { let _ = e; .None } }
+}
+
+priv fn query_flag(params: Map<str, Vec<str>>, key: str) -> bool {
+    match http_query_first(params, key) {
+        .Some(v) => v == "true",
+        .None => false
+    }
+}
+
+priv fn duration_text(ns: u64) -> str {
+    let secs: u64 = ns / 1_000_000_000
+    let rem: u64 = ns % 1_000_000_000
+    let out: str = ""
+    out.push_u64(secs)
+    if rem > 0 {
+        out.push(".")
+        let frac: str = ""
+        frac.push_u64(rem)
+        for i in 0..(9 - frac.len()) { out.push("0") }
+        out.push(frac)
+    }
+    out.push("s")
+    out
+}
+
+priv fn explain_metrics_json(analyze: bool, results: u64, read_ops: u64, elapsed_ns: u64) -> std.json.Value {
+    let em = std.json.object()
+    let ps = std.json.object()
+    ps.push("indexesUsed", .List { items: std.buf.new<std.json.Value>() })
+    em.push("planSummary", ps.finish())
+    if analyze {
+        let es = std.json.object()
+        let rt: str = ""
+        rt.push_u64(results)
+        es.push("resultsReturned", .Str { value: rt })
+        es.push("executionDuration", .Str { value: duration_text(elapsed_ns) })
+        let ro: str = ""
+        ro.push_u64(read_ops)
+        es.push("readOperations", .Str { value: ro })
+        em.push("executionStats", es.finish())
+    }
+    em.finish()
+}
+
+priv fn decode_explain_options(json: std.json.Value) -> Option<bool> fails { ApiError } {
+    match json.get_view("explainOptions") {
+        .Some(.Null) => .None
+        .Some(.Object { .. }) => {
+            let v: std.json.Value = json.get("explainOptions") ?? .Null
+            match v.get_view("analyze") {
+                .Some(.Bool { value }) => .Some(value)
+                .Some(.Null) => .Some(false)
+                .Some(_) => fail ApiError.InvalidArgument { message: "explainOptions.analyze must be a boolean" }
+                .None => .Some(false)
+            }
+        }
+        .Some(_) => fail ApiError.InvalidArgument { message: "explainOptions must be an object" }
+        .None => .None
+    }
 }
 
 priv fn decode_mask_values(raw: Vec<str>) -> Vec<Vec<str>> fails { ApiError } {
@@ -387,6 +406,75 @@ priv fn handle_get_document(mut state: EmulatorState, path: str, params: Map<str
     http_json(200, encode_document(state.store.database, path, doc, mask).encode())
 }
 
+priv struct ListOrder {
+    priv field: FieldPath
+    priv descending: bool
+}
+
+priv struct ListRow {
+    priv path: str
+    priv doc: Document
+}
+
+priv fn decode_list_order(text: str) -> Vec<ListOrder> fails { ApiError } {
+    let out: Vec<ListOrder> = Vec.new<ListOrder>()
+    let clauses: Vec<str> = text.split(",")
+    for i in 0..clauses.len() {
+        let clause: str = clauses[i].trim()
+        let tokens: Vec<str> = Vec.new<str>()
+        let parts: Vec<str> = clause.split(" ")
+        for j in 0..parts.len() {
+            let p: str = parts[j].trim()
+            if p.len() > 0 { tokens.push(p) }
+        }
+        if tokens.len() == 0 || tokens.len() > 2 {
+            fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." }
+        }
+        let field_text: str = tokens[0].clone()
+        let descending: bool = if tokens.len() == 2 {
+            let dir: str = std.text.lower(tokens[1].clone())
+            if dir == "asc" { false } else if dir == "desc" { true } else { fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } }
+        } else {
+            false
+        }
+        let field: FieldPath = if field_text == "__name__" {
+            .DocumentId
+        } else {
+            try { decode_query_field_path(field_text)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "Invalid order by clause \"${clause}\"." } } }
+        }
+        if field is .DocumentId && descending {
+            fail ApiError.FailedPrecondition { message: "Firestore does not support descending key scans" }
+        }
+        out.push(ListOrder { field, descending })
+    }
+    out
+}
+
+priv fn compare_list_rows(a: ListRow, b: ListRow, orders: Vec<ListOrder>) -> Ordering {
+    for i in 0..orders.len() {
+        let o: ListOrder = orders[i].clone()
+        let ord: Ordering = match o.field {
+            .DocumentId => compare_document_paths(a.path, b.path),
+            .Field(segments) => {
+                let av: Value = nested_value(a.doc.fields, segments) ?? .Null
+                let bv: Value = nested_value(b.doc.fields, segments) ?? .Null
+                compare_values(av, bv)
+            }
+        }
+        let adjusted: Ordering = if o.descending {
+            match ord {
+                .Less => .Greater,
+                .Greater => .Less,
+                .Equal => .Equal
+            }
+        } else {
+            ord
+        }
+        if adjusted != .Equal { return adjusted }
+    }
+    compare_document_paths(a.path, b.path)
+}
+
 priv fn handle_list_documents(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
     let tx_id: Option<str> = http_query_first(params, "transaction")
     let read_time: Option<str> = http_query_first(params, "readTime")
@@ -404,9 +492,62 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
         .None => .None
     }
     let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
+    let show_missing: bool = match http_query_first(params, "showMissing") {
+        .Some(v) => v == "true",
+        .None => false
+    }
+    let order_text: Option<str> = match http_query_first(params, "orderBy") {
+        .Some(v) => if v.trim().len() > 0 { .Some(v.trim()) } else { .None }
+        .None => .None
+    }
+    // A collection path has an odd number of segments. An empty path or a
+    // document path lists documents kindlessly: every collection under it.
+    let parent_opt: Option<str> = if collection.len() == 0 {
+        .None
+    } else {
+        let segs: Vec<str> = collection.split("/")
+        if segs.len() % 2 == 0 {
+            .Some(collection.clone())
+        } else {
+            let p: str = collection_of(collection)
+            if p.len() == 0 { .None } else { .Some(p) }
+        }
+    }
+    let collection_id_opt: Option<str> = if collection.len() == 0 {
+        .None
+    } else {
+        let segs: Vec<str> = collection.split("/")
+        if segs.len() % 2 == 1 {
+            .Some(segs[segs.len() - 1].clone())
+        } else {
+            .None
+        }
+    }
+    if show_missing && collection_id_opt is .None {
+        fail ApiError.InvalidArgument { message: "collection id must be set when show_missing is true" }
+    }
+    if show_missing && order_text is .Some(_) {
+        fail ApiError.InvalidArgument { message: "cannot specify an order when show_missing is true" }
+    }
+    let orders: Vec<ListOrder> = match order_text {
+        .Some(t) => decode_list_order(t)?,
+        .None => Vec.new<ListOrder>()
+    }
+    let listing: Query = match collection_id_opt {
+        .Some(_) => try { Query.collection(collection)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection path: ${collection}" } } },
+        .None => {
+            let g: Query = Query.kindless()
+            match parent_opt {
+                .Some(p) => {
+                    try { g.under_ancestor(p)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid ancestor: ${p}" } } }
+                    g
+                }
+                .None => g
+            }
+        }
+    }
     let snap: Snapshot = match tx_id {
         .Some(id) => {
-            let listing: Query = try { Query.collection(collection)? } catch { e => { let _ = e; fail ApiError.InvalidArgument { message: "invalid collection path: ${collection}" } } }
             let tx_opt: Option<Transaction> = tx_take(mut state, id)
             let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
             let s: Snapshot = tx.snapshot
@@ -419,13 +560,59 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
             .None => state.store.snapshot()
         }
     }
-    let paths: Vec<str> = state.store.collection_paths_at(snap, collection)
+    let children: Vec<ChildEntry> = state.store.direct_children_at(snap, parent_opt, collection_id_opt)
+    let entries: Vec<ChildEntry> = if show_missing {
+        children
+    } else {
+        let kept: Vec<ChildEntry> = Vec.new<ChildEntry>()
+        for i in 0..children.len() { if children[i].present { kept.push(children[i].clone()) } }
+        kept
+    }
+    let ordered: Vec<ChildEntry> = if orders.len() == 0 {
+        entries
+    } else {
+        let rows: Vec<ListRow> = Vec.new<ListRow>()
+        for i in 0..entries.len() {
+            if !entries[i].present { continue }
+            let doc_opt: Option<Document> = match tx_id {
+                .Some(id) => {
+                    let tx_opt: Option<Transaction> = tx_take(mut state, id)
+                    let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+                    let d: Option<Document> = tx.get(state.store, entries[i].path)
+                    tx_put(mut state, id, tx)
+                    d
+                }
+                .None => snap.get(state.store, entries[i].path)
+            }
+            let .Some(doc) = doc_opt else { continue }
+            let has_all: bool = true
+            for j in 0..orders.len() {
+                match orders[j].field {
+                    .DocumentId => {}
+                    .Field(segments) => if nested_value(doc.fields, segments) is .None { has_all = false }
+                }
+            }
+            if has_all { rows.push(ListRow { path: entries[i].path.clone(), doc }) }
+        }
+        rows.sort_by { a, b => compare_list_rows(a, b, orders) }
+        let out: Vec<ChildEntry> = Vec.new<ChildEntry>()
+        for i in 0..rows.len() { out.push(ChildEntry { path: rows[i].path.clone(), present: true }) }
+        out
+    }
     let start: u64 = match page_token {
         .Some(tok) => {
             let after: str = decode_page_token(tok)?
-            let found: u64 = paths.len()
-            for i in 0..paths.len() {
-                if compare_document_paths(paths[i], after) == .Greater { found = i; break }
+            let found: u64 = ordered.len()
+            let matched: bool = false
+            if orders.len() > 0 {
+                for i in 0..ordered.len() {
+                    if ordered[i].path == after { found = i + 1; matched = true; break }
+                }
+            }
+            if !matched {
+                for i in 0..ordered.len() {
+                    if compare_document_paths(ordered[i].path, after) == .Greater { found = i; break }
+                }
             }
             found
         }
@@ -433,32 +620,38 @@ priv fn handle_list_documents(mut state: EmulatorState, collection: str, params:
     }
     let docs: buf<std.json.Value> = std.buf.new<std.json.Value>()
     let i: u64 = start
-    while i < paths.len() && docs.len() < page_size {
-        let doc_opt: Option<Document> = match tx_id {
-            .Some(id) => {
-                let tx_opt: Option<Transaction> = tx_take(mut state, id)
-                let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
-                let d: Option<Document> = tx.get(state.store, paths[i])
-                tx_put(mut state, id, tx)
-                d
+    while i < ordered.len() && docs.len() < page_size {
+        if !ordered[i].present {
+            let o = std.json.object()
+            o.push("name", .Str { value: resource_name(state.store.database, ordered[i].path) })
+            docs.push(o.finish())
+        } else {
+            let doc_opt: Option<Document> = match tx_id {
+                .Some(id) => {
+                    let tx_opt: Option<Transaction> = tx_take(mut state, id)
+                    let .Some(tx) = tx_opt else { fail ApiError.InvalidArgument { message: "transaction not found" } }
+                    let d: Option<Document> = tx.get(state.store, ordered[i].path)
+                    tx_put(mut state, id, tx)
+                    d
+                }
+                .None => snap.get(state.store, ordered[i].path)
             }
-            .None => snap.get(state.store, paths[i])
-        }
-        match doc_opt {
-            .Some(doc) => docs.push(encode_document(state.store.database, paths[i], doc, mask)),
-            .None => {}
+            match doc_opt {
+                .Some(doc) => docs.push(encode_document(state.store.database, ordered[i].path, doc, mask)),
+                .None => {}
+            }
         }
         i += 1
     }
     let o = std.json.object()
     o.push("documents", .List { items: docs })
-    if i < paths.len() && i > start {
-        o.push("nextPageToken", .Str { value: encode_page_token(paths[i - 1]) })
+    if i < ordered.len() && i > start {
+        o.push("nextPageToken", .Str { value: encode_page_token(ordered[i - 1].path) })
     }
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_create_document(mut state: EmulatorState, collection: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     let doc_id: str = match http_query_first(params, "documentId") {
         .Some(v) => {
             if !valid_document_id(v) { fail ApiError.InvalidArgument { message: "invalid documentId: ${v}" } }
@@ -479,7 +672,7 @@ priv fn handle_create_document(mut state: EmulatorState, collection: str, params
 }
 
 /// Applies an UpdateDocument request with an explicit update mask (which may be empty).
-pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>, pre: Precondition, mask: Option<Vec<Vec<str>>>) -> HttpResponse fails { ApiError } {
+pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u8>, mask_paths: Option<Vec<Vec<str>>>, pre: Precondition, mask: Option<Vec<Vec<str>>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let fields: Map<str, Value> = decode_document_fields(json)?
     let writes: Vec<Write> = match mask_paths {
@@ -492,14 +685,14 @@ pub fn update_document_explicit(mut state: EmulatorState, path: str, body: Vec<u
     http_json(200, encode_document(state.store.database, path, doc, mask).encode())
 }
 
-priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_update_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     let mask_paths: Option<Vec<Vec<str>>> = decode_update_mask(params)?
     let pre: Precondition = decode_query_precondition(params)?
     let mask: Option<Vec<Vec<str>>> = decode_query_mask(params)?
     update_document_explicit(mut state, path, body, mask_paths, pre, mask)?
 }
 
-priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     let pre: Precondition = decode_query_precondition(params)?
     let writes: Vec<Write> = [Write.Delete { key: DocumentKey { path: path.clone() }, precondition: pre }]
     let _ = try { state_commit(mut state, writes)? } catch { e => fail commit_error_api(e) }
@@ -508,7 +701,7 @@ priv fn handle_delete_document(mut state: EmulatorState, path: str, params: Map<
 
 // --- database-level handlers ---
 
-priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_commit(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
     let tx_id: Option<str> = optional_str(json, "transaction")?
@@ -642,9 +835,11 @@ priv fn handle_rollback(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse
 }
 
 priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let started: u64 = std.perf.now_ns()
     let json: std.json.Value = parse_body(body)?
     let sq: std.json.Value = json.get("structuredQuery") ?? .Null
     if sq is .Null { fail ApiError.InvalidArgument { message: "structuredQuery is required" } }
+    let explain_analyze: Option<bool> = decode_explain_options(json)?
     let query: Query = decode_structured_query(parent, sq)?
     let tx_id: Option<str> = optional_str(json, "transaction")?
     let read_time: Option<str> = optional_str(json, "readTime")?
@@ -672,6 +867,19 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
         }
     }
     let rt: str = read_time_text(snap)
+    let elapsed: u64 = std.perf.now_ns() - started
+    let explain_metrics: Option<std.json.Value> = match explain_analyze {
+        .Some(analyze) => .Some(explain_metrics_json(analyze, docs.len(), docs.len(), elapsed)),
+        .None => .None
+    }
+    let explain_only: bool = match explain_analyze {
+        .Some(false) => true,
+        _ => false
+    }
+    let explain_full: bool = match explain_analyze {
+        .Some(true) => true,
+        _ => false
+    }
     let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
     match new_token {
         .Some(token) => {
@@ -680,6 +888,12 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
             out.push(meta.finish())
         }
         .None => {}
+    }
+    if explain_only {
+        let item = std.json.object()
+        item.push("explainMetrics", explain_metrics ?? .Null)
+        out.push(item.finish())
+        return http_json(200, std.json.Value.List { items: out }.encode())
     }
     if docs.len() == 0 {
         let item = std.json.object()
@@ -699,13 +913,27 @@ priv fn handle_run_query(mut state: EmulatorState, parent: str, body: Vec<u8>) -
         if i + 1 == docs.len() { item.push("done", .Bool { value: true }) }
         out.push(item.finish())
     }
+    if explain_full {
+        let last: std.json.Value = out.get(out.len() - 1).clone()
+        let merged = std.json.object()
+        match last {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { merged.push(keys.get(i).clone(), values.get(i).clone()) }
+            }
+            _ => {}
+        }
+        merged.push("explainMetrics", explain_metrics ?? .Null)
+        out.set(out.len() - 1, merged.finish())
+    }
     http_json(200, std.json.Value.List { items: out }.encode())
 }
 
 priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+    let started: u64 = std.perf.now_ns()
     let json: std.json.Value = parse_body(body)?
     let saq: std.json.Value = json.get("structuredAggregationQuery") ?? .Null
     if saq is .Null { fail ApiError.InvalidArgument { message: "structuredAggregationQuery is required" } }
+    let explain_analyze: Option<bool> = decode_explain_options(json)?
     let sq: std.json.Value = saq.get("structuredQuery") ?? .Null
     let query: Query = decode_structured_query(parent, sq)?
     let aggs: Vec<Aggregation> = decode_aggregations(saq.get("aggregations") ?? .Null)?
@@ -739,10 +967,24 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
     result.for_each { k, v => fields.push(k.clone(), rest_encode_value(v)) }
     let res = std.json.object()
     res.push("aggregateFields", fields.finish())
+    let elapsed: u64 = std.perf.now_ns() - started
+    let explain_metrics: Option<std.json.Value> = match explain_analyze {
+        .Some(analyze) => .Some(explain_metrics_json(analyze, 1, docs.len(), elapsed)),
+        .None => .None
+    }
+    let explain_only: bool = match explain_analyze {
+        .Some(false) => true,
+        _ => false
+    }
+    let explain_full: bool = match explain_analyze {
+        .Some(true) => true,
+        _ => false
+    }
     let item = std.json.object()
     item.push("result", res.finish())
     item.push("readTime", .Str { value: read_time_text(snap) })
     item.push("done", .Bool { value: true })
+    if explain_full { item.push("explainMetrics", explain_metrics ?? .Null) }
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     match new_token {
         .Some(token) => {
@@ -751,6 +993,12 @@ priv fn handle_run_aggregation(mut state: EmulatorState, parent: str, body: Vec<
             items.push(meta.finish())
         }
         .None => {}
+    }
+    if explain_only {
+        let em = std.json.object()
+        em.push("explainMetrics", explain_metrics ?? .Null)
+        items.push(em.finish())
+        return http_json(200, std.json.Value.List { items }.encode())
     }
     items.push(item.finish())
     http_json(200, std.json.Value.List { items }.encode())
@@ -866,7 +1114,7 @@ priv fn handle_list_collection_ids(state: EmulatorState, parent: str, body: Vec<
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse fails { ApiError } {
+priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     let json: std.json.Value = parse_body(body)?
     let writes: Vec<Write> = decode_writes(json.get("writes") ?? .Null, state.store.database)?
     let seen: Map<str, bool> = Map.new<str, bool>()
@@ -910,15 +1158,30 @@ priv fn handle_batch_write(mut state: EmulatorState, body: Vec<u8>) -> HttpRespo
     http_json(200, o.finish().encode())
 }
 
-priv fn handle_clear(mut state: EmulatorState) -> HttpResponse {
-    state.store = Store.new(state.store.database)
+priv fn handle_clear(mut state: EmulatorState) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
+    match state.disk_dir {
+        .Some(dir) => {
+            try {
+                let fresh: Store = disk_clear(dir, state.store.database)?
+                state.store = fresh
+                state.wal_broken = false
+            } catch { e => {
+                if disk_clear_pending(dir) {
+                    state.store = Store.new(state.store.database)
+                    state.wal_broken = false
+                    state.transactions = Map.new<str, Transaction>()
+                    state.tx_touched = Map.new<str, u64>()
+                }
+                fail ApiError.Internal { message: disk_message(e) }
+            } }
+        }
+        .None => {
+            state.store = Store.new(state.store.database)
+            state.wal_broken = false
+        }
+    }
     state.transactions = Map.new<str, Transaction>()
     state.tx_touched = Map.new<str, u64>()
-    state.pending_wal = Vec.new<str>()
-    match state.disk_dir {
-        .Some(_) => state.pending_clear = true
-        .None => {}
-    }
     http_json(200, "{}")
 }
 
@@ -941,7 +1204,7 @@ priv fn join_path(parts: Vec<str>, last: str) -> str {
     out
 }
 
-priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse fails { ApiError } {
+priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req: HttpRequest, params: Map<str, Vec<str>>) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     if action == "commit" {
         if req.method != "POST" { fail ApiError.InvalidArgument { message: "commit requires POST" } }
         return handle_commit(mut state, req.body)?
@@ -989,7 +1252,7 @@ priv fn dispatch_action(mut state: EmulatorState, action: str, parent: str, req:
 }
 
 /// Routes one request to its handler.
-pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse fails { ApiError } {
+pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { ApiError } {
     if req.path == "/" || req.path == "/health" {
         let o = std.json.object()
         o.push("name", .Str { value: "fireblood-emulator" })
@@ -1006,7 +1269,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse fails {
             fail ApiError.NotFound { message: "unknown database: ${project}/${database}" }
         }
         if segments.len() == 8 && segments[7] == "documents" {
-            if req.method == "DELETE" { return handle_clear(mut state) }
+            if req.method == "DELETE" { return handle_clear(mut state)? }
             if req.method == "GET" { return http_json(200, "{}") }
             fail ApiError.InvalidArgument { message: "unsupported emulator method" }
         }
@@ -1031,6 +1294,7 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse fails {
     }
     if segments.len() == 7 {
         if req.method == "GET" {
+            if query_flag(params, "kindless") { return handle_list_documents(mut state, "", params)? }
             let o = std.json.object()
             o.push("documents", .List { items: std.buf.new<std.json.Value>() })
             return http_json(200, o.finish().encode())
@@ -1039,18 +1303,24 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse fails {
     }
     let rest: Vec<str> = segments[7..].to_vec()
     let last: str = rest[rest.len() - 1].clone()
-    // Colons are legal in document and collection IDs; a POST whose trailing
-    // `:suffix` names a known custom method is an action, anything else is an id.
+    // Colons are legal in document and collection IDs; only a POST on a document
+    // path (an even number of segments) treats a trailing `:action` as a custom
+    // method. A collection path with a known action suffix is a bad parent.
     let colon: u64 = last.len()
-    if req.method == "POST" {
+    if req.method == "POST" && rest.len() % 2 == 0 {
         for i in 0..last.len() { if last.byte(i) == 58 { colon = i } }
     }
     if colon < last.len() {
         let action: str = last[colon + 1..].clone()
-        if is_action_name(action) {
-            let base: str = last[..colon].clone()
-            let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
-            return dispatch_action(mut state, action, parent, req, params)?
+        let base: str = last[..colon].clone()
+        let parent: str = join_path(rest[..rest.len() - 1].to_vec(), base)
+        return dispatch_action(mut state, action, parent, req, params)?
+    }
+    if req.method == "POST" && rest.len() % 2 == 1 {
+        let c: u64 = last.len()
+        for i in 0..last.len() { if last.byte(i) == 58 { c = i } }
+        if c < last.len() && is_action_name(last[c + 1..].clone()) {
+            fail ApiError.InvalidArgument { message: "Document parent name \"${req.path}\" lacks \"/\" at index ${req.path.len()}" }
         }
     }
     let path: str = join_path(rest, "")
@@ -1059,14 +1329,17 @@ pub fn route(mut state: EmulatorState, req: HttpRequest) -> HttpResponse fails {
         if req.method == "POST" { return handle_create_document(mut state, path, params, req.body)? }
         fail ApiError.InvalidArgument { message: "unsupported method on collection" }
     }
-    if req.method == "GET" { return handle_get_document(mut state, path, params)? }
+    if req.method == "GET" {
+        if query_flag(params, "kindless") { return handle_list_documents(mut state, path, params)? }
+        return handle_get_document(mut state, path, params)?
+    }
     if req.method == "PATCH" { return handle_update_document(mut state, path, params, req.body)? }
     if req.method == "DELETE" { return handle_delete_document(mut state, path, params)? }
     fail ApiError.InvalidArgument { message: "unsupported method on document" }
 }
 
 /// Handles one request, converting API errors to JSON error responses.
-pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse {
+pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } {
     if req.method == "OPTIONS" {
         return HttpResponse { status: 204, content_type: "text/plain", body: "", headers: Map.new<str, str>() }
     }
@@ -1075,10 +1348,10 @@ pub fn handle_request(mut state: EmulatorState, req: HttpRequest) -> HttpRespons
 
 /// Reads one request from a connection, handles it and writes the response.
 /// Connections that open with the HTTP/2 preface are served by the gRPC front.
-pub fn serve_connection(state_box: u64, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<EmulatorState>>, fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     if http_read_preface(fd, mut buf) {
-        serve_grpc_connection(state_box, fd, move buf)
+        serve_grpc_connection(state, fd, move buf)
         return
     }
     let req_opt: Option<HttpRequest> = try { http_read_request(fd, mut buf)? } catch {
@@ -1101,13 +1374,7 @@ pub fn serve_connection(state_box: u64, fd: std.os.Fd) -> () needs { std.sys.Net
         std.sys.IoError { .. } => return,
     }
     let .Some(req) = req_opt else { return }
-    let resp0: HttpResponse = std.hot.try_with_box_mut(state_box, { mut state => handle_request(mut state, req) }) ?? api_error_response(ApiError.Internal { message: "emulator state unavailable" })
-    let flush: DiskFlush = std.hot.try_with_box_mut(state_box, { mut state => flush_pending_disk(mut state) }) ?? DiskFlush { failed: true, message: "emulator state unavailable" }
-    let resp: HttpResponse = if flush.failed && resp0.status == 200 {
-        api_error_response(ApiError.Unavailable { message: "persistence unavailable: ${flush.message}" })
-    } else {
-        resp0
-    }
+    let resp: HttpResponse = std.sync.Shared.with_mutex(state, { mut state => handle_request(mut state, req) })
     let text: str = http_render(resp, false)
     let deadline: u64 = std.perf.now_ns() + 10000000000
     let _ = try { http_send_all(fd, text, deadline)?; true } catch { e => { let _ = e; false } }
