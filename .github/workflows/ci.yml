@@ -11,7 +11,9 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Keep main runs alive: cancelling one while its macOS runner is queued
+  # skips the release workflow for that commit.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   check:
@@ -26,12 +28,8 @@ jobs:
         run: blood lint .
 
   test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
@@ -41,12 +39,8 @@ jobs:
         run: blood test . --release
 
   build:
-    name: build and smoke (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: build and smoke (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-blood
@@ -65,6 +59,47 @@ jobs:
           assert len(r["store_digest"]) == 16
           print("smoke ok:", r["ingest"]["digest"], r["store_digest"])
           PY
+
+  macos:
+    name: test and build (macos-latest)
+    # One macOS job instead of two halves the runner demand, and the longer
+    # timeout tolerates a slow hosted-runner queue.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-blood
+      - name: Test (debug)
+        run: blood test .
+      - name: Test (release)
+        run: blood test . --release
+      - name: Build benchmark
+        run: blood build --release fireblood.main -o fireblood-bench
+      - name: Smoke benchmark
+        run: |
+          ./fireblood-bench --docs 200 --queries 5 > report.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open("report.json"))
+          assert r["docs"] == 200, r["docs"]
+          assert r["queries"] == 5, r["queries"]
+          assert len(r["shapes"]) == 26, len(r["shapes"])
+          assert len(r["ingest"]["digest"]) == 16
+          assert len(r["store_digest"]) == 16
+          print("smoke ok:", r["ingest"]["digest"], r["store_digest"])
+          PY
+      - name: Build emulator server
+        run: blood build --release fireblood_emulator.main -o fireblood-emulator
+      - name: Smoke emulator health
+        run: |
+          ./fireblood-emulator --port 8080 --project demo-project > emulator.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then break; fi
+            sleep 0.1
+          done
+          curl -fsS http://127.0.0.1:8080/health
 
   server:
     name: emulator server smoke
@@ -123,6 +158,39 @@ jobs:
           done
           FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_smoke.mjs
           FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/grpc_raw_smoke.mjs
+      - name: Smoke REST streaming endpoints
+        timeout-minutes: 5
+        run: |
+          ./fireblood-emulator --port 8080 --project demo-project > emulator-rest.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then break; fi
+            sleep 0.1
+          done
+          FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/rest_stream_smoke.mjs
+      - name: Smoke browser SDK (WebChannel)
+        timeout-minutes: 5
+        run: |
+          ./fireblood-emulator --port 8080 --project demo-project > emulator-web.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then break; fi
+            sleep 0.1
+          done
+          FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/web_sdk_smoke.mjs
+      - name: Smoke browser SDK with BLOOD_THREADS=1
+        timeout-minutes: 5
+        run: |
+          BLOOD_THREADS=1 ./fireblood-emulator --port 8080 --project demo-project > emulator-web1.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:8080/health > /dev/null; then break; fi
+            sleep 0.1
+          done
+          FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 node bench/emulator/web_sdk_smoke.mjs
 
   parity:
     name: benchmark parity
