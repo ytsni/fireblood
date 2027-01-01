@@ -99,9 +99,10 @@ library. This page lists what is covered and what is not yet implemented.
 - Connections are served concurrently by a worker pool (`BLOOD_THREADS` sets
   its width, defaulting to 32) over shared emulator state. Idle gRPC
   connections are closed with GOAWAY after 30 seconds and calls without
-  `grpc-timeout` expire after 60 seconds. Each HTTP/1.1 connection handles one
-  request, with a 10 second request read deadline (`408`) and a 64 MiB body
-  limit (`413`).
+  `grpc-timeout` expire after 60 seconds. HTTP/1.1 connections are kept alive
+  between requests (`Connection: keep-alive`, 5 second idle timeout; disabled
+  when `BLOOD_THREADS=1`), with a 10 second first-request read deadline
+  (`408`) and a 64 MiB body limit (`413`).
 - gRPC front: unary Firestore v1 methods `GetDocument`, `ListDocuments`,
   `CreateDocument`, `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`,
   `BeginTransaction`, `Commit`, `Rollback`, `RunQuery`,
@@ -115,9 +116,9 @@ library. This page lists what is covered and what is not yet implemented.
   Explicitly empty request and response field masks are preserved.
   `grpc-timeout` is honoured, unary requests must contain exactly one complete
   message frame, and unknown methods return `UNIMPLEMENTED`. Request and
-  response messages support `grpc-encoding: gzip` (negotiated per call; a
-  compressed frame without a matching `grpc-encoding` header is rejected with
-  status 12). `Listen` (bidirectional streaming) and `Write` (client
+  response messages support `grpc-encoding: gzip`, `deflate` and `zstd`
+  (negotiated per call from `grpc-accept-encoding`; a compressed frame without
+  a matching `grpc-encoding` header is rejected with status 12). `Listen` (bidirectional streaming) and `Write` (client
   streaming) are implemented with target add/remove, initial snapshots,
   document changes/deletes/removes, resume tokens, `once` targets, stream
   tokens and per-request write results. Verified against
@@ -272,6 +273,3 @@ library. This page lists what is covered and what is not yet implemented.
   Emulator Hub registration (the Hub is CLI-side; the export endpoint and
   `--seed_from_export` are implemented).
 - Document timestamps are revision-based (`seconds = revision`, `nanos = 0`).
-- One request per HTTP/1.1 connection (`Connection: close`); HTTP/2 is used
-  for gRPC only.
-- gRPC compression supports `gzip` only (deflate/zstd are not negotiated).

@@ -58,7 +58,7 @@ Also implemented: real-time listeners (gRPC `Listen`/`Write` streams and the
 WebChannel front used by the browser Firestore SDK), REST `documents:write`
 and `documents:listen` streaming, composite indexes with index merging,
 multi-project/multi-database tenants in one process, JSON export/import
-(`:export` and `--seed_from_export`), gzip gRPC compression, and persistence
+(`:export` and `--seed_from_export`), gzip/deflate/zstd gRPC compression, and persistence
 of MVCC history, Auth and Storage state. See `docs/COMPATIBILITY.md` for the
 full matrix.
 
@@ -133,7 +133,7 @@ unary Firestore v1 methods: `GetDocument`, `ListDocuments`, `CreateDocument`,
 `UpdateDocument`, `DeleteDocument`, `BatchGetDocuments`, `BeginTransaction`,
 `Commit`, `Rollback`, `RunQuery`, `RunAggregationQuery`, `PartitionQuery`,
 `ListCollectionIds` and `BatchWrite`, plus the streaming `Listen` and `Write`
-RPCs and `gzip` message compression. Requests are translated to the REST
+RPCs and `gzip`/`deflate`/`zstd` message compression. Requests are translated to the REST
 handlers and back, so both fronts share the same store, transactions and
 preconditions. The browser Firestore SDK connects through the WebChannel
 front on the same port.
@@ -157,16 +157,16 @@ Limitations: security rules are enforced only when `--rules FILE` is passed
 always bypasses rules as admin), list rules that read `resource.data` are
 evaluated against each returned document (an empty result is allowed when the
 denial is only because there is no resource document to read; outright denials
-still deny), exports use Fireblood JSON rather than the official LevelDB
-format, and one
-request per HTTP/1.1 connection (`Connection: close`). Connections are served
-concurrently by a worker pool (`BLOOD_THREADS` sets its width, defaulting to
-32) over shared emulator state; idle gRPC connections are closed with GOAWAY
-after 30 seconds and calls without `grpc-timeout` expire after 60 seconds.
-Each request has a 10 second read
-deadline (`408` on timeout) and bodies over 64 MiB are rejected (`413`). gRPC
-supports `gzip` compression (`grpc-encoding: gzip`); other encodings are not
-negotiated. `ListDocuments` supports `showMissing`, `orderBy` and
+still deny), and exports use Fireblood JSON rather than the official LevelDB
+format. Connections are served concurrently by a worker pool (`BLOOD_THREADS`
+sets its width, defaulting to 32) over shared emulator state; HTTP/1.1
+connections are kept alive between requests (5 second idle timeout, disabled
+when `BLOOD_THREADS=1`), idle gRPC connections are closed with GOAWAY after 30
+seconds and calls without `grpc-timeout` expire after 60 seconds. Each
+request has a 10 second read deadline (`408` on timeout) and bodies over
+64 MiB are rejected (`413`). gRPC
+supports `gzip`, `deflate` and `zstd` compression (`grpc-encoding`), negotiated
+from `grpc-accept-encoding`; identity is always available. `ListDocuments` supports `showMissing`, `orderBy` and
 an empty `collection_id` (kindless listing); `RunQuery` and
 `RunAggregationQuery` return `explainMetrics` when `explainOptions` is set.
 Document timestamps are revision-based (`seconds = revision`, `nanos = 0`). A
