@@ -2257,45 +2257,21 @@ priv fn eval_expr(e: Expr, req: RulesRequest, store: Store, funcs: Vec<FuncDef>,
                     eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?
                 },
                 .Missing => {
-                    // Unknown condition: the result is unknown only if some
-                    // branch could allow; two definite denials still deny.
-                    let unknown: bool = false
-                    let failed: bool = false
+                    // Unknown condition: the result is unknown unless both
+                    // branches produce the same concrete value. A branch that
+                    // fails only fails the rule when the condition would take
+                    // it, so one failing branch is unknown, not a definite
+                    // error; two failing branches always fail.
                     let t_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(then_expr.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
-                    match t_res {
-                        .Err(err) => match err {
-                            EvalError.Failed => { failed = true },
-                            EvalError.MissingResource => { unknown = true }
-                        },
-                        .Ok(tv) => match tv {
-                            .Bool(true) => { unknown = true },
-                            .Bool(false) => {}
-                            .Missing => { unknown = true }
-                            _ => { unknown = true }
-                        }
-                    }
                     let e_res: std.Result<RVal, EvalError> = try { .Ok(eval_expr(else_expr.view(), req, store, funcs, func_map, mut env, depth)?) } catch { err => .Err(err) }
-                    match e_res {
-                        .Err(err) => match err {
-                            EvalError.Failed => { failed = true },
-                            EvalError.MissingResource => { unknown = true }
-                        },
-                        .Ok(ev) => match ev {
-                            .Bool(true) => { unknown = true },
-                            .Bool(false) => {}
-                            .Missing => { unknown = true }
-                            _ => { unknown = true }
-                        }
-                    }
-                    // Identical concrete branch results are definite even
-                    // when the condition is unknown.
                     match (t_res, e_res) {
-                        (.Ok(tv), .Ok(ev)) => { if rval_strict_equal(tv, ev) { return tv } }
-                        _ => {}
+                        (.Ok(tv), .Ok(ev)) => {
+                            if rval_strict_equal(tv, ev) { return tv }
+                            fail .MissingResource
+                        },
+                        (.Err(_), .Err(_)) => fail .Failed,
+                        _ => fail .MissingResource
                     }
-                    if unknown { fail .MissingResource }
-                    if failed { fail .Failed }
-                    RVal.Bool(false)
                 },
                 _ => fail .Failed
             }

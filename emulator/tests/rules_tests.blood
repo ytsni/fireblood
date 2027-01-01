@@ -1205,3 +1205,34 @@ service cloud.firestore {
     let (allowed, missing) = rules_evaluate_probe(r, req, store)
     assert allowed || missing
 }
+
+test "rules probe keeps a ternary with one failing branch unknown" {
+    let text: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if !(resource.data.x ? false : resource.data.missing == 1);
+    }
+  }
+}
+"#
+    let r: Ruleset = rules_parse(text)?
+    let req: RulesRequest = rules_test_req("firestore", "list", "notes")
+    req.auth = rules_test_auth("alice")
+    let store: Store = Store.new("demo-project/(default)")
+    let (allowed, missing) = rules_evaluate_probe(r, req, store)
+    assert missing
+    // A true right side of || still allows when the left side is unknown.
+    let text2: str = r#"rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /notes/{id} {
+      allow list: if !(resource.data.x ? false : resource.data.missing == 1) || true;
+    }
+  }
+}
+"#
+    let r2: Ruleset = rules_parse(text2)?
+    let (allowed2, missing2) = rules_evaluate_probe(r2, req, store)
+    assert allowed2 && !missing2
+}
