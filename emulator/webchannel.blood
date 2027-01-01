@@ -985,7 +985,7 @@ pub fn webchannel_attach_back_channel(mut server: ServerState, sid: str, aid: Op
 /// Serves the long-lived back-channel GET of a WebChannel stream, pushing
 /// length-prefixed JSON frames as HTTP chunks until the channel closes or the
 /// client disconnects.
-pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, req: HttpRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, req: HttpRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     let params: Map<str, Vec<str>> = http_query_params(req.query)
     let sid: str = http_query_first(params, "SID") ?? ""
     let origin: str = webchannel_origin(req)
@@ -1096,7 +1096,7 @@ pub fn serve_webchannel_back_channel(state: view std.sync.Shared<std.sync.Mutex<
                 _ => { open = false }
             }
         }
-        if frames.len() == 0 && open { std.time.sleep(std.time.millis(10)) }
+        if frames.len() == 0 && open { let _ = http_wait_fd(fd, std.sys.Interest.of(.Readable), std.perf.now_ns() + 10_000_000) }
     }
     let end_deadline: u64 = std.perf.now_ns() + 10_000_000_000
     let _ = try { http_send_all(fd, "0\r\n\r\n", end_deadline)?; true } catch { e => { let _ = e; false } }
@@ -1153,7 +1153,7 @@ priv fn rest_listen_database(path: str) -> str {
     ""
 }
 
-priv fn rest_listen_send_lines(fd: std.os.Fd, lines: Vec<str>) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn rest_listen_send_lines(fd: std.os.Fd, lines: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll } {
     for i in 0..lines.len() {
         let line: str = lines[i].clone()
         let chunk: str = "${webchannel_hex(line.len)}\r\n${line}\r\n"
@@ -1166,7 +1166,7 @@ priv fn rest_listen_send_lines(fd: std.os.Fd, lines: Vec<str>) -> bool needs { s
 
 /// Serves a REST `documents:listen` request as a chunked stream of
 /// newline-delimited `ListenResponse` JSON objects.
-pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, req: HttpRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, req: HttpRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     let body_text: str = std.text.from_utf8_lossy(req.body.view_of())
     let payload: std.json.Value = if body_text.len() == 0 { .Null } else { std.json.decode<std.json.Value>(body_text) ?? .Null }
     let database: str = rest_listen_database(req.path)
@@ -1453,7 +1453,7 @@ pub fn serve_rest_listen(state: view std.sync.Shared<std.sync.Mutex<ServerState>
                 _ => { open = false }
             }
         }
-        if open { std.time.sleep(std.time.millis(10)) }
+        if open { let _ = http_wait_fd(fd, std.sys.Interest.of(.Readable), std.perf.now_ns() + 10_000_000) }
     }
     let end_deadline: u64 = std.perf.now_ns() + 10_000_000_000
     let _ = try { http_send_all(fd, "0\r\n\r\n", end_deadline)?; true } catch { e => { let _ = e; false } }

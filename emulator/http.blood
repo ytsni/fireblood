@@ -319,7 +319,23 @@ pub fn http_decode_chunked(data: [u8]) -> Option<(Vec<u8>, u64)> fails { HttpErr
     }
 }
 
-priv fn http_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+/// Waits until `fd` is ready for `interest` or `deadline_ns` passes. Returns
+/// false on timeout or when the poller cannot be used, so callers fall back to
+/// retrying the operation.
+pub fn http_wait_fd(fd: std.os.Fd, interest: std.sys.Interest, deadline_ns: u64) -> bool needs { std.sys.Poll } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { return false }
+    let remaining: u64 = deadline_ns - now
+    let p: std.sys.Poller = try { std.sys.Poll.open()? } catch { e => { let _ = e; return false } }
+    defer { let _ = try { std.sys.Poll.close(mut p)?; true } catch { e => { let _ = e; false } } }
+    let reg: bool = try { std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?; true } catch { e => { let _ = e; false } }
+    if !reg { return false }
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let n: u64 = try { std.sys.Poll.wait(mut p, mut events, .Some(remaining))? } catch { e => { let _ = e; return false } }
+    n > 0
+}
+
+priv fn http_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, HttpError } {
     std.sys.Net.set_nonblocking(fd, true)?
     defer { let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { e => { let _ = e; false } } }
     loop {
@@ -327,7 +343,9 @@ priv fn http_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline_ns: u64) -> 
         try {
             return std.sys.Net.recv(fd, mut buf)?
         } catch {
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => std.time.sleep(std.time.millis(1)),
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+                let _ = http_wait_fd(fd, std.sys.Interest.of(.Readable), deadline_ns)
+            },
             e => fail e,
         }
     }
@@ -335,7 +353,7 @@ priv fn http_recv(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline_ns: u64) -> 
 
 /// Sends all of `text` on `fd`, polling with a deadline so a stalled client
 /// cannot block the single-threaded server forever.
-pub fn http_send_all(fd: std.os.Fd, text: str, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+pub fn http_send_all(fd: std.os.Fd, text: str, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, HttpError } {
     let v: Vec<u8> = Vec.new<u8>()
     for i in 0..text.len() { v.push(text.byte(i)) }
     let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move v)
@@ -343,7 +361,7 @@ pub fn http_send_all(fd: std.os.Fd, text: str, deadline_ns: u64) -> () needs { s
 }
 
 /// Sends raw response bytes, including binary bodies.
-pub fn http_send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+pub fn http_send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> () needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, HttpError } {
     std.sys.Net.set_nonblocking(fd, true)?
     defer { let _ = try { std.sys.Net.set_nonblocking(fd, false)?; true } catch { e => { let _ = e; false } } }
     let sent: u64 = 0
@@ -354,7 +372,9 @@ pub fn http_send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u
             if n == 0 { fail HttpError.Incomplete }
             sent += n
         } catch {
-            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => std.time.sleep(std.time.millis(1)),
+            std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => {
+                let _ = http_wait_fd(fd, std.sys.Interest.of(.Writable), deadline_ns)
+            },
             e => fail e,
         }
     }
@@ -363,7 +383,7 @@ pub fn http_send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u
 /// Reads the first bytes of a connection into `buf` and reports whether they
 /// are the HTTP/2 client connection preface. The bytes stay in `buf` so the
 /// HTTP/1.1 parser can consume them when the connection is not HTTP/2.
-pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
     let preface: [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
     while buf.len() < 24 {
         // Reject as soon as the bytes read so far diverge from the preface so
@@ -382,7 +402,7 @@ pub fn http_read_preface(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64)
 
 /// Reads one HTTP request from `fd`, appending to `buf`. Returns `None` on a
 /// clean EOF before any request bytes arrive.
-pub fn http_read_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, HttpError } {
+pub fn http_read_request(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, HttpError } {
     let header_end: u64 = 0
     loop {
         let view: [u8] = buf.view_of()

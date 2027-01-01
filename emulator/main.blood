@@ -21,7 +21,7 @@ priv fn parse_host(host: str) -> Option<u32> {
     .Some(bits)
 }
 
-pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Poll } {
     let args: Vec<str> = std.os.args()
     let host: str = "127.0.0.1"
     let port: u16 = 8080
@@ -228,7 +228,7 @@ pub fn emulator_run() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sy
 namespace fireblood_emulator;
 
 /// Program entry: wires the host environment and stdio, then runs the server.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         fireblood.emulator_run()
     }

@@ -2869,7 +2869,7 @@ pub struct StreamJob {
 /// Connections that open with the HTTP/2 preface are served by the gRPC front.
 /// Returns a [[StreamJob]] when the request must be served by the streaming
 /// pool; the caller owns the fd then.
-pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, move fd: std.os.Fd, allow_keep_alive: bool) -> Option<StreamJob> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, move fd: std.os.Fd, allow_keep_alive: bool) -> Option<StreamJob> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     let stream_req: Option<StreamRequest> = serve_connection_inner(state, fd, allow_keep_alive)
     match stream_req {
         .Some(request) => .Some(StreamJob { fd, request })
@@ -2882,7 +2882,7 @@ pub fn serve_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>
 
 /// Refuses a streaming connection rejected by admission control using its
 /// own protocol and closes it.
-pub fn reject_stream_job(move fd: std.os.Fd, move request: StreamRequest) needs { std.sys.Net, std.sys.Clock } {
+pub fn reject_stream_job(move fd: std.os.Fd, move request: StreamRequest) needs { std.sys.Net, std.sys.Poll } {
     let deadline: u64 = std.perf.now_ns() + 1_000_000_000
     match request {
         .Grpc { buf } => {
@@ -2931,7 +2931,7 @@ pub fn reject_stream_job(move fd: std.os.Fd, move request: StreamRequest) needs 
 }
 
 /// Serves a streaming connection handed off by [[serve_connection]].
-pub fn serve_streaming_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, move request: StreamRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+pub fn serve_streaming_connection(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, move request: StreamRequest) -> () needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     match request {
         .Grpc { buf } => serve_grpc_connection(state, fd, move buf),
         .Http { req } => {
@@ -2944,7 +2944,7 @@ pub fn serve_streaming_connection(state: view std.sync.Shared<std.sync.Mutex<Ser
     }
 }
 
-priv fn serve_connection_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, allow_keep_alive: bool) -> Option<StreamRequest> needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn serve_connection_inner(state: view std.sync.Shared<std.sync.Mutex<ServerState>>, fd: std.os.Fd, allow_keep_alive: bool) -> Option<StreamRequest> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let read_deadline: u64 = std.perf.now_ns() + 10000000000
     if http_read_preface(fd, mut buf, read_deadline) {
